@@ -1,0 +1,68 @@
+#include <zephyr/dt-bindings/gpio/digilent-pmod.h>
+/ {
+	chosen {
+		zephyr,console = &cdc_acm_uart0;
+		zephyr,shell-uart = &cdc_acm_uart0;
+
+	};
+
+	hid_dev_0: hid_dev_0 {
+		  compatible = "zephyr,hid-device";
+		  label = "HID0";
+		  protocol-code = "keyboard";
+		  in-report-size = <64>;
+		  in-polling-period-us = <1000>;
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+		key1: key1 {
+			gpios = <&pmod1 PMOD_IO(1) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_UP>;
+		};
+
+		key2: key2 {
+			gpios = <&pmod1 PMOD_IO(2) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_RIGHT>;
+		};
+
+		key3: key3 {
+			gpios = <&pmod1 PMOD_IO(3) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_DOWN>;
+		};
+
+		key4: key4 {
+			gpios = <&pmod1 PMOD_IO(4) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_LEFT>;
+		};
+
+		key5: key5 {
+			gpios = <&pmod1 PMOD_IO(5) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_ENTER>;
+		};
+
+		key6: key6 {
+			gpios = <&pmod1 PMOD_IO(6) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_ESC>;
+		};
+
+		// Note: grave == tilde == ~
+		user_button: user_button {
+			gpios = <&pmod1 PMOD_IO(7) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_GRAVE>;
+		};
+
+		key8: key8 {
+			gpios = <&pmod1 PMOD_IO(8) (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			zephyr,code = <INPUT_KEY_SEMICOLON>;
+		};
+
+	};
+  };
+
+&zephyr_udc0 {
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+		label = "Zephyr USB CDC-ACM";
+	};
+};
