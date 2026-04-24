@@ -154,7 +154,8 @@ int main(void)
 	const struct device *hid_dev;
 	int ret;
 
-	printk("hej\n");
+	// FIXME: check player_select gpio at boot
+
 
 	hid_dev = DEVICE_DT_GET_ONE(zephyr_hid_device);
 	if (!device_is_ready(hid_dev)) {
@@ -192,7 +193,6 @@ int main(void)
 		struct kb_event kb_evt;
 
 		k_msgq_get(&kb_msgq, &kb_evt, K_FOREVER);
-
 
 		switch (kb_evt.code) {
 		case INPUT_KEY_UP:
