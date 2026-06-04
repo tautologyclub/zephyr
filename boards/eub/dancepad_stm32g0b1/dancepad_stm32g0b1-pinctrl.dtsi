@@ -1,0 +1,16 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <dt-bindings/pinctrl/stm32-pinctrl.h>
+
+&pinctrl {
+	/* USB full-speed: PA11=DM, PA12=DP, both on AF5 on STM32G0B1 */
+	usb_dm_pa11: usb_dm_pa11 {
+		pinmux = <STM32_PINMUX('A', 11, AF5)>;
+	};
+
+	usb_dp_pa12: usb_dp_pa12 {
+		pinmux = <STM32_PINMUX('A', 12, AF5)>;
+	};
+};

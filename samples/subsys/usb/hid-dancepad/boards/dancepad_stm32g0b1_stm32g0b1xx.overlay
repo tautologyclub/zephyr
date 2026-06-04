@@ -1,0 +1,75 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+	chosen {
+		zephyr,console = &cdc_acm_uart0;
+		zephyr,shell-uart = &cdc_acm_uart0;
+	};
+
+	hid_dev_0: hid_dev_0 {
+		compatible = "zephyr,hid-device";
+		label = "HID0";
+		protocol-code = "keyboard";
+		in-report-size = <64>;
+		in-polling-period-us = <1000>;
+	};
+
+	buttons: buttons {
+		compatible = "gpio-keys";
+
+		key_up: key_up {
+			gpios = <&gpiod 0 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_UP>;
+		};
+
+		key_down: key_down {
+			gpios = <&gpiod 1 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_DOWN>;
+		};
+
+		key_left: key_left {
+			gpios = <&gpiod 2 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_LEFT>;
+		};
+
+		key_right: key_right {
+			gpios = <&gpiod 3 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_RIGHT>;
+		};
+
+		key_start: key_start {
+			gpios = <&gpioc 6 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_ENTER>;
+		};
+
+		key_back: key_back {
+			gpios = <&gpioc 7 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_ESC>;
+		};
+
+		user_button: key_special1 {
+			gpios = <&gpioc 13 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_GRAVE>;
+		};
+
+		key_special2: key_special2 {
+			gpios = <&gpioc 14 GPIO_ACTIVE_LOW>;
+			zephyr,code = <INPUT_KEY_SEMICOLON>;
+		};
+
+	};
+
+	zephyr_user: zephyr,user {
+		player-select-gpios = <&gpioc 15 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&zephyr_udc0 {
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};

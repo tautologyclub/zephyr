@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config BOARD_DANCEPAD_STM32G0B1
+	select SOC_STM32G0B1XX

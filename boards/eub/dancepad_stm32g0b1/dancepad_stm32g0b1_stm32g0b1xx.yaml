@@ -1,0 +1,14 @@
+identifier: dancepad_stm32g0b1/stm32g0b1xx
+name: EUB Dance Pad STM32G0B1
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+  - gnuarmemb
+ram: 144
+flash: 128
+vendor: eub
+supported:
+  - gpio
+  - usb_device
+  - usb_cdc

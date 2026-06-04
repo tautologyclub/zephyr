@@ -1,0 +1,6 @@
+board:
+  name: dancepad_stm32g0b1
+  full_name: EUB Dance Pad STM32G0B1
+  vendor: eub
+  socs:
+  - name: stm32g0b1xx

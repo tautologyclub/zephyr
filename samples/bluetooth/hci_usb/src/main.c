@@ -8,6 +8,7 @@
 #include <zephyr/sys/printk.h>
 #include <zephyr/usb/usb_device.h>
 #include <zephyr/usb/usbd.h>
+#include <zephyr/bluetooth/bluetooth.h>
 
 #if defined(CONFIG_USB_DEVICE_STACK_NEXT)
 #include <sample_usbd.h>
@@ -28,6 +29,13 @@ static int enable_usb_device_next(void)
 int main(void)
 {
 	int ret;
+
+	bt_addr_le_t addr = {
+		.type = BT_ADDR_LE_RANDOM,
+		.a.val = {0xEF, 0xBE, 0xFE, 0xCA, 0xDE, 0xC0}  /* C0:DE:CA:FE:BE:EF, MSB last */
+	};
+	bt_id_create(&addr, NULL);
+pfoejwpfoew
 
 #if defined(CONFIG_USB_DEVICE_STACK_NEXT)
 	ret = enable_usb_device_next();
