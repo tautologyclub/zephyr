@@ -8,6 +8,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/input/input.h>
 
 #include <zephyr/usb/usbd.h>
@@ -15,6 +16,13 @@
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(main, LOG_LEVEL_DBG);
+
+#if DT_NODE_HAS_PROP(DT_PATH(zephyr_user), player_select_gpios)
+static const struct gpio_dt_spec player_select_gpio =
+	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), player_select_gpios);
+#endif
+
+static bool player2_mode;
 
 static const uint8_t hid_report_desc[] = HID_KEYBOARD_REPORT_DESC();
 
@@ -154,8 +162,15 @@ int main(void)
 	const struct device *hid_dev;
 	int ret;
 
-	// FIXME: check player_select gpio at boot
-
+#if DT_NODE_HAS_PROP(DT_PATH(zephyr_user), player_select_gpios)
+	ret = gpio_pin_configure_dt(&player_select_gpio, GPIO_INPUT);
+	if (ret < 0) {
+		LOG_ERR("Failed to configure player select GPIO, %d", ret);
+		return ret;
+	}
+	player2_mode = gpio_pin_get_dt(&player_select_gpio) > 0;
+	LOG_INF("Player %d mode", player2_mode ? 2 : 1);
+#endif
 
 	hid_dev = DEVICE_DT_GET_ONE(zephyr_hid_device);
 	if (!device_is_ready(hid_dev)) {
@@ -198,7 +213,7 @@ int main(void)
 		case INPUT_KEY_UP:
 			LOG_DBG("KEY_UP");
 			if (kb_evt.value) {
-				report[KB_KEY_CODE1] = HID_KEY_UP;
+				report[KB_KEY_CODE1] = player2_mode ? HID_KEY_KP_8 : HID_KEY_UP;
 			} else {
 				report[KB_KEY_CODE1] = 0;
 			}
@@ -207,7 +222,7 @@ int main(void)
 		case INPUT_KEY_RIGHT:
 			LOG_DBG("KEY_RIGHT");
 			if (kb_evt.value) {
-				report[KB_KEY_CODE2] = HID_KEY_RIGHT;
+				report[KB_KEY_CODE2] = player2_mode ? HID_KEY_KP_6 : HID_KEY_RIGHT;
 			} else {
 				report[KB_KEY_CODE2] = 0;
 			}
@@ -216,7 +231,7 @@ int main(void)
 		case INPUT_KEY_DOWN:
 			LOG_DBG("KEY_DOWN");
 			if (kb_evt.value) {
-				report[KB_KEY_CODE3] = HID_KEY_DOWN;
+				report[KB_KEY_CODE3] = player2_mode ? HID_KEY_KP_2 : HID_KEY_DOWN;
 			} else {
 				report[KB_KEY_CODE3] = 0;
 			}
@@ -225,7 +240,7 @@ int main(void)
 		case INPUT_KEY_LEFT:
 			LOG_DBG("KEY_LEFT");
 			if (kb_evt.value) {
-				report[KB_KEY_CODE4] = HID_KEY_LEFT;
+				report[KB_KEY_CODE4] = player2_mode ? HID_KEY_KP_4 : HID_KEY_LEFT;
 			} else {
 				report[KB_KEY_CODE4] = 0;
 			}
