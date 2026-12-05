@@ -1,1847 +1,6395 @@
-/* main.c - Application main entry point */
+/* main.c - Application main entry point
+ *
+ * This is a self-contained test for exercising the TCP protocol stack. Both
+ * the server and client side run on ths same device using a DUMMY interface
+ * as a loopback of the IP packets.
+ *
+ */
 
 /*
- * Copyright (c) 2016 Intel Corporation
+ * Copyright (c) 2020 Intel Corporation
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_test, CONFIG_NET_TCP_LOG_LEVEL);
 
-#include <zephyr.h>
-
+#include <errno.h>
 #include <zephyr/types.h>
 #include <stddef.h>
 #include <string.h>
-#include <stdio.h>
-#include <errno.h>
-#include <device.h>
-#include <init.h>
-#include <misc/printk.h>
-#include <net/buf.h>
-#include <net/net_core.h>
-#include <net/net_pkt.h>
-#include <net/net_ip.h>
-#include <net/dummy.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/linker/sections.h>
+#include <zephyr/tc_util.h>
 
-#include <tc_util.h>
+#include <zephyr/misc/lorem_ipsum.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/dummy.h>
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/sys/byteorder.h>
 
-#if defined(CONFIG_NET_TCP_LOG_LEVEL_DBG)
-#define DBG(fmt, ...) printk(fmt, ##__VA_ARGS__)
-#define NET_LOG_ENABLED 1
-#else
-#define DBG(fmt, ...)
-#endif
-
-#include "tcp_internal.h"
-#include "net_private.h"
-#include "ipv6.h"
 #include "ipv4.h"
+#include "ipv6.h"
+#include "tcp_internal.h"
+#include "net_stats.h"
 
-static bool test_failed;
-static bool fail = true;
-static struct k_sem recv_lock;
-static struct net_context *v6_ctx;
-static struct net_context *reply_v6_ctx;
-static struct net_context *v4_ctx;
-static struct net_context *reply_v4_ctx;
+#include <zephyr/ztest.h>
 
-static struct sockaddr_in6 any_addr6;
-static const struct in6_addr sin6_addr_any = IN6ADDR_ANY_INIT;
+#define MY_PORT 4242
+#define PEER_PORT 4242
 
-static struct sockaddr_in any_addr4;
-static const struct in_addr sin_addr_any = INADDR_ANY_INIT;
+#define LINEARIZE_TCP_FIRST 8
+#define LINEARIZE_TCP_REST  (NET_TCPH_LEN - LINEARIZE_TCP_FIRST)
+#define LINEARIZE_PAYLOAD   16
 
-static struct in6_addr my_v6_inaddr = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
-					  0, 0, 0, 0, 0, 0, 0, 0x2a } } };
-static struct in6_addr peer_v6_inaddr = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0,
-				      0, 0, 0, 0, 0x4e, 0x11, 0, 0, 0xa2 } } };
-static struct sockaddr_in6 my_v6_addr;
-static struct sockaddr_in6 peer_v6_addr;
+/* Data (1280 bytes) to be sent */
+static const char lorem_ipsum[] = LOREM_IPSUM;
 
-static struct in_addr my_v4_inaddr = { { { 192, 0, 2, 150 } } };
-static struct in_addr peer_v4_inaddr = { { { 192, 0, 2, 250 } } };
-static struct sockaddr_in my_v4_addr;
-static struct sockaddr_in peer_v4_addr;
-
-static struct net_if *my_iface;
-static struct net_if *peer_iface;
-
-#define MY_TCP_PORT 5545
-#define PEER_TCP_PORT 9876
-
-#define WAIT_TIME 250
-#define WAIT_TIME_LONG MSEC_PER_SEC
-
-static struct k_sem wait_connect;
-#if 0
-static struct k_sem wait_in_accept;
-static bool connect_cb_called;
-static int accept_cb_called;
-#endif
-static bool syn_v6_sent;
-
-struct net_tcp_context {
+static struct net_in_addr my_addr  = { { { 192, 0, 2, 1 } } };
+static struct net_sockaddr_in my_addr_s = {
+	.sin_family = NET_AF_INET,
+	.sin_port = net_htons(PEER_PORT),
+	.sin_addr = { { { 192, 0, 2, 1 } } },
 };
 
-int net_tcp_dev_init(struct device *dev)
+static struct net_in_addr peer_addr  = { { { 192, 0, 2, 2 } } };
+static struct net_sockaddr_in peer_addr_s = {
+	.sin_family = NET_AF_INET,
+	.sin_port = net_htons(PEER_PORT),
+	.sin_addr = { { { 192, 0, 2, 2 } } },
+};
+
+static struct net_in6_addr my_addr_v6  = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+					   0, 0, 0, 0, 0, 0, 0, 0x1 } } };
+static struct net_sockaddr_in6 my_addr_v6_s = {
+	.sin6_family = NET_AF_INET6,
+	.sin6_port = net_htons(PEER_PORT),
+	.sin6_addr = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+			   0, 0, 0, 0, 0, 0, 0, 0x1 } } },
+};
+
+static struct net_in6_addr peer_addr_v6  = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+					     0, 0, 0, 0, 0, 0, 0, 0x2 } } };
+static struct net_sockaddr_in6 peer_addr_v6_s = {
+	.sin6_family = NET_AF_INET6,
+	.sin6_port = net_htons(PEER_PORT),
+	.sin6_addr = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+			   0, 0, 0, 0, 0, 0, 0, 0x2 } } },
+};
+
+static struct net_if *net_iface;
+static uint32_t seq;
+static uint32_t device_initial_seq;
+static uint32_t ack;
+
+static K_SEM_DEFINE(test_sem, 0, 1);
+static bool sem;
+
+enum test_state {
+	T_SYN = 0,
+	T_SYN_ACK,
+	T_DATA,
+	T_DATA_ACK,
+	T_FIN,
+	T_FIN_ACK,
+	T_FIN_1,
+	T_FIN_2,
+	T_CLOSING,
+	T_RST,
+};
+
+static enum test_case_no {
+	TEST_CLIENT_IPV4 = 1,
+	TEST_CLIENT_IPV6 = 2,
+	TEST_SERVER_IPV4 = 3,
+	TEST_SERVER_WITH_OPTIONS_IPV4 = 4,
+	TEST_SERVER_IPV6 = 5,
+	TEST_CLIENT_SYN_RESEND = 6,
+	TEST_CLIENT_FIN_WAIT_2_IPV4 = 7,
+	TEST_CLIENT_CLOSING_IPV6 = 8,
+	TEST_SERVER_RECV_OUT_OF_ORDER_DATA = 9,
+	TEST_CLIENT_FIN_WAIT_1_RETRANSMIT_IPV4 = 10,
+	TEST_CLIENT_DATA_DURING_FIN_1_IPV4 = 11,
+	TEST_CLIENT_SYN_RST_ACK = 12,
+	TEST_SERVER_RST_ON_CLOSED_PORT = 13,
+	TEST_SERVER_RST_ON_LISTENING_PORT_NO_ACTIVE_CONNECTION = 14,
+	TEST_CLIENT_RST_ON_UNEXPECTED_ACK_ON_SYN = 15,
+	TEST_CLIENT_CLOSING_FAILURE_IPV6 = 16,
+	TEST_CLIENT_FIN_WAIT_2_IPV4_FAILURE = 17,
+	TEST_CLIENT_FIN_ACK_WITH_DATA = 18,
+	TEST_CLIENT_SEQ_VALIDATION = 19,
+	TEST_SERVER_ACK_VALIDATION = 20,
+	TEST_SERVER_FIN_ACK_AFTER_DATA = 21,
+	TEST_SERVER_RST_ON_CLOSED_PORT_FIN = 22,
+	TEST_ADVERTISED_RECV_WINDOW = 23,
+	TEST_TCP_PKT_LINEARIZE_FRAG_CHAIN = 24,
+	TEST_SERVER_MSS_AFTER_OPTIONS = 25,
+	TEST_SERVER_ACK_AT_WINDOW_EDGE = 26,
+	TEST_SERVER_SYN_ACK_RESEND = 27,
+	TEST_CLIENT_WIN_SCALE = 28,
+	TEST_CLIENT_WIN_SCALE_NO_PEER = 29,
+	TEST_CLIENT_WIN_SCALE_CLAMP = 30,
+	TEST_SERVER_BUF_INHERIT = 31,
+	TEST_SERVER_WIN_SCALE = 32,
+	TEST_CLIENT_PEER_CLOSE_ON_CONNECT = 33,
+	TEST_CLIENT_RTT = 34,
+	TEST_SERVER_RTT = 35,
+	TEST_CLIENT_SACK = 36,
+} test_case_no;
+
+static enum test_state t_state;
+
+static struct k_work_delayable test_server;
+static void test_server_timeout(struct k_work *work);
+
+static int tester_send(const struct device *dev, struct net_pkt *pkt);
+
+static void handle_client_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_server_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_syn_resend(struct net_pkt *pkt, struct tcphdr *th);
+static void handle_syn_ack_resend(struct net_pkt *pkt, struct tcphdr *th);
+static void handle_win_scale_client(struct net_pkt *pkt, struct tcphdr *th);
+static void handle_server_handshake(struct net_pkt *pkt, struct tcphdr *th);
+static void handle_rtt_client(struct net_pkt *pkt, struct tcphdr *th);
+static void handle_server_rtt(struct tcphdr *th);
+static void handle_advertised_recv_window(struct tcphdr *th);
+static void handle_syn_rst_ack(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_peer_close_on_connect(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_fin_wait_2_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_fin_wait_2_failure_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_closing_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_closing_failure_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_data_fin1_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_data_during_fin1_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_server_recv_out_of_order(struct net_pkt *pkt);
+static void handle_server_rst_on_closed_port(net_sa_family_t af, struct tcphdr *th);
+static void handle_server_rst_on_closed_port_fin(net_sa_family_t af, struct tcphdr *th);
+static void handle_server_rst_on_listening_port(net_sa_family_t af, struct tcphdr *th);
+static void handle_syn_invalid_ack(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_fin_ack_with_data_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_client_seq_validation_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_server_ack_validation_test(struct net_pkt *pkt);
+static void handle_server_fin_ack_after_data_test(net_sa_family_t af, struct tcphdr *th);
+static void handle_server_ack_at_window_edge_test(struct tcphdr *th);
+
+static void verify_flags(struct tcphdr *th, uint8_t flags,
+			 const char *fun, int line)
 {
+	if (!(th && FL(&th->th_flags, ==, flags))) {
+		zassert_true(false,
+			     "%s:%d flags mismatch (0x%04x vs 0x%04x)",
+			     fun, line, th->th_flags, flags);
+	}
+}
+
+#define test_verify_flags(_th, _flags) \
+	verify_flags(_th, _flags, __func__, __LINE__)
+
+/* State captured by the tcp_send_cb TX intercept hook (see
+ * test_contiguous_tx).
+ */
+static int send_cb_total_calls;
+static int send_cb_data_calls;
+static int send_cb_data_frags;
+static size_t send_cb_data_payload_len;
+
+struct net_tcp_context {
+	uint8_t mac_addr[sizeof(struct net_eth_addr)];
+	struct net_linkaddr ll_addr;
+};
+
+static int net_tcp_dev_init(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+
 	return 0;
+}
+
+static uint8_t *net_tcp_get_mac(const struct device *dev)
+{
+	struct net_tcp_context *context = dev->data;
+
+	if (context->mac_addr[2] == 0x00) {
+		/* 00-00-5E-00-53-xx Documentation RFC 7042 */
+		context->mac_addr[0] = 0x00;
+		context->mac_addr[1] = 0x00;
+		context->mac_addr[2] = 0x5E;
+		context->mac_addr[3] = 0x00;
+		context->mac_addr[4] = 0x53;
+		context->mac_addr[5] = 0x01;
+	}
+
+	return context->mac_addr;
 }
 
 static void net_tcp_iface_init(struct net_if *iface)
 {
-	static u8_t mac_addr_1[6];
-	static u8_t mac_addr_2[6];
+	uint8_t *mac = net_tcp_get_mac(net_if_get_device(iface));
 
-	if (mac_addr_1[0] == 0U) {
-		/* 00-00-5E-00-53-xx Documentation RFC 7042 */
-		mac_addr_1[0] = 0x00;
-		mac_addr_1[1] = 0x00;
-		mac_addr_1[2] = 0x5E;
-		mac_addr_1[3] = 0x00;
-		mac_addr_1[4] = 0x53;
-		mac_addr_1[5] = 0x01;
-
-		net_if_set_link_addr(iface, mac_addr_1, 6,
-				     NET_LINK_ETHERNET);
-	}
-
-	if (mac_addr_2[0] == 0U) {
-		mac_addr_2[0] = 0x00;
-		mac_addr_2[1] = 0x00;
-		mac_addr_2[2] = 0x5E;
-		mac_addr_2[3] = 0x00;
-		mac_addr_2[4] = 0x53;
-		mac_addr_2[5] = 0x02;
-
-		net_if_set_link_addr(iface, mac_addr_2, 6,
-				     NET_LINK_ETHERNET);
-	}
-
-	return;
+	net_if_set_link_addr(iface, mac, 6, NET_LINK_ETHERNET);
 }
-
-struct net_tcp_hdr *net_tcp_get_hdr(struct net_pkt *pkt,
-				    struct net_tcp_hdr *hdr)
-{
-	NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(tcp_access, struct net_tcp_hdr);
-	struct net_pkt_cursor backup;
-	struct net_tcp_hdr *tcp_hdr;
-	bool overwrite;
-
-	tcp_access.data = hdr;
-
-	overwrite = net_pkt_is_being_overwritten(pkt);
-	net_pkt_set_overwrite(pkt, true);
-
-	net_pkt_cursor_backup(pkt, &backup);
-	net_pkt_cursor_init(pkt);
-
-	if (net_pkt_skip(pkt, net_pkt_ip_hdr_len(pkt) +
-			 net_pkt_ipv6_ext_len(pkt))) {
-		tcp_hdr = NULL;
-		goto out;
-	}
-
-	tcp_hdr = (struct net_tcp_hdr *)net_pkt_get_data(pkt, &tcp_access);
-
-out:
-	net_pkt_cursor_restore(pkt, &backup);
-	net_pkt_set_overwrite(pkt, overwrite);
-
-	return tcp_hdr;
-}
-
-struct net_tcp_hdr *net_tcp_set_hdr(struct net_pkt *pkt,
-				    struct net_tcp_hdr *hdr)
-{
-	NET_PKT_DATA_ACCESS_DEFINE(tcp_access, struct net_tcp_hdr);
-	struct net_pkt_cursor backup;
-	struct net_tcp_hdr *tcp_hdr;
-	bool overwrite;
-
-	overwrite = net_pkt_is_being_overwritten(pkt);
-	net_pkt_set_overwrite(pkt, true);
-
-	net_pkt_cursor_backup(pkt, &backup);
-	net_pkt_cursor_init(pkt);
-
-	if (net_pkt_skip(pkt, net_pkt_ip_hdr_len(pkt) +
-			 net_pkt_ipv6_ext_len(pkt))) {
-		tcp_hdr = NULL;
-		goto out;
-	}
-
-	tcp_hdr = (struct net_tcp_hdr *)net_pkt_get_data(pkt, &tcp_access);
-	if (!tcp_hdr) {
-		goto out;
-	}
-
-	memcpy(tcp_hdr, hdr, sizeof(struct net_tcp_hdr));
-
-	net_pkt_set_data(pkt, &tcp_access);
-out:
-	net_pkt_cursor_restore(pkt, &backup);
-	net_pkt_set_overwrite(pkt, overwrite);
-
-	return tcp_hdr == NULL ? NULL : hdr;
-}
-
-static void v6_send_syn_ack(struct net_pkt *req)
-{
-	struct net_if *iface = net_pkt_iface(req);
-	struct net_pkt *rsp = NULL;
-	struct net_tcp_hdr *tcp_rsp, *tcp_req;
-	int ret;
-
-	ret = net_tcp_prepare_segment(reply_v6_ctx->tcp,
-				      NET_TCP_SYN | NET_TCP_ACK, NULL, 0,
-				      NULL, (struct sockaddr *)&my_v6_addr,
-				      &rsp);
-	if (ret) {
-		DBG("TCP packet creation failed\n");
-		return;
-	}
-
-	tcp_rsp = net_tcp_get_hdr(rsp, NULL);
-	tcp_req = net_tcp_get_hdr(req, NULL);
-
-	DBG("1) rsp src %s/%d\n", net_sprint_ipv6_addr(&NET_IPV6_HDR(rsp)->src),
-	    ntohs(tcp_rsp->src_port));
-	DBG("1) rsp dst %s/%d\n", net_sprint_ipv6_addr(&NET_IPV6_HDR(rsp)->dst),
-	    ntohs(tcp_rsp->dst_port));
-
-	net_ipaddr_copy(&NET_IPV6_HDR(rsp)->src, &NET_IPV6_HDR(req)->dst);
-	net_ipaddr_copy(&NET_IPV6_HDR(rsp)->dst, &NET_IPV6_HDR(req)->src);
-
-	tcp_rsp->src_port = tcp_req->dst_port;
-	tcp_rsp->dst_port = tcp_req->src_port;
-
-	DBG("rsp src %s/%d\n", net_sprint_ipv6_addr(&NET_IPV6_HDR(rsp)->src),
-	    ntohs(tcp_rsp->src_port));
-	DBG("rsp dst %s/%d\n", net_sprint_ipv6_addr(&NET_IPV6_HDR(rsp)->dst),
-	    ntohs(tcp_rsp->dst_port));
-
-	net_pkt_hexdump(req, "request TCPv6");
-	net_pkt_hexdump(rsp, "reply   TCPv6");
-
-	ret =  net_recv_data(iface, rsp);
-	if (!ret) {
-		net_pkt_unref(rsp);
-	}
-
-	k_sem_give(&wait_connect);
-}
-
-static int send_status = -EINVAL;
-
-static int tester_send(struct device *dev, struct net_pkt *pkt)
-{
-	if (!pkt->buffer) {
-		DBG("No data to send!\n");
-		return -ENODATA;
-	}
-	if (syn_v6_sent && net_pkt_family(pkt) == AF_INET6) {
-		DBG("v6 SYN was sent successfully\n");
-		syn_v6_sent = false;
-		v6_send_syn_ack(pkt);
-	}
-
-	send_status = 0;
-
-	return 0;
-}
-
-static int tester_send_peer(struct device *dev, struct net_pkt *pkt)
-{
-	if (!pkt->buffer) {
-		DBG("No data to send!\n");
-		return -ENODATA;
-	}
-
-	DBG("Peer data was sent successfully\n");
-
-	return 0;
-}
-
-static inline struct in_addr *if_get_addr(struct net_if *iface)
-{
-	int i;
-
-	for (i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
-		if (iface->config.ip.ipv4->unicast[i].is_used &&
-		    iface->config.ip.ipv4->unicast[i].address.family ==
-								AF_INET &&
-		    iface->config.ip.ipv4->unicast[i].addr_state ==
-							NET_ADDR_PREFERRED) {
-			return
-			    &iface->config.ip.ipv4->unicast[i].address.in_addr;
-		}
-	}
-
-	return NULL;
-}
-
-struct ud {
-	const struct sockaddr *remote_addr;
-	const struct sockaddr *local_addr;
-	u16_t remote_port;
-	u16_t local_port;
-	char *test;
-	struct net_conn_handle *handle;
-};
-
-static struct ud *returned_ud;
-
-static enum net_verdict test_ok(struct net_conn *conn,
-				struct net_pkt *pkt,
-				union net_ip_header *ip_hdr,
-				union net_proto_header *proto_hdr,
-				void *user_data)
-{
-	struct ud *ud = (struct ud *)user_data;
-
-	k_sem_give(&recv_lock);
-
-	if (!ud) {
-		fail = true;
-
-		DBG("Test failed.\n");
-
-		return NET_DROP;
-	}
-
-	fail = false;
-
-	returned_ud = user_data;
-
-	net_pkt_unref(pkt);
-
-	return NET_OK;
-}
-
-static enum net_verdict test_fail(struct net_conn *conn,
-				  struct net_pkt *pkt,
-				  union net_ip_header *ip_hdr,
-				  union net_proto_header *proto_hdr,
-				  void *user_data)
-{
-	/* This function should never be called as there should not
-	 * be a matching TCP connection.
-	 */
-
-	fail = true;
-	return NET_DROP;
-}
-
-static u8_t data[] = { 'f', 'o', 'o', 'b', 'a', 'r' };
-
-static struct net_pkt *setup_ipv6_tcp(struct net_if *iface,
-				      struct in6_addr *remote_addr,
-				      struct in6_addr *local_addr,
-				      u16_t remote_port,
-				      u16_t local_port)
-{
-	struct net_pkt *pkt;
-	struct net_tcp_hdr tcp_hdr;
-
-	pkt = net_pkt_alloc_with_buffer(iface, sizeof(data),
-					AF_INET6, IPPROTO_TCP, K_FOREVER);
-	if (!pkt) {
-		return NULL;
-	}
-
-	net_ipv6_create(pkt, remote_addr, local_addr);
-
-	tcp_hdr.src_port = htons(remote_port);
-	tcp_hdr.dst_port = htons(local_port);
-
-	net_pkt_write(pkt, &tcp_hdr, sizeof(struct net_tcp_hdr));
-	net_pkt_write(pkt, data, sizeof(data));
-
-	net_pkt_cursor_init(pkt);
-	net_ipv6_finalize(pkt, IPPROTO_TCP);
-
-	return pkt;
-}
-
-static struct net_pkt *setup_ipv4_tcp(struct net_if *iface,
-				      struct in_addr *remote_addr,
-				      struct in_addr *local_addr,
-				      u16_t remote_port,
-				      u16_t local_port)
-{
-	struct net_pkt *pkt;
-	struct net_tcp_hdr tcp_hdr;
-
-	pkt = net_pkt_alloc_with_buffer(iface, sizeof(data),
-					AF_INET, IPPROTO_TCP, K_FOREVER);
-	if (!pkt) {
-		return NULL;
-	}
-
-	net_ipv4_create(pkt, remote_addr, local_addr);
-
-	tcp_hdr.src_port = htons(remote_port);
-	tcp_hdr.dst_port = htons(local_port);
-
-	net_pkt_write(pkt, &tcp_hdr, sizeof(struct net_tcp_hdr));
-	net_pkt_write(pkt, data, sizeof(data));
-
-	net_pkt_cursor_init(pkt);
-	net_ipv4_finalize(pkt, IPPROTO_TCP);
-
-	return pkt;
-}
-
-u8_t ipv6_hop_by_hop_ext_hdr[] = {
-/* Next header TCP */
-0x06,
-/* Length (multiple of 8 octets) */
-0x08,
-/* Experimental extension */
-0x3e,
-/* Length in bytes */
-0x20,
-0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
-0x49, 0x4A, 0x4B, 0x4C, 0x4E, 0x4F, 0x50, 0x51,
-0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
-0x5A, 0x5B, 0x5C, 0x5D, 0x5F, 0x60, 0x61, 0x62,
-/* Another experimental extension */
-0x3e,
-/* Length in bytes */
-0x20,
-0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A,
-0x6B, 0x6C, 0x6D, 0x6F, 0x70, 0x71, 0x72, 0x73,
-0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
-0x7C, 0x7D, 0x7E, 0x21, 0x22, 0x23, 0x24, 0x25,
-/* Padding */
-0x00,
-/* Padding */
-0x00,
-};
-
-static struct net_pkt *setup_ipv6_tcp_long(struct net_if *iface,
-					   struct in6_addr *remote_addr,
-					   struct in6_addr *local_addr,
-					   u16_t remote_port,
-					   u16_t local_port)
-{
-	struct net_pkt *pkt;
-	struct net_tcp_hdr tcp_hdr;
-
-	pkt = net_pkt_alloc_with_buffer(iface, sizeof(ipv6_hop_by_hop_ext_hdr) +
-					sizeof(data),
-					AF_INET6, IPPROTO_TCP, K_FOREVER);
-	if (!pkt) {
-		return NULL;
-	}
-
-	net_pkt_set_ipv6_hop_limit(pkt, 255);
-	net_ipv6_create(pkt, remote_addr, local_addr);
-
-	net_pkt_write(pkt, ipv6_hop_by_hop_ext_hdr,
-		      sizeof(ipv6_hop_by_hop_ext_hdr));
-
-	net_pkt_set_ipv6_ext_len(pkt, sizeof(ipv6_hop_by_hop_ext_hdr));
-
-	tcp_hdr.src_port = htons(remote_port);
-	tcp_hdr.dst_port = htons(local_port);
-
-	net_pkt_write(pkt, &tcp_hdr, sizeof(struct net_tcp_hdr));
-	net_pkt_write(pkt, data, sizeof(data));
-
-	net_pkt_set_ipv6_next_hdr(pkt, 0); /* hop-by-hop option */
-
-	net_pkt_cursor_init(pkt);
-	net_ipv6_finalize(pkt, IPPROTO_TCP);
-
-	return pkt;
-}
-
-#define TIMEOUT K_MSEC(200)
-
-static bool send_ipv6_tcp_msg(struct net_if *iface,
-			      struct in6_addr *src,
-			      struct in6_addr *dst,
-			      u16_t src_port,
-			      u16_t dst_port,
-			      struct ud *ud,
-			      bool expect_failure)
-{
-	struct net_pkt *pkt;
-	int ret;
-
-	pkt = setup_ipv6_tcp(iface, src, dst, src_port, dst_port);
-
-	ret = net_recv_data(iface, pkt);
-	if (ret < 0) {
-		DBG("Cannot recv pkt %p, ret %d\n", pkt, ret);
-		return false;
-	}
-
-	if (k_sem_take(&recv_lock, TIMEOUT)) {
-		if (expect_failure) {
-			return true;
-		} else {
-			DBG("Timeout, packet not received\n");
-			return false;
-		}
-	}
-
-	/* Check that the returned user data is the same as what was given
-	 * as a parameter.
-	 */
-	if (ud != returned_ud && !expect_failure) {
-		DBG("IPv6 wrong user data %p returned, expected %p\n",
-		    returned_ud, ud);
-		return false;
-	}
-
-	return !fail;
-}
-
-static bool send_ipv4_tcp_msg(struct net_if *iface,
-			      struct in_addr *src,
-			      struct in_addr *dst,
-			      u16_t src_port,
-			      u16_t dst_port,
-			      struct ud *ud,
-			      bool expect_failure)
-{
-	struct net_pkt *pkt;
-	int ret;
-
-	pkt = setup_ipv4_tcp(iface, src, dst, src_port, dst_port);
-
-	ret = net_recv_data(iface, pkt);
-	if (ret < 0) {
-		DBG("Cannot recv pkt %p, ret %d\n", pkt, ret);
-		return false;
-	}
-
-	if (k_sem_take(&recv_lock, TIMEOUT)) {
-		if (expect_failure) {
-			return true;
-		} else {
-			DBG("Timeout, packet not received\n");
-			return false;
-		}
-	}
-
-	/* Check that the returned user data is the same as what was given
-	 * as a parameter.
-	 */
-	if (ud != returned_ud && !expect_failure) {
-		DBG("IPv4 wrong user data %p returned, expected %p\n",
-		    returned_ud, ud);
-		return false;
-	}
-
-	return !fail;
-}
-
-static bool send_ipv6_tcp_long_msg(struct net_if *iface,
-				   struct in6_addr *src,
-				   struct in6_addr *dst,
-				   u16_t src_port,
-				   u16_t dst_port,
-				   struct ud *ud,
-				   bool expect_failure)
-{
-	struct net_pkt *pkt;
-	int ret;
-
-	pkt = setup_ipv6_tcp_long(iface, src, dst, src_port, dst_port);
-
-	ret = net_recv_data(iface, pkt);
-	if (ret < 0) {
-		DBG("Cannot recv pkt %p, ret %d\n", pkt, ret);
-		return false;
-	}
-
-	if (k_sem_take(&recv_lock, TIMEOUT)) {
-		if (expect_failure) {
-			return true;
-		} else {
-			DBG("Timeout, packet not received\n");
-			return false;
-		}
-	}
-
-	/* Check that the returned user data is the same as what was given
-	 * as a parameter.
-	 */
-	if (ud != returned_ud && !expect_failure) {
-		DBG("IPv6 wrong user data %p returned, expected %p\n",
-		    returned_ud, ud);
-		return false;
-	}
-
-	return !fail;
-}
-
-static void set_port(sa_family_t family, struct sockaddr *raddr,
-		     struct sockaddr *laddr, u16_t rport,
-		     u16_t lport)
-{
-	if (family == AF_INET6) {
-		if (raddr) {
-			((struct sockaddr_in6 *)raddr)->
-				sin6_port = htons(rport);
-		}
-		if (laddr) {
-			((struct sockaddr_in6 *)laddr)->
-				sin6_port = htons(lport);
-		}
-	} else if (family == AF_INET) {
-		if (raddr) {
-			((struct sockaddr_in *)raddr)->
-				sin_port = htons(rport);
-		}
-		if (laddr) {
-			((struct sockaddr_in *)laddr)->
-				sin_port = htons(lport);
-		}
-	}
-}
-
-static bool test_register(void)
-{
-	struct net_conn_handle *handlers[CONFIG_NET_MAX_CONN];
-	struct net_if *iface = my_iface;
-	struct net_if_addr *ifaddr;
-	struct ud *ud;
-	int ret, i = 0;
-	bool st;
-
-	struct sockaddr_in6 my_addr6;
-	struct in6_addr in6addr_my = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
-					   0, 0, 0, 0, 0, 0, 0, 0x1 } } };
-
-	struct sockaddr_in6 peer_addr6;
-	struct in6_addr in6addr_peer = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
-					  0, 0, 0, 0x4e, 0x11, 0, 0, 0x2 } } };
-
-	struct sockaddr_in my_addr4;
-	struct in_addr in4addr_my = { { { 192, 0, 2, 1 } } };
-
-	struct sockaddr_in peer_addr4;
-	struct in_addr in4addr_peer = { { { 192, 0, 2, 9 } } };
-
-	net_ipaddr_copy(&my_addr6.sin6_addr, &in6addr_my);
-	my_addr6.sin6_family = AF_INET6;
-
-	net_ipaddr_copy(&peer_addr6.sin6_addr, &in6addr_peer);
-	peer_addr6.sin6_family = AF_INET6;
-
-	net_ipaddr_copy(&my_addr4.sin_addr, &in4addr_my);
-	my_addr4.sin_family = AF_INET;
-
-	net_ipaddr_copy(&peer_addr4.sin_addr, &in4addr_peer);
-	peer_addr4.sin_family = AF_INET;
-
-	k_sem_init(&recv_lock, 0, UINT_MAX);
-
-	ifaddr = net_if_ipv6_addr_add(iface, &in6addr_my, NET_ADDR_MANUAL, 0);
-	if (!ifaddr) {
-		DBG("Cannot add %s to interface %p\n",
-		    net_sprint_ipv6_addr(&in6addr_my), iface);
-		return false;
-	}
-
-	ifaddr = net_if_ipv4_addr_add(iface, &in4addr_my, NET_ADDR_MANUAL, 0);
-	if (!ifaddr) {
-		DBG("Cannot add %s to interface %p\n",
-		    net_sprint_ipv4_addr(&in4addr_my), iface);
-		return false;
-	}
-
-	/*
-	 * First test the TCP port handling logic. This just simulates
-	 * received packet when TCP connection has been already connected.
-	 * These tests are similar as when testing UDP.
-	 */
-
-#define REGISTER(family, raddr, laddr, rport, lport)			\
-	({								\
-		static struct ud user_data;				\
-									\
-		user_data.remote_addr = (struct sockaddr *)raddr;	\
-		user_data.local_addr =  (struct sockaddr *)laddr;	\
-		user_data.remote_port = rport;				\
-		user_data.local_port = lport;				\
-		user_data.test = #raddr"-"#laddr"-"#rport"-"#lport;	\
-									\
-		set_port(family, (struct sockaddr *)raddr,		\
-			 (struct sockaddr *)laddr, rport, lport);	\
-									\
-		ret = net_tcp_register(family,				\
-				       (struct sockaddr *)raddr,	\
-				       (struct sockaddr *)laddr,	\
-				       rport, lport,			\
-				       test_ok, &user_data,		\
-				       &handlers[i]);			\
-		if (ret) {						\
-			DBG("TCP register %s failed (%d)\n",		\
-			    user_data.test, ret);			\
-			return false;					\
-		}							\
-		user_data.handle = handlers[i++];			\
-		&user_data;						\
-	})
-
-#define REGISTER_FAIL(raddr, laddr, rport, lport)			\
-	ret = net_tcp_register(AF_INET,					\
-			       (struct sockaddr *)raddr,		\
-			       (struct sockaddr *)laddr,		\
-			       rport, lport,				\
-			       test_fail, INT_TO_POINTER(0), NULL);	\
-	if (!ret) {							\
-		DBG("TCP register invalid match %s failed\n",		\
-		    #raddr"-"#laddr"-"#rport"-"#lport);			\
-		return false;						\
-	}
-
-#define UNREGISTER(ud)							\
-	ret = net_tcp_unregister(ud->handle);				\
-	if (ret) {							\
-		DBG("TCP unregister %p failed (%d)\n", ud->handle,	\
-		    ret);						\
-		return false;						\
-	}
-
-#define TEST_IPV6_OK(ud, raddr, laddr, rport, lport)			\
-	st = send_ipv6_tcp_msg(iface, raddr, laddr, rport, lport, ud,	\
-			       false);					\
-	if (!st) {							\
-		DBG("%d: TCP test \"%s\" fail\n", __LINE__,		\
-		    ud->test);						\
-		return false;						\
-	}
-
-#define TEST_IPV4_OK(ud, raddr, laddr, rport, lport)			\
-	st = send_ipv4_tcp_msg(iface, raddr, laddr, rport, lport, ud,	\
-			       false);					\
-	if (!st) {							\
-		DBG("%d: TCP test \"%s\" fail\n", __LINE__,		\
-		    ud->test);						\
-		return false;						\
-	}
-
-#define TEST_IPV6_LONG_OK(ud, raddr, laddr, rport, lport)		\
-	st = send_ipv6_tcp_long_msg(iface, raddr, laddr, rport, lport, ud, \
-			       false);					\
-	if (!st) {							\
-		DBG("%d: TCP long test \"%s\" fail\n", __LINE__,	\
-		    ud->test);						\
-		return false;						\
-	}
-
-#define TEST_IPV4_LONG_OK(ud, raddr, laddr, rport, lport)		\
-	st = send_ipv4_tcp_long_msg(iface, raddr, laddr, rport, lport, ud, \
-			       false);					\
-	if (!st) {							\
-		DBG("%d: TCP long_test \"%s\" fail\n", __LINE__,	\
-		    ud->test);						\
-		return false;						\
-	}
-
-#define TEST_IPV6_FAIL(ud, raddr, laddr, rport, lport)			\
-	st = send_ipv6_tcp_msg(iface, raddr, laddr, rport, lport, ud,	\
-			       true);					\
-	if (!st) {							\
-		DBG("%d: TCP neg test \"%s\" fail\n", __LINE__,		\
-		    ud->test);						\
-		return false;						\
-	}
-
-#define TEST_IPV4_FAIL(ud, raddr, laddr, rport, lport)			\
-	st = send_ipv4_tcp_msg(iface, raddr, laddr, rport, lport, ud,	\
-			       true);					\
-	if (!st) {							\
-		DBG("%d: TCP neg test \"%s\" fail\n", __LINE__,		\
-		    ud->test);						\
-		return false;						\
-	}
-
-	ud = REGISTER(AF_INET6, &any_addr6, &any_addr6, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 61400);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 61400);
-	UNREGISTER(ud);
-
-	ud = REGISTER(AF_INET, &any_addr4, &any_addr4, 1234, 4242);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 1234, 4242);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 1234, 4242);
-	TEST_IPV4_FAIL(ud, &in4addr_peer, &in4addr_my, 1234, 4325);
-	TEST_IPV4_FAIL(ud, &in4addr_peer, &in4addr_my, 1234, 4325);
-	UNREGISTER(ud);
-
-	ud = REGISTER(AF_INET6, &any_addr6, NULL, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 61400);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 61400);
-	UNREGISTER(ud);
-
-	ud = REGISTER(AF_INET6, NULL, &any_addr6, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 61400);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 61400);
-	UNREGISTER(ud);
-
-	ud = REGISTER(AF_INET6, &peer_addr6, &my_addr6, 1234, 4242);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 4242);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 1234, 4243);
-
-	ud = REGISTER(AF_INET, &peer_addr4, &my_addr4, 1234, 4242);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 1234, 4242);
-	TEST_IPV4_FAIL(ud, &in4addr_peer, &in4addr_my, 1234, 4243);
-
-	ud = REGISTER(AF_UNSPEC, NULL, NULL, 1234, 42423);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 1234, 42423);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 42423);
-
-	ud = REGISTER(AF_UNSPEC, NULL, NULL, 1234, 0);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 1234, 42422);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 42422);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 1234, 42422);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 1234, 42422);
-
-	TEST_IPV4_FAIL(ud, &in4addr_peer, &in4addr_my, 12345, 42421);
-	TEST_IPV6_FAIL(ud, &in6addr_peer, &in6addr_my, 12345, 42421);
-
-	ud = REGISTER(AF_UNSPEC, NULL, NULL, 0, 0);
-	TEST_IPV4_OK(ud, &in4addr_peer, &in4addr_my, 12345, 42421);
-	TEST_IPV6_OK(ud, &in6addr_peer, &in6addr_my, 12345, 42421);
-	TEST_IPV6_LONG_OK(ud, &in6addr_peer, &in6addr_my, 12345, 42421);
-
-	/* Remote addr same as local addr, these two will never match */
-	REGISTER(AF_INET6, &my_addr6, NULL, 1234, 4242);
-	REGISTER(AF_INET, &my_addr4, NULL, 1234, 4242);
-
-	/* IPv4 remote addr and IPv6 remote addr, impossible combination */
-	REGISTER_FAIL(&my_addr4, &my_addr6, 1234, 4242);
-
-	if (fail) {
-		DBG("Tests failed\n");
-		return false;
-	}
-
-	i--;
-	while (i) {
-		ret = net_tcp_unregister(handlers[i]);
-		if (ret < 0 && ret != -ENOENT) {
-			DBG("Cannot unregister tcp %d\n", i);
-			return false;
-		}
-
-		i--;
-	}
-
-	if (!(net_tcp_unregister(NULL) < 0)) {
-		DBG("Unregister tcp failed\n");
-		return false;
-	}
-
-	st = net_if_ipv6_addr_rm(iface, &in6addr_my);
-	if (!st) {
-		DBG("Cannot remove %s from interface %p\n",
-		    net_sprint_ipv6_addr(&in6addr_my), iface);
-		return false;
-	}
-
-	st = net_if_ipv4_addr_rm(iface, &in4addr_my);
-	if (!st) {
-		DBG("Cannot rm %s from interface %p\n",
-		    net_sprint_ipv4_addr(&in4addr_my), iface);
-		return false;
-	}
-
-	return true;
-}
-
-static bool v6_check_port_and_address(char *test_str, struct net_pkt *pkt,
-				      const struct in6_addr *expected_dst_addr,
-				      u16_t expected_dst_port)
-{
-	struct net_tcp_hdr *tcp_hdr;
-
-	tcp_hdr = net_tcp_get_hdr(pkt, NULL);
-
-	if (!net_ipv6_addr_cmp(&NET_IPV6_HDR(pkt)->src,
-			       &my_v6_addr.sin6_addr)) {
-		DBG("%s: IPv6 source address mismatch, should be %s ",
-		    test_str, net_sprint_ipv6_addr(&my_v6_addr.sin6_addr));
-		DBG("was %s\n",
-		    net_sprint_ipv6_addr(&NET_IPV6_HDR(pkt)->src));
-		return false;
-	}
-
-	if (tcp_hdr->src_port != my_v6_addr.sin6_port) {
-		DBG("%s: IPv6 source port mismatch, %d vs %d\n",
-		    test_str, ntohs(tcp_hdr->src_port),
-		    ntohs(my_v6_addr.sin6_port));
-		return false;
-	}
-
-	if (!net_ipv6_addr_cmp(expected_dst_addr, &NET_IPV6_HDR(pkt)->dst)) {
-		DBG("%s: IPv6 destination address mismatch, should be %s ",
-		    test_str, net_sprint_ipv6_addr(expected_dst_addr));
-		DBG("was %s\n",
-		    net_sprint_ipv6_addr(&NET_IPV6_HDR(pkt)->dst));
-		return false;
-	}
-
-	if (tcp_hdr->dst_port != htons(expected_dst_port)) {
-		DBG("%s: IPv6 destination port mismatch, %d vs %d\n",
-		    test_str, ntohs(tcp_hdr->dst_port),
-		    expected_dst_port);
-		return false;
-	}
-
-	return true;
-}
-
-static bool v4_check_port_and_address(char *test_str, struct net_pkt *pkt,
-				      const struct in_addr *expected_dst_addr,
-				      u16_t expected_dst_port)
-{
-	struct net_tcp_hdr *tcp_hdr;
-
-	tcp_hdr = net_tcp_get_hdr(pkt, NULL);
-
-	if (!net_ipv4_addr_cmp(&NET_IPV4_HDR(pkt)->src,
-			       &my_v4_addr.sin_addr)) {
-		DBG("%s: IPv4 source address mismatch, should be %s ",
-		    test_str, net_sprint_ipv4_addr(&my_v4_addr.sin_addr));
-		DBG("was %s\n",
-		    net_sprint_ipv4_addr(&NET_IPV4_HDR(pkt)->src));
-		return false;
-	}
-
-	if (tcp_hdr->src_port != my_v4_addr.sin_port) {
-		DBG("%s: IPv4 source port mismatch, %d vs %d\n",
-		    test_str, ntohs(tcp_hdr->src_port),
-		    ntohs(my_v4_addr.sin_port));
-		return false;
-	}
-
-	if (!net_ipv4_addr_cmp(expected_dst_addr, &NET_IPV4_HDR(pkt)->dst)) {
-		DBG("%s: IPv4 destination address mismatch, should be %s ",
-		    test_str, net_sprint_ipv4_addr(expected_dst_addr));
-		DBG("was %s\n",
-		    net_sprint_ipv4_addr(&NET_IPV4_HDR(pkt)->dst));
-		return false;
-	}
-
-	if (tcp_hdr->dst_port != htons(expected_dst_port)) {
-		DBG("%s: IPv4 destination port mismatch, %d vs %d\n",
-		    test_str, ntohs(tcp_hdr->dst_port),
-		    expected_dst_port);
-		return false;
-	}
-
-	return true;
-}
-
-static bool test_create_v6_reset_packet(void)
-{
-	struct net_tcp *tcp = v6_ctx->tcp;
-	u8_t flags = NET_TCP_RST;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v6_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv6");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!(NET_TCP_FLAGS(tcp_hdr) & NET_TCP_RST)) {
-		DBG("Reset flag not set\n");
-		return false;
-	}
-
-	if (!v6_check_port_and_address("TCP reset", pkt,
-				       &peer_v6_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v4_reset_packet(void)
-{
-	struct net_tcp *tcp = v4_ctx->tcp;
-	u8_t flags = NET_TCP_RST;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v4_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv4");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!(NET_TCP_FLAGS(tcp_hdr) & NET_TCP_RST)) {
-		DBG("Reset flag not set\n");
-		return false;
-	}
-
-	if (!v4_check_port_and_address("TCP reset", pkt,
-				       &peer_v4_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v6_syn_packet(void)
-{
-	struct net_tcp *tcp = v6_ctx->tcp;
-	u8_t flags = NET_TCP_SYN;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v6_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv6");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!(NET_TCP_FLAGS(tcp_hdr) & NET_TCP_SYN)) {
-		DBG("SYN flag not set\n");
-		return false;
-	}
-
-	if (!v6_check_port_and_address("TCP syn", pkt,
-				       &peer_v6_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v4_syn_packet(void)
-{
-	struct net_tcp *tcp = v4_ctx->tcp;
-	u8_t flags = NET_TCP_SYN;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v4_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv4");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!(NET_TCP_FLAGS(tcp_hdr) & NET_TCP_SYN)) {
-		DBG("Reset flag not set\n");
-		return false;
-	}
-
-	if (!v4_check_port_and_address("TCP syn", pkt,
-				       &peer_v4_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v6_synack_packet(void)
-{
-	struct net_tcp *tcp = v6_ctx->tcp;
-	u8_t flags = NET_TCP_SYN | NET_TCP_ACK;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v6_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv6");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!((NET_TCP_FLAGS(tcp_hdr) & NET_TCP_SYN) &&
-	      (NET_TCP_FLAGS(tcp_hdr) & NET_TCP_ACK))) {
-		DBG("SYN|ACK flag not set\n");
-		return false;
-	}
-
-	if (!v6_check_port_and_address("TCP synack", pkt,
-				       &peer_v6_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v4_synack_packet(void)
-{
-	struct net_tcp *tcp = v4_ctx->tcp;
-	u8_t flags = NET_TCP_SYN | NET_TCP_ACK;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v4_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv4");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!((NET_TCP_FLAGS(tcp_hdr) & NET_TCP_SYN) &&
-	      (NET_TCP_FLAGS(tcp_hdr) & NET_TCP_ACK))) {
-		DBG("SYN|ACK flag not set\n");
-		return false;
-	}
-
-	if (!v4_check_port_and_address("TCP synack", pkt,
-				       &peer_v4_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v6_fin_packet(void)
-{
-	struct net_tcp *tcp = v6_ctx->tcp;
-	u8_t flags = NET_TCP_FIN;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v6_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv6");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!(NET_TCP_FLAGS(tcp_hdr) & NET_TCP_FIN)) {
-		DBG("FIN flag not set\n");
-		return false;
-	}
-
-	if (!v6_check_port_and_address("TCP fin", pkt,
-				       &peer_v6_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_create_v4_fin_packet(void)
-{
-	struct net_tcp *tcp = v4_ctx->tcp;
-	u8_t flags = NET_TCP_FIN;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v4_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	net_pkt_hexdump(pkt, "TCPv4");
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		return false;
-	}
-
-	if (!(NET_TCP_FLAGS(tcp_hdr) & NET_TCP_FIN)) {
-		DBG("FIN flag not set\n");
-		return false;
-	}
-
-	if (!v4_check_port_and_address("TCP fin", pkt,
-				       &peer_v4_inaddr, PEER_TCP_PORT)) {
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_v6_seq_check(void)
-{
-	struct net_tcp *tcp = v6_ctx->tcp;
-	u8_t flags = NET_TCP_SYN;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr *tcp_hdr;
-	u32_t seq;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v6_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	tcp_hdr = net_tcp_get_hdr(pkt, NULL);
-
-	net_pkt_hexdump(pkt, "TCPv6");
-
-	seq = tcp_hdr->seq[0] << 24 |
-		tcp_hdr->seq[1] << 16 |
-		tcp_hdr->seq[2] << 8 |
-		tcp_hdr->seq[3];
-	if (seq != tcp->send_seq) {
-		DBG("Seq does not match (%u vs %u)\n",
-		    seq, tcp->send_seq);
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-static bool test_v4_seq_check(void)
-{
-	struct net_tcp *tcp = v4_ctx->tcp;
-	u8_t flags = NET_TCP_SYN;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr *tcp_hdr;
-	u32_t seq;
-	int ret;
-
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v4_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
-	}
-
-	tcp_hdr = net_tcp_get_hdr(pkt, NULL);
-
-	net_pkt_hexdump(pkt, "TCPv4");
-
-	seq = tcp_hdr->seq[0] << 24 |
-		tcp_hdr->seq[1] << 16 |
-		tcp_hdr->seq[2] << 8 |
-		tcp_hdr->seq[3];
-	if (seq != tcp->send_seq) {
-		DBG("Seq does not match (%u vs %u)\n",
-		    seq, tcp->send_seq);
-		return false;
-	}
-
-	net_pkt_unref(pkt);
-
-	return true;
-}
-
-#if 0
-static void connect_v6_cb(struct net_context *context, void *user_data)
-{
-	if (POINTER_TO_INT(user_data) != AF_INET6) {
-		fail = true;
-	}
-
-	fail = false;
-
-	connect_cb_called = true;
-
-	DBG("IPv6 connect cb called\n");
-}
-
-static void connect_v4_cb(struct net_context *context, void *user_data)
-{
-	if (POINTER_TO_INT(user_data) != AF_INET) {
-		fail = true;
-	}
-
-	fail = false;
-
-	connect_cb_called = true;
-	k_sem_give(&wait_connect);
-
-	DBG("IPv4 connect cb called\n");
-}
-#endif
-
-#if 0
-static bool test_create_v6_data_packet(void)
-{
-
-	return true;
-}
-#endif
 
 struct net_tcp_context net_tcp_context_data;
-struct net_tcp_context net_tcp_context_data_peer;
 
-static struct dummy_api net_tcp_if_api = {
+static DEVICE_API(dummy, net_tcp_if_api) = {
 	.iface_api.init = net_tcp_iface_init,
 	.send = tester_send,
 };
 
-static struct dummy_api net_tcp_if_api_peer = {
-	.iface_api.init = net_tcp_iface_init,
-	.send = tester_send_peer,
-};
-
-#define _ETH_L2_LAYER DUMMY_L2
-#define _ETH_L2_CTX_TYPE NET_L2_GET_CTX_TYPE(DUMMY_L2)
-
-NET_DEVICE_INIT_INSTANCE(net_tcp_test, "net_tcp_test", host,
-		net_tcp_dev_init, &net_tcp_context_data, NULL,
+NET_DEVICE_INIT(net_tcp_test, "net_tcp_test",
+		net_tcp_dev_init, NULL,
+		&net_tcp_context_data, NULL,
 		CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		&net_tcp_if_api, _ETH_L2_LAYER, _ETH_L2_CTX_TYPE, 127);
+		&net_tcp_if_api, DUMMY_L2,
+		NET_L2_GET_CTX_TYPE(DUMMY_L2), 127);
 
-NET_DEVICE_INIT_INSTANCE(net_tcp_test_peer, "net_tcp_test_peer", peer,
-		 net_tcp_dev_init, &net_tcp_context_data_peer, NULL,
-		 CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		 &net_tcp_if_api_peer, _ETH_L2_LAYER, _ETH_L2_CTX_TYPE, 127);
-
-static bool test_init_tcp_context(void)
+static void test_sem_give(void)
 {
-	struct net_if *iface = my_iface;
-	struct net_if_addr *ifaddr;
-	int ret;
-
-	ifaddr = net_if_ipv6_addr_add(iface, &my_v6_inaddr,
-				      NET_ADDR_MANUAL, 0);
-	if (!ifaddr) {
-		DBG("Cannot add %s to interface %p\n",
-		       net_sprint_ipv6_addr(&my_v6_inaddr), iface);
-		return false;
-	}
-
-	ifaddr = net_if_ipv4_addr_add(iface, &my_v4_inaddr,
-				      NET_ADDR_MANUAL, 0);
-	if (!ifaddr) {
-		DBG("Cannot add %s to interface %p\n",
-		       net_sprint_ipv4_addr(&my_v4_inaddr), iface);
-		return false;
-	}
-
-	ret = net_context_get(AF_INET6, SOCK_STREAM, IPPROTO_TCP, &v6_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context get v6 test failed.\n");
-		return false;
-	}
-
-	if (!v6_ctx) {
-		TC_ERROR("Got NULL v6 context\n");
-		return false;
-	}
-
-	net_ipaddr_copy(&my_v6_addr.sin6_addr, &my_v6_inaddr);
-	my_v6_addr.sin6_family = AF_INET6;
-	my_v6_addr.sin6_port = htons(MY_TCP_PORT);
-
-	net_ipaddr_copy(&peer_v6_addr.sin6_addr, &peer_v6_inaddr);
-	peer_v6_addr.sin6_family = AF_INET6;
-	peer_v6_addr.sin6_port = htons(PEER_TCP_PORT);
-
-	ret = net_context_bind(v6_ctx, (struct sockaddr *)&my_v6_addr,
-			       sizeof(my_v6_addr));
-	if (ret) {
-		TC_ERROR("Context bind v6 test failed (%d)\n", ret);
-		return false;
-	}
-
-	ret = net_context_get(AF_INET, SOCK_STREAM, IPPROTO_TCP, &v4_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context get v4 test failed.\n");
-		return false;
-	}
-
-	if (!v4_ctx) {
-		TC_ERROR("Got NULL v4 context\n");
-		return false;
-	}
-
-	net_ipaddr_copy(&my_v4_addr.sin_addr, &my_v4_inaddr);
-	my_v4_addr.sin_family = AF_INET;
-	my_v4_addr.sin_port = htons(MY_TCP_PORT);
-
-	net_ipaddr_copy(&peer_v4_addr.sin_addr, &peer_v4_inaddr);
-	peer_v4_addr.sin_family = AF_INET;
-	peer_v4_addr.sin_port = htons(PEER_TCP_PORT);
-
-	ret = net_context_bind(v4_ctx, (struct sockaddr *)&my_v4_addr,
-			       sizeof(my_v4_addr));
-	if (ret) {
-		TC_ERROR("Context bind v4 test failed (%d)\n", ret);
-		return false;
-	}
-
-	return true;
+	sem = false;
+	k_sem_give(&test_sem);
 }
 
-/* Receive window helper function copied from tcp.c */
-static inline u32_t get_recv_wnd(struct net_tcp *tcp)
+static void test_sem_take(k_timeout_t timeout, int line)
 {
-	ARG_UNUSED(tcp);
+	sem = true;
 
-	/* We don't queue received data inside the stack, we hand off
-	 * packets to synchronous callbacks (who can queue if they
-	 * want, but it's not our business).  So the available window
-	 * size is always the same.  There are two configurables to
-	 * check though.
-	 */
-	return MIN(NET_TCP_MAX_WIN, NET_TCP_BUF_MAX_LEN);
+	if (k_sem_take(&test_sem, timeout) != 0) {
+		zassert_true(false, "semaphore timed out (line %d)", line);
+	}
 }
 
-static bool test_tcp_seq_validity(void)
+static void test_sem_take_failure(k_timeout_t timeout, int line)
 {
-	struct net_tcp *tcp = v6_ctx->tcp;
-	u8_t flags = NET_TCP_RST;
-	struct net_pkt *pkt = NULL;
-	struct net_tcp_hdr hdr, *tcp_hdr;
-	int ret;
+	sem = true;
 
-	ret = net_tcp_prepare_segment(tcp, flags, NULL, 0, NULL,
-				      (struct sockaddr *)&peer_v6_addr, &pkt);
-	if (ret) {
-		DBG("Prepare segment failed (%d)\n", ret);
-		return false;
+	if (k_sem_take(&test_sem, timeout) == 0) {
+		zassert_true(false, "semaphore succeed out (line %d)", line);
 	}
-
-	tcp_hdr = net_tcp_get_hdr(pkt, &hdr);
-	if (!tcp_hdr) {
-		DBG("Grabbing TCP hdr failed\n");
-		return false;
-	}
-
-	tcp->send_ack = sys_get_be32(tcp_hdr->seq) -
-		get_recv_wnd(tcp) / 2U;
-	if (!net_tcp_validate_seq(tcp, tcp_hdr)) {
-		DBG("1) Sequence validation failed (send_ack %u vs seq %u)\n",
-		    tcp->send_ack, sys_get_be32(tcp_hdr->seq));
-		return false;
-	}
-
-	tcp->send_ack = sys_get_be32(tcp_hdr->seq);
-	if (!net_tcp_validate_seq(tcp, tcp_hdr)) {
-		DBG("2) Sequence validation failed (send_ack %u vs seq %u)\n",
-		    tcp->send_ack, sys_get_be32(tcp_hdr->seq));
-		return false;
-	}
-
-	tcp->send_ack = sys_get_be32(tcp_hdr->seq) +
-		get_recv_wnd(tcp) * 2U;
-	if (net_tcp_validate_seq(tcp, tcp_hdr)) {
-		DBG("3) Sequence validation failed (send_ack %u vs seq %u)\n",
-		    tcp->send_ack, sys_get_be32(tcp_hdr->seq));
-		return false;
-	}
-
-	tcp->send_ack = sys_get_be32(tcp_hdr->seq) -
-		get_recv_wnd(tcp) * 2U;
-	if (net_tcp_validate_seq(tcp, tcp_hdr)) {
-		DBG("4) Sequence validation failed (send_ack %u vs seq %u)\n",
-		    tcp->send_ack, sys_get_be32(tcp_hdr->seq));
-		return false;
-	}
-
-	return true;
 }
 
-static bool test_init_tcp_reply_context(void)
+/* The stack offers SACK permitted when either side of SACK is enabled */
+#define TCP_SACK_OFFERED                                                                           \
+	(IS_ENABLED(CONFIG_NET_TCP_SACK_RECV) || IS_ENABLED(CONFIG_NET_TCP_SACK_SEND))
+
+/* MSS carried by tcp_options[] */
+#define TESTER_MSS 1460
+
+static uint8_t tcp_options[20] = {
+	0x02, 0x04, 0x05, 0xb4, /* Max segment */
+	0x04, 0x02, /* SACK */
+	0x08, 0x0a, 0xc2, 0x7b, 0xef, 0x0f, 0x00, 0x00, 0x00, 0x00, /* Time */
+	0x01, /* NOP */
+	0x03, 0x03, 0x07 /* Win scale*/ };
+
+/* Window scale shift count carried by tcp_options[] */
+#define TESTER_WS_SHIFT 7U
+
+/* Window scale shift count of 15, above the limit of RFC 7323 */
+static uint8_t tcp_ws15_options[4] = {
+	0x01, /* NOP */
+	0x03, 0x03, 0x0f /* Win scale */ };
+
+/* Window scale option on a segment without SYN, which must be ignored */
+static uint8_t tcp_ws_late_options[4] = {
+	0x01, /* NOP */
+	0x03, 0x03, 0x03 /* Win scale */ };
+
+/* Window field the tester advertises */
+static uint16_t tester_win = NET_IPV6_MTU;
+
+/* Options a peer sends after the handshake: a single SACK block. */
+static uint8_t tcp_sack_options[12] = {
+	0x01, 0x01, /* NOP, NOP */
+	0x05, 0x0a, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0xc8 /* SACK 100-200 */ };
+
+/* MSS the tester offers in the SACK tests, below the MSS the MTU of the
+ * test interface allows
+ */
+#define TESTER_SACK_MSS 80U
+
+/* Offset of segment n in the SACK tests, with full-sized and with small
+ * segments
+ */
+#define SEG(n) ((n) * TESTER_SACK_MSS)
+#define SMALL_SEG(n) ((n) * 20U)
+
+/* Options on the SYN-ACK of the SACK tests */
+static uint8_t tcp_sack_syn_options[8] = {
+	0x02, 0x04, 0x00, TESTER_SACK_MSS, /* Max segment */
+	0x01, 0x01, /* NOP, NOP */
+	0x04, 0x02 /* SACK permitted */ };
+
+/* Options on the other segments of the SACK tests */
+static uint8_t tester_sack_opts[4 + (NET_TCP_SACK_MAX_BLOCKS * NET_TCP_SACK_BLOCK_SIZE)];
+static uint8_t tester_sack_opts_len;
+
+/* Options the tester puts on the segment it is about to send. */
+static uint8_t tester_options(uint8_t flags, const uint8_t **opts)
 {
-	struct net_if *iface = peer_iface;
-	struct net_if_addr *ifaddr;
-	int ret;
+	switch (test_case_no) {
+	case TEST_SERVER_WITH_OPTIONS_IPV4:
+	case TEST_SERVER_SYN_ACK_RESEND:
+		if ((flags & SYN) != 0) {
+			*opts = tcp_options;
+			return sizeof(tcp_options);
+		}
+		break;
+	case TEST_SERVER_MSS_AFTER_OPTIONS:
+		if ((flags & SYN) != 0) {
+			*opts = tcp_options;
+			return sizeof(tcp_options);
+		}
 
-	ifaddr = net_if_ipv6_addr_add(iface, &peer_v6_inaddr, NET_ADDR_MANUAL,
-				      0);
-	if (!ifaddr) {
-		DBG("Cannot add %s to interface %p\n",
-		    net_sprint_ipv6_addr(&peer_v6_inaddr), iface);
-		return false;
+		*opts = tcp_sack_options;
+		return sizeof(tcp_sack_options);
+	case TEST_CLIENT_WIN_SCALE:
+		if ((flags & SYN) != 0) {
+			*opts = tcp_options;
+			return sizeof(tcp_options);
+		}
+
+		*opts = tcp_ws_late_options;
+		return sizeof(tcp_ws_late_options);
+	case TEST_CLIENT_WIN_SCALE_CLAMP:
+		if ((flags & SYN) != 0) {
+			*opts = tcp_ws15_options;
+			return sizeof(tcp_ws15_options);
+		}
+		break;
+	case TEST_SERVER_WIN_SCALE:
+		if ((flags & SYN) != 0) {
+			*opts = tcp_options;
+			return sizeof(tcp_options);
+		}
+		break;
+	case TEST_CLIENT_SACK:
+		if ((flags & SYN) != 0) {
+			*opts = tcp_sack_syn_options;
+			return sizeof(tcp_sack_syn_options);
+		}
+
+		*opts = tester_sack_opts;
+		return tester_sack_opts_len;
+	default:
+		break;
 	}
 
-	ifaddr = net_if_ipv4_addr_add(iface, &peer_v4_inaddr, NET_ADDR_MANUAL,
-				      0);
-	if (!ifaddr) {
-		DBG("Cannot add %s to interface %p\n",
-		    net_sprint_ipv4_addr(&peer_v4_inaddr), iface);
-		return false;
-	}
-
-	ret = net_context_get(AF_INET6, SOCK_STREAM, IPPROTO_TCP,
-			      &reply_v6_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context get reply v6 test failed.\n");
-		return false;
-	}
-
-	if (!reply_v6_ctx) {
-		TC_ERROR("Got NULL reply v6 context\n");
-		return false;
-	}
-
-	ret = net_context_bind(reply_v6_ctx, (struct sockaddr *)&peer_v6_addr,
-			       sizeof(peer_v6_addr));
-	if (ret) {
-		TC_ERROR("Context bind reply v6 test failed (%d)\n", ret);
-		return false;
-	}
-
-	ret = net_context_get(AF_INET, SOCK_STREAM, IPPROTO_TCP,
-			      &reply_v4_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context get reply v4 test failed.\n");
-		return false;
-	}
-
-	if (!reply_v4_ctx) {
-		TC_ERROR("Got NULL reply v4 context\n");
-		return false;
-	}
-
-	ret = net_context_bind(reply_v4_ctx, (struct sockaddr *)&peer_v4_addr,
-			       sizeof(peer_v4_addr));
-	if (ret) {
-		TC_ERROR("Context bind reply v4 test failed (%d)\n", ret);
-		return false;
-	}
-
-	return true;
+	*opts = NULL;
+	return 0;
 }
 
-static void accept_v6_cb(struct net_context *new_context,
-			 struct sockaddr *addr,
-			 socklen_t addrlen,
-			 int error,
-			 void *user_data)
+static struct net_pkt *tester_prepare_tcp_pkt(net_sa_family_t af,
+					      uint16_t src_port,
+					      uint16_t dst_port,
+					      uint8_t flags,
+					      const uint8_t *data,
+					      size_t len)
 {
-	DBG("error %d\n", error);
-}
+	NET_PKT_DATA_ACCESS_DEFINE(tcp_access, struct tcphdr);
+	struct net_pkt *pkt;
+	struct tcphdr *th;
+	const uint8_t *opts;
+	uint8_t opts_len = tester_options(flags, &opts);
+	int ret = -EINVAL;
 
-static void accept_v4_cb(struct net_context *new_context,
-			 struct sockaddr *addr,
-			 socklen_t addrlen,
-			 int error,
-			 void *user_data)
-{
-	DBG("error %d\n", error);
-}
-
-static bool test_init_tcp_accept(void)
-{
-	int ret;
-
-	ret = net_context_listen(reply_v6_ctx, 0);
-	if (ret) {
-		TC_ERROR("Context listen v6 test failed (%d)\n", ret);
-		return false;
+	/* Allocate buffer */
+	pkt = net_pkt_alloc_with_buffer(net_iface,
+					sizeof(struct tcphdr) + len + opts_len,
+					af, NET_IPPROTO_TCP, K_NO_WAIT);
+	if (!pkt) {
+		return NULL;
 	}
 
-	ret = net_context_accept(reply_v6_ctx, accept_v6_cb, K_NO_WAIT,
-				 INT_TO_POINTER(AF_INET6));
-	if (ret) {
-		TC_ERROR("Context accept v6 test failed (%d)\n", ret);
-		return false;
-	}
-
-	ret = net_context_listen(reply_v4_ctx, 0);
-	if (ret) {
-		TC_ERROR("Context listen v4 test failed (%d)\n", ret);
-		return false;
-	}
-
-	ret = net_context_accept(reply_v4_ctx, accept_v4_cb, K_NO_WAIT,
-				 INT_TO_POINTER(AF_INET));
-	if (ret) {
-		TC_ERROR("Context accept v4 test failed (%d)\n", ret);
-		return false;
-	}
-
-	DBG("Waiting a connection...\n");
-
-	return true;
-}
-
-#if 0
-static bool test_init_tcp_connect(void)
-{
-	int ret;
-
-	fail = false;
-	syn_v6_sent = true;
-
-	ret = net_context_connect(v6_ctx, (struct sockaddr *)&peer_v6_addr,
-				  sizeof(peer_v6_addr), connect_v6_cb,
-				  0, INT_TO_POINTER(AF_INET6));
-	if (ret) {
-		TC_ERROR("Context connect v6 test failed (%d)\n", ret);
-		return false;
-	}
-
-	if (k_sem_take(&wait_in_accept, WAIT_TIME_LONG)) {
-		TC_ERROR("Timeout while waiting data back\n");
-		return false;
-	}
-
-	if (!accept_cb_called) {
-		TC_ERROR("No IPv6 accept cb called on time, "
-			 "TCP accept test failed\n");
-		return false;
-	}
-	accept_cb_called = false;
-
-	ret = net_context_connect(v6_ctx, (struct sockaddr *)&my_v6_addr,
-				  sizeof(my_v6_addr), connect_v6_cb,
-				  0, INT_TO_POINTER(AF_INET6));
-	if (ret || fail) {
-		TC_ERROR("Context connect v6 test failed (%d)\n", ret);
-		return false;
-	}
-
-	DBG("Waiting v6 connection\n");
-
-	if (k_sem_take(&wait_connect, WAIT_TIME_LONG)) {
-		TC_ERROR("Timeout while waiting data back\n");
-		return false;
-	}
-
-	if (!connect_cb_called) {
-		TC_ERROR("No IPv6 connect cb called on time, "
-			 "TCP connect test failed\n");
-		return false;
-	}
-	connect_cb_called = false;
-
-	ret = net_context_connect(v4_ctx, (struct sockaddr *)&my_v4_addr,
-				  sizeof(my_v4_addr), connect_v4_cb,
-				  0, INT_TO_POINTER(AF_INET));
-	if (ret || fail) {
-		TC_ERROR("Context connect v4 test failed (%d)\n", ret);
-		return false;
-	}
-
-	k_sem_take(&wait_connect, WAIT_TIME);
-	if (!connect_cb_called) {
-		TC_ERROR("No IPv4 connect cb called on time, "
-			 "TCP connect test failed\n");
-		return false;
-	}
-	connect_cb_called = false;
-
-	return true;
-}
-#endif
-
-static bool test_init(void)
-{
-	struct net_if *iface = net_if_get_default();
-	struct net_if_addr *ifaddr;
-	const struct dummy_api *api;
-
-	if (!iface) {
-		TC_ERROR("Interface is NULL\n");
-		return false;
-	}
-
-	/* Make sure that we always use the correct network interface when
-	 * simulating the local and peer devices. To do this, we check what
-	 * device API corresponds to what network interface sending function.
-	 * This way we can use the correct network interface to set the IP
-	 * addresses etc.
-	 * The network interfaces might be set in different order depending on
-	 * used target board and linker. We cannot guarantee that network
-	 * interfaces are always set the same way in the linker section.
-	 */
-	api = net_if_get_device(iface)->driver_api;
-	if (api->send != tester_send) {
-		my_iface = iface + 1;
-		peer_iface = iface;
+	/* Create IP header */
+	if (af == NET_AF_INET) {
+		ret = net_ipv4_create(pkt, &peer_addr, &my_addr);
+	} else if (af == NET_AF_INET6) {
+		ret = net_ipv6_create(pkt, &peer_addr_v6, &my_addr_v6);
 	} else {
-		my_iface = iface;
-		peer_iface = iface + 1;
+		goto fail;
 	}
 
-	iface = my_iface;
-
-	ifaddr = net_if_ipv6_addr_add(iface, &my_v6_inaddr,
-				      NET_ADDR_MANUAL, 0);
-	if (!ifaddr) {
-		TC_ERROR("Cannot add address\n");
-		return false;
+	/* Create TCP header */
+	if (ret < 0) {
+		goto fail;
 	}
 
-	net_ipaddr_copy(&any_addr6.sin6_addr, &sin6_addr_any);
-	any_addr6.sin6_family = AF_INET6;
-
-	net_ipaddr_copy(&any_addr4.sin_addr, &sin_addr_any);
-	any_addr4.sin_family = AF_INET;
-
-	k_sem_init(&wait_connect, 0, UINT_MAX);
-
-	return true;
-}
-
-static bool test_cleanup(void)
-{
-	int ret;
-
-	ret = net_context_put(v6_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context free v6 failed.\n");
-		return false;
+	th = (struct tcphdr *)net_pkt_get_data(pkt, &tcp_access);
+	if (!th) {
+		goto fail;
 	}
 
-	ret = net_context_put(v4_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context free v4 failed.\n");
-		return false;
+	memset(th, 0U, sizeof(struct tcphdr));
+
+	th->th_sport = src_port;
+	th->th_dport = dst_port;
+
+	th->th_off = 5U + opts_len / 4U;
+
+	th->th_flags = flags;
+	th->th_win = net_htons(tester_win);
+	th->th_seq = net_htonl(seq);
+
+	if (ACK & flags) {
+		th->th_ack = net_htonl(ack);
 	}
 
-	ret = net_context_put(reply_v6_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context free reply v6 failed.\n");
-		return false;
+	ret = net_pkt_set_data(pkt, &tcp_access);
+	if (ret < 0) {
+		goto fail;
 	}
 
-	ret = net_context_put(reply_v4_ctx);
-	if (ret != 0) {
-		TC_ERROR("Context free reply v4 failed.\n");
-		return false;
-	}
-
-	return true;
-}
-
-static const struct {
-	const char *name;
-	bool (*func)(void);
-} tests[] = {
-	{ "test TCP init", test_init },
-	{ "test TCP register/unregister port cb", test_register },
-	{ "test TCP context init", test_init_tcp_context },
-	{ "test IPv6 TCP reset packet creation", test_create_v6_reset_packet },
-	{ "test IPv4 TCP reset packet creation", test_create_v4_reset_packet },
-	{ "test IPv6 TCP syn packet creation", test_create_v6_syn_packet },
-	{ "test IPv4 TCP syn packet creation", test_create_v4_syn_packet },
-	{ "test IPv6 TCP synack packet create", test_create_v6_synack_packet },
-	{ "test IPv4 TCP synack packet create", test_create_v4_synack_packet },
-	{ "test IPv6 TCP fin packet creation", test_create_v6_fin_packet },
-	{ "test IPv4 TCP fin packet creation", test_create_v4_fin_packet },
-	{ "test IPv6 TCP seq check", test_v6_seq_check },
-	{ "test IPv4 TCP seq check", test_v4_seq_check },
-	{ "test TCP seq validity", test_tcp_seq_validity },
-	{ "test TCP reply context init", test_init_tcp_reply_context },
-	{ "test TCP accept init", test_init_tcp_accept },
-#if 0
-	/* TBD: more tests are needed */
-	{ "test TCP connect init", test_init_tcp_connect },
-	{ "test IPv6 TCP data packet creation", test_create_v6_data_packet },
-	{ "test IPv4 TCP data packet creation", test_create_v4_data_packet },
-#endif
-	{ "test cleanup", test_cleanup },
-};
-
-void main(void)
-{
-	int count, pass;
-
-	for (count = 0, pass = 0; count < ARRAY_SIZE(tests); count++) {
-		TC_START(tests[count].name);
-		test_failed = false;
-		if (!tests[count].func() || test_failed) {
-			TC_END(FAIL, "failed\n");
-		} else {
-			TC_END(PASS, "passed\n");
-			pass++;
+	if (opts_len > 0) {
+		ret = net_pkt_write(pkt, opts, opts_len);
+		if (ret < 0) {
+			goto fail;
 		}
 	}
 
-	TC_END_REPORT(((pass != ARRAY_SIZE(tests)) ? TC_FAIL : TC_PASS));
+	if (data && len) {
+		ret = net_pkt_write(pkt, data, len);
+		if (ret < 0) {
+			goto fail;
+		}
+	}
+
+	net_pkt_cursor_init(pkt);
+
+	if (af == NET_AF_INET) {
+		ret = net_ipv4_finalize(pkt, NET_IPPROTO_TCP);
+	} else if (af == NET_AF_INET6) {
+		ret = net_ipv6_finalize(pkt, NET_IPPROTO_TCP);
+	} else {
+		goto fail;
+	}
+
+	if (ret < 0) {
+		goto fail;
+	}
+
+	return pkt;
+fail:
+	net_pkt_unref(pkt);
+	return NULL;
 }
+
+static struct net_pkt *prepare_syn_packet(net_sa_family_t af, uint16_t src_port,
+					  uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, SYN, NULL, 0U);
+}
+
+static struct net_pkt *prepare_syn_ack_packet(net_sa_family_t af, uint16_t src_port,
+					      uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, SYN | ACK,
+				      NULL, 0U);
+}
+
+static struct net_pkt *prepare_rst_ack_packet(net_sa_family_t af, uint16_t src_port,
+					      uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, RST | ACK,
+				      NULL, 0U);
+}
+
+static struct net_pkt *prepare_ack_packet(net_sa_family_t af, uint16_t src_port,
+					  uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, ACK, NULL, 0U);
+}
+
+static struct net_pkt *prepare_data_packet(net_sa_family_t af, uint16_t src_port,
+					   uint16_t dst_port,
+					   const uint8_t *data,
+					   size_t len)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, PSH | ACK, data,
+				      len);
+}
+
+static struct net_pkt *prepare_fin_ack_packet(net_sa_family_t af, uint16_t src_port,
+					      uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, FIN | ACK,
+				      NULL, 0U);
+}
+
+static struct net_pkt *prepare_fin_packet(net_sa_family_t af, uint16_t src_port,
+					  uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, FIN, NULL, 0U);
+}
+
+static struct net_pkt *prepare_rst_packet(net_sa_family_t af, uint16_t src_port,
+					  uint16_t dst_port)
+{
+	return tester_prepare_tcp_pkt(af, src_port, dst_port, RST, NULL, 0U);
+}
+
+static bool is_icmp_pkt(struct net_pkt *pkt)
+{
+	if (net_pkt_family(pkt) == NET_AF_INET) {
+		return NET_IPV4_HDR(pkt)->proto == NET_IPPROTO_ICMP;
+	} else {
+		return NET_IPV6_HDR(pkt)->nexthdr == NET_IPPROTO_ICMPV6;
+	}
+}
+
+static int read_tcp_header(struct net_pkt *pkt, struct tcphdr *th)
+{
+	int ret;
+
+	net_pkt_cursor_init(pkt);
+	net_pkt_set_overwrite(pkt, true);
+
+	ret = net_pkt_skip(pkt, net_pkt_ip_hdr_len(pkt) +
+			   net_pkt_ip_opts_len(pkt));
+	if (ret < 0) {
+		goto fail;
+	}
+
+	ret = net_pkt_read(pkt, th, sizeof(struct tcphdr));
+	if (ret < 0) {
+		goto fail;
+	}
+
+	net_pkt_cursor_init(pkt);
+
+	return 0;
+fail:
+	return -EINVAL;
+}
+
+/*
+ * Walk the option list of a received segment. Reports whether SACK permitted
+ * was offered, the MSS if one is present (0 otherwise), the window scale
+ * shift count if the option is present (-1 otherwise), and the edges of the
+ * first SACK block if one is present.
+ */
+static int read_tcp_options(struct net_pkt *pkt, struct tcphdr *th,
+			    bool *sack_perm, uint16_t *mss, int *wnd_shift,
+			    uint32_t *left, uint32_t *right)
+{
+	uint8_t opts[40];
+	size_t len = (th->th_off - 5) * 4;
+	size_t i = 0;
+	int ret;
+
+	*sack_perm = false;
+	if (mss != NULL) {
+		*mss = 0;
+	}
+	if (wnd_shift != NULL) {
+		*wnd_shift = -1;
+	}
+	if (left != NULL) {
+		*left = 0;
+		*right = 0;
+	}
+
+	if (len == 0) {
+		return 0;
+	}
+
+	if (len > sizeof(opts)) {
+		return -EINVAL;
+	}
+
+	net_pkt_cursor_init(pkt);
+	net_pkt_set_overwrite(pkt, true);
+
+	ret = net_pkt_skip(pkt, net_pkt_ip_hdr_len(pkt) +
+			   net_pkt_ip_opts_len(pkt) + sizeof(struct tcphdr));
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = net_pkt_read(pkt, opts, len);
+	if (ret < 0) {
+		return ret;
+	}
+
+	net_pkt_cursor_init(pkt);
+
+	while (i < len) {
+		uint8_t kind = opts[i];
+		uint8_t opt_len;
+
+		if (kind == NET_TCP_END_OPT) {
+			break;
+		}
+
+		if (kind == NET_TCP_NOP_OPT) {
+			i++;
+			continue;
+		}
+
+		if (i + 1 >= len) {
+			return -EINVAL;
+		}
+
+		opt_len = opts[i + 1];
+		if (opt_len < 2 || i + opt_len > len) {
+			return -EINVAL;
+		}
+
+		if (kind == NET_TCP_SACK_PERM_OPT && opt_len == 2) {
+			*sack_perm = true;
+		} else if (kind == NET_TCP_MSS_OPT && mss != NULL &&
+			   opt_len == NET_TCP_MSS_SIZE) {
+			*mss = net_ntohs(UNALIGNED_GET(
+				(uint16_t *)&opts[i + 2]));
+		} else if (kind == NET_TCP_WINDOW_SCALE_OPT && wnd_shift != NULL &&
+			   opt_len == NET_TCP_WINDOW_SCALE_SIZE) {
+			*wnd_shift = opts[i + 2];
+		} else if (kind == NET_TCP_SACK_OPT && left != NULL &&
+			   opt_len >= 2 + 8) {
+			*left = net_ntohl(UNALIGNED_GET(
+				(uint32_t *)&opts[i + 2]));
+			*right = net_ntohl(UNALIGNED_GET(
+				(uint32_t *)&opts[i + 6]));
+		}
+
+		i += opt_len;
+	}
+
+	return 0;
+}
+
+/* TX intercept hook used by test_contiguous_tx. It exercises the tcp_send_cb
+ * branch of tcp_out_ext(), records how the data segment was assembled, and
+ * then hands the packet to the normal send path. The hook takes ownership of
+ * pkt: net_send_data() consumes the reference on success, and we release it
+ * explicitly on failure.
+ */
+static int test_tcp_send_cb(struct net_pkt *pkt)
+{
+	struct tcphdr th;
+	int ret;
+
+	send_cb_total_calls++;
+
+	if (read_tcp_header(pkt, &th) == 0 && (th.th_flags & PSH)) {
+		size_t hdr_len = net_pkt_ip_hdr_len(pkt) +
+				 net_pkt_ip_opts_len(pkt) + (th.th_off * 4U);
+		struct net_buf *buf = pkt->buffer;
+		int frags = 0;
+
+		while (buf != NULL) {
+			frags++;
+			buf = buf->frags;
+		}
+
+		send_cb_data_calls++;
+		send_cb_data_frags = frags;
+		send_cb_data_payload_len = net_pkt_get_len(pkt) - hdr_len;
+	}
+
+	/* Restore the packet state that read_tcp_header() changed before the
+	 * packet continues down the send path.
+	 */
+	net_pkt_set_overwrite(pkt, false);
+	net_pkt_cursor_init(pkt);
+
+	ret = net_send_data(pkt);
+	if (ret < 0) {
+		net_pkt_unref(pkt);
+	}
+
+	return ret;
+}
+
+static int tester_send(const struct device *dev, struct net_pkt *pkt)
+{
+	struct tcphdr th;
+	int ret;
+
+	/* Ignore ICMP explicitly */
+	if (is_icmp_pkt(pkt)) {
+		return 0;
+	}
+
+	ret = read_tcp_header(pkt, &th);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	switch (test_case_no) {
+	case TEST_CLIENT_IPV4:
+	case TEST_CLIENT_IPV6:
+		if (th.th_flags & SYN) {
+			bool sack_perm;
+			int wnd_shift;
+
+			zassert_ok(read_tcp_options(pkt, &th, &sack_perm,
+						    NULL, &wnd_shift, NULL, NULL),
+				   "Cannot read TCP options");
+			/* SACK is offered only when one side of it is
+			 * enabled.
+			 */
+			zassert_equal(sack_perm, TCP_SACK_OFFERED,
+				      "SACK permitted in the SYN does not "
+				      "match the SACK configuration");
+			zexpect_equal(wnd_shift >= 0,
+				      IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE),
+				      "Window scale in the SYN does not match "
+				      "CONFIG_NET_TCP_WINDOW_SCALE");
+		}
+		handle_client_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_WITH_OPTIONS_IPV4:
+		if ((th.th_flags & SYN) && (th.th_flags & ACK)) {
+			bool sack_perm;
+			int wnd_shift;
+
+			zassert_ok(read_tcp_options(pkt, &th, &sack_perm,
+						    NULL, &wnd_shift, NULL, NULL),
+				   "Cannot read TCP options");
+			/* The peer offered SACK and window scaling; they are
+			 * offered back only when enabled here.
+			 */
+			zassert_equal(sack_perm, TCP_SACK_OFFERED,
+				      "SACK permitted in the SYN-ACK does not "
+				      "match the SACK configuration");
+			zexpect_equal(wnd_shift >= 0,
+				      IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE),
+				      "Window scale in the SYN-ACK does not "
+				      "match CONFIG_NET_TCP_WINDOW_SCALE");
+			zexpect_true(wnd_shift <= (int)NET_TCP_MAX_WINDOW_SHIFT,
+				     "Window scale shift %d above 14", wnd_shift);
+		}
+		handle_server_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_IPV4:
+	case TEST_SERVER_IPV6:
+		if ((th.th_flags & SYN) && (th.th_flags & ACK)) {
+			bool sack_perm;
+			int wnd_shift;
+
+			zassert_ok(read_tcp_options(pkt, &th, &sack_perm,
+						    NULL, &wnd_shift, NULL, NULL),
+				   "Cannot read TCP options");
+			/* The peer did not offer window scaling */
+			zexpect_equal(wnd_shift, -1,
+				      "Window scale in the SYN-ACK without an offer");
+		}
+		handle_server_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_MSS_AFTER_OPTIONS:
+		handle_server_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_SYN_RESEND:
+		handle_syn_resend(pkt, &th);
+		break;
+	case TEST_SERVER_SYN_ACK_RESEND:
+		handle_syn_ack_resend(pkt, &th);
+		break;
+	case TEST_CLIENT_WIN_SCALE:
+	case TEST_CLIENT_WIN_SCALE_NO_PEER:
+	case TEST_CLIENT_WIN_SCALE_CLAMP:
+		handle_win_scale_client(pkt, &th);
+		break;
+	case TEST_SERVER_BUF_INHERIT:
+	case TEST_SERVER_WIN_SCALE:
+		handle_server_handshake(pkt, &th);
+		break;
+	case TEST_CLIENT_RTT:
+	case TEST_CLIENT_SACK:
+		handle_rtt_client(pkt, &th);
+		break;
+	case TEST_SERVER_RTT:
+		handle_server_rtt(&th);
+		break;
+	case TEST_ADVERTISED_RECV_WINDOW:
+		handle_advertised_recv_window(&th);
+		break;
+	case TEST_CLIENT_FIN_WAIT_2_IPV4:
+		handle_client_fin_wait_2_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_CLOSING_IPV6:
+		handle_client_closing_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_RECV_OUT_OF_ORDER_DATA:
+		handle_server_recv_out_of_order(pkt);
+		break;
+	case TEST_CLIENT_FIN_WAIT_1_RETRANSMIT_IPV4:
+		handle_data_fin1_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_DATA_DURING_FIN_1_IPV4:
+		handle_data_during_fin1_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_SYN_RST_ACK:
+		handle_syn_rst_ack(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_PEER_CLOSE_ON_CONNECT:
+		handle_client_peer_close_on_connect(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_RST_ON_CLOSED_PORT:
+		handle_server_rst_on_closed_port(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_RST_ON_CLOSED_PORT_FIN:
+		handle_server_rst_on_closed_port_fin(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_RST_ON_LISTENING_PORT_NO_ACTIVE_CONNECTION:
+		handle_server_rst_on_listening_port(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_RST_ON_UNEXPECTED_ACK_ON_SYN:
+		handle_syn_invalid_ack(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_CLOSING_FAILURE_IPV6:
+		handle_client_closing_failure_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_FIN_WAIT_2_IPV4_FAILURE:
+		handle_client_fin_wait_2_failure_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_FIN_ACK_WITH_DATA:
+		handle_client_fin_ack_with_data_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_CLIENT_SEQ_VALIDATION:
+		handle_client_seq_validation_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_ACK_VALIDATION:
+		handle_server_ack_validation_test(pkt);
+		break;
+	case TEST_SERVER_FIN_ACK_AFTER_DATA:
+		handle_server_fin_ack_after_data_test(net_pkt_family(pkt), &th);
+		break;
+	case TEST_SERVER_ACK_AT_WINDOW_EDGE:
+		handle_server_ack_at_window_edge_test(&th);
+		break;
+	case TEST_TCP_PKT_LINEARIZE_FRAG_CHAIN:
+		/* Ignore RST/response TX while exercising tcp_pkt_linearize(). */
+		break;
+	default:
+		zassert_true(false, "Undefined test case");
+	}
+
+	return 0;
+fail:
+	zassert_true(false, "%s failed", __func__);
+
+	net_pkt_unref(pkt);
+
+	return -EINVAL;
+}
+
+/* Initial setup for the tests */
+static void *presetup(void)
+{
+	struct net_if_addr *ifaddr;
+
+	net_iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	if (!net_iface) {
+		zassert_true(false, "Interface not available");
+	}
+
+	ifaddr = net_if_ipv4_addr_add(net_iface, &my_addr, NET_ADDR_MANUAL, 0);
+	if (!ifaddr) {
+		zassert_true(false, "Failed to add IPv4 address");
+	}
+
+	ifaddr = net_if_ipv6_addr_add(net_iface, &my_addr_v6, NET_ADDR_MANUAL, 0);
+	if (!ifaddr) {
+		zassert_true(false, "Failed to add IPv6 address");
+	}
+
+	k_work_init_delayable(&test_server, test_server_timeout);
+	return NULL;
+}
+
+static void handle_client_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is success */
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		test_verify_flags(th, PSH | ACK);
+		seq++;
+		ack = ack + 1U;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		t_state = T_FIN;
+		test_sem_give();
+		break;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		ack = ack + 1U;
+		t_state = T_FIN_ACK;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		break;
+	case T_FIN_ACK:
+		test_verify_flags(th, ACK);
+		test_sem_give();
+		return;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK,
+ *   send Data,
+ *   expect ACK,
+ *   send FIN,
+ *   expect FIN ACK,
+ *   send ACK.
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_ipv4)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41; /* "A" */
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_IPV4;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to SYN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to send data to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to FIN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+/* Test case scenario IPv6
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK,
+ *   send Data,
+ *   expect ACK,
+ *   send FIN,
+ *   expect FIN ACK,
+ *   send ACK.
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_ipv6)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41; /* "A" */
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_IPV6;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_v6_s,
+				  sizeof(struct net_sockaddr_in6),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to SYN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to send data to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to FIN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+static void handle_server_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+	switch (t_state) {
+	case T_SYN:
+		reply = prepare_syn_packet(af, net_htons(MY_PORT),
+					   net_htons(PEER_PORT));
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, SYN | ACK);
+		seq++;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT),
+					   net_htons(PEER_PORT));
+		t_state = T_DATA;
+		break;
+	case T_DATA:
+		reply = prepare_data_packet(af, net_htons(MY_PORT),
+					    net_htons(PEER_PORT), "A", 1U);
+		t_state = T_DATA_ACK;
+		break;
+	case T_DATA_ACK:
+		test_verify_flags(th, ACK);
+		seq++;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT),
+					       net_htons(PEER_PORT));
+		t_state = T_FIN;
+		break;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		seq++;
+		ack++;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT),
+					   net_htons(PEER_PORT));
+		t_state = T_FIN_ACK;
+		break;
+	case T_FIN_ACK:
+		return;
+	default:
+		zassert_true(false, "%s: unexpected state", __func__);
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+static void test_server_timeout(struct k_work *work)
+{
+	if (test_case_no == TEST_SERVER_IPV4 ||
+	    test_case_no == TEST_SERVER_WITH_OPTIONS_IPV4 ||
+	    test_case_no == TEST_SERVER_MSS_AFTER_OPTIONS ||
+	    test_case_no == TEST_SERVER_SYN_ACK_RESEND ||
+	    test_case_no == TEST_SERVER_RST_ON_CLOSED_PORT ||
+	    test_case_no == TEST_SERVER_RST_ON_LISTENING_PORT_NO_ACTIVE_CONNECTION) {
+		handle_server_test(NET_AF_INET, NULL);
+	} else if (test_case_no == TEST_SERVER_IPV6) {
+		handle_server_test(NET_AF_INET6, NULL);
+	} else if (test_case_no == TEST_SERVER_RST_ON_CLOSED_PORT_FIN) {
+		struct net_pkt *reply;
+
+		/* Inject a FIN-only segment (no ACK) targeting a closed port. */
+		reply = prepare_fin_packet(NET_AF_INET, net_htons(MY_PORT),
+					   net_htons(PEER_PORT));
+		zassert_not_null(reply, "Failed to prepare FIN packet");
+
+		if (net_recv_data(net_iface, reply) < 0) {
+			zassert_true(false, "%s failed to inject FIN", __func__);
+		}
+	} else {
+		zassert_true(false, "Invalid test case");
+	}
+}
+
+static void test_tcp_recv_cb(struct net_context *context,
+			     struct net_pkt *pkt,
+			     union net_ip_header *ip_hdr,
+			     union net_proto_header *proto_hdr,
+			     int status,
+			     void *user_data)
+{
+	if (status && status != -ECONNRESET) {
+		zassert_true(false, "failed to recv the data");
+	}
+
+	if (pkt) {
+		net_pkt_unref(pkt);
+	}
+}
+
+static struct net_context *accepted_ctx;
+
+static void test_tcp_accept_cb(struct net_context *ctx,
+			       struct net_sockaddr *addr,
+			       net_socklen_t addrlen,
+			       int status,
+			       void *user_data)
+{
+	if (status) {
+		zassert_true(false, "failed to accept the conn");
+	}
+
+	/* set callback on newly created context */
+	ctx->recv_cb = test_tcp_recv_cb;
+	accepted_ctx = ctx;
+
+	/* Ref the context on the app behalf. */
+	net_context_ref(ctx);
+
+	test_sem_give();
+}
+
+/* Test case scenario IPv4
+ *   Expect SYN
+ *   send SYN ACK,
+ *   expect ACK,
+ *   expect DATA,
+ *   send ACK,
+ *   expect FIN,
+ *   send FIN ACK,
+ *   expect ACK.
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_ipv4)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_IPV4;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	if (ret < 0) {
+		zassert_true(false, "Failed to bind net_context");
+	}
+
+	ret = net_context_listen(ctx, 1);
+	if (ret < 0) {
+		zassert_true(false, "Failed to listen on net_context");
+	}
+
+	/* Trigger the peer to send SYN */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_FOREVER, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to set accept on net_context");
+	}
+
+	/* test_tcp_accept_cb will release the semaphore after successful
+	 * connection.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* Trigger the peer to send DATA  */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_recv(accepted_ctx, test_tcp_recv_cb, K_MSEC(200), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to recv data from peer");
+	}
+
+	/* Trigger the peer to send FIN after timeout */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+}
+
+/* Test case scenario IPv4
+ *   Expect SYN with TCP options
+ *   send SYN ACK,
+ *   expect ACK,
+ *   expect DATA,
+ *   send ACK,
+ *   expect FIN,
+ *   send FIN ACK,
+ *   expect ACK.
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_with_options_ipv4)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_WITH_OPTIONS_IPV4;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	if (ret < 0) {
+		zassert_true(false, "Failed to bind net_context");
+	}
+
+	ret = net_context_listen(ctx, 1);
+	if (ret < 0) {
+		zassert_true(false, "Failed to listen on net_context");
+	}
+
+	/* Trigger the peer to send SYN */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_FOREVER, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to set accept on net_context");
+	}
+
+	/* test_tcp_accept_cb will release the semaphore after successful
+	 * connection.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* Trigger the peer to send DATA  */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_recv(accepted_ctx, test_tcp_recv_cb, K_MSEC(200), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to recv data from peer");
+	}
+
+	/* Trigger the peer to send FIN after timeout */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+}
+
+/* The peer negotiates the MSS in the SYN and then adds a SACK block to
+ * every later segment. The negotiated MSS must survive those options.
+ */
+ZTEST(net_tcp, test_server_mss_kept_after_options_ipv4)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_MSS_AFTER_OPTIONS;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_ok(ret, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	zassert_ok(ret, "Failed to bind net_context");
+
+	ret = net_context_listen(ctx, 1);
+	zassert_ok(ret, "Failed to listen on net_context");
+
+	/* Trigger the peer to send SYN */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_FOREVER, NULL);
+	zassert_ok(ret, "Failed to set accept on net_context");
+
+	/* test_tcp_accept_cb will release the semaphore after successful
+	 * connection.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* The handshake ACK already carried a SACK block. */
+	conn = accepted_ctx->tcp;
+	zassert_true(conn->recv_options.mss_found,
+		     "MSS from the SYN dropped by the handshake ACK");
+	zassert_equal(conn->recv_options.mss, TESTER_MSS,
+		      "MSS %u instead of %u after the handshake ACK",
+		      conn->recv_options.mss, TESTER_MSS);
+
+	/* Trigger the peer to send DATA with a SACK block */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_recv(accepted_ctx, test_tcp_recv_cb, K_MSEC(200), NULL);
+	zassert_ok(ret, "Failed to recv data from peer");
+
+	zassert_true(conn->recv_options.mss_found,
+		     "MSS from the SYN dropped by a data segment");
+	zassert_equal(conn->recv_options.mss, TESTER_MSS,
+		      "MSS %u instead of %u after a data segment",
+		      conn->recv_options.mss, TESTER_MSS);
+	zassert_equal(conn_mss(conn),
+		      MIN(TESTER_MSS, net_tcp_get_supported_mss(conn)),
+		      "Connection MSS %u does not follow the negotiated MSS",
+		      conn_mss(conn));
+
+	/* Trigger the peer to send FIN after timeout */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+}
+
+/* Test case scenario IPv6
+ *   Expect SYN
+ *   send SYN ACK,
+ *   expect ACK,
+ *   expect DATA,
+ *   send ACK,
+ *   expect FIN,
+ *   send FIN ACK,
+ *   expect ACK.
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_ipv6)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_IPV6;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_v6_s,
+			       sizeof(struct net_sockaddr_in6));
+	if (ret < 0) {
+		zassert_true(false, "Failed to bind net_context");
+	}
+
+	ret = net_context_listen(ctx, 1);
+	if (ret < 0) {
+		zassert_true(false, "Failed to listen on net_context");
+	}
+
+	/* Trigger the peer to send SYN  */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_FOREVER, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to set accept on net_context");
+	}
+
+	/* test_tcp_accept_cb will release the semaphore after successful
+	 * connection.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* Trigger the peer to send DATA  */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_recv(accepted_ctx, test_tcp_recv_cb, K_MSEC(200), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to recv data from peer");
+	}
+
+	/* Trigger the peer to send FIN after timeout */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+}
+
+/* Every SYN and SYN-ACK, retransmissions included, has to carry the options
+ * of the handshake: the peer may only ever see the retransmitted one.
+ */
+static void verify_handshake_options(struct net_pkt *pkt, struct tcphdr *th,
+				     uint8_t times)
+{
+	bool sack_perm;
+	uint16_t mss;
+	int wnd_shift;
+
+	zassert_ok(read_tcp_options(pkt, th, &sack_perm, &mss, &wnd_shift, NULL, NULL),
+		   "Cannot read TCP options");
+	zexpect_not_equal(mss, 0, "No MSS in handshake segment %u", times);
+	zexpect_equal(sack_perm, TCP_SACK_OFFERED,
+		      "SACK permitted in handshake segment %u does not match "
+		      "the SACK configuration", times);
+	zexpect_equal(wnd_shift >= 0, IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE),
+		      "Window scale in handshake segment %u does not match "
+		      "CONFIG_NET_TCP_WINDOW_SCALE", times);
+}
+
+static void handle_syn_resend(struct net_pkt *pkt, struct tcphdr *th)
+{
+	static uint8_t syn_times;
+
+	test_verify_flags(th, SYN);
+
+	syn_times++;
+
+	verify_handshake_options(pkt, th, syn_times);
+
+	if (syn_times == 2) {
+		test_sem_give();
+	}
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   peer doesn't reply SYN ACK,
+ *   send SYN again,
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_syn_resend)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_SYN_RESEND;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(300 + 50), NULL);
+
+	zassert_true(ret < 0, "Connect on no response from peer");
+
+	/* test handler will release the sem once it receives SYN again */
+	test_sem_take(K_MSEC(500), __LINE__);
+
+	net_context_put(ctx);
+}
+
+static void handle_syn_ack_resend(struct net_pkt *pkt, struct tcphdr *th)
+{
+	static uint8_t syn_ack_times;
+	struct net_pkt *reply;
+
+	test_verify_flags(th, SYN | ACK);
+
+	syn_ack_times++;
+
+	verify_handshake_options(pkt, th, syn_ack_times);
+
+	if (syn_ack_times < 2) {
+		return;
+	}
+
+	/* Retransmission seen, drop the half-open connection. */
+	seq = 1U;
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT),
+				   net_htons(PEER_PORT));
+	zassert_not_null(reply, "Failed to prepare RST packet");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+
+	test_sem_give();
+}
+
+/* Test case scenario IPv4
+ *   send SYN with MSS and SACK permitted,
+ *   expect SYN ACK,
+ *   do not ACK it,
+ *   expect the SYN ACK again, with the same options.
+ */
+ZTEST(net_tcp, test_server_syn_ack_resend)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_SYN_ACK_RESEND;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_equal(ret, 0, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	zassert_equal(ret, 0, "Failed to bind net_context");
+
+	ret = net_context_listen(ctx, 1);
+	zassert_equal(ret, 0, "Failed to listen on net_context");
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_NO_WAIT, NULL);
+	zassert_equal(ret, 0, "Failed to set accept on net_context");
+
+	/* Trigger the peer to send SYN */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* handle_syn_ack_resend releases the semaphore on the second SYN ACK */
+	test_sem_take(K_MSEC(500), __LINE__);
+
+	/* Let the RST be processed */
+	k_msleep(50);
+
+	net_context_put(ctx);
+}
+
+static uint16_t srv_syn_ack_win;
+static int srv_syn_ack_shift;
+static uint16_t srv_ack_win;
+static uint32_t srv_ack_recv_win;
+
+/* Record the window and the window scale of the SYN-ACK and complete the
+ * handshake. In T_DATA_ACK, record the window of the ACK of data.
+ */
+static void handle_server_handshake(struct net_pkt *pkt, struct tcphdr *th)
+{
+	struct tcp *conn;
+	struct net_pkt *reply;
+	bool sack_perm;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN | ACK);
+		zassert_ok(read_tcp_options(pkt, th, &sack_perm, NULL, &srv_syn_ack_shift,
+					    NULL, NULL),
+			   "Cannot read TCP options");
+		srv_syn_ack_win = net_ntohs(th->th_win);
+		seq++;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_ack_packet(NET_AF_INET, net_htons(MY_PORT), net_htons(PEER_PORT));
+		t_state = T_DATA;
+		break;
+	case T_DATA_ACK:
+		test_verify_flags(th, ACK);
+		srv_ack_win = net_ntohs(th->th_win);
+		conn = accepted_ctx->tcp;
+		srv_ack_recv_win = conn->recv_win;
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	default:
+		return;
+	}
+
+	zassert_not_null(reply, "Failed to prepare ACK");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send ACK");
+}
+
+/* Listen with the given buffer sizes, zero for none, send a SYN and return
+ * the listening context once the connection is accepted. The accepted
+ * context is in accepted_ctx.
+ */
+static struct net_context *server_accept(enum test_case_no tc, int rcvbuf, int sndbuf)
+{
+	struct net_context *ctx;
+	struct net_pkt *pkt;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = tc;
+	seq = ack = 0;
+	accepted_ctx = NULL;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_equal(ret, 0, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	if (rcvbuf > 0) {
+		zassert_ok(net_context_set_option(ctx, NET_OPT_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+			   "Failed to set SO_RCVBUF");
+	}
+
+	if (sndbuf > 0) {
+		zassert_ok(net_context_set_option(ctx, NET_OPT_SNDBUF, &sndbuf, sizeof(sndbuf)),
+			   "Failed to set SO_SNDBUF");
+	}
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	zassert_equal(ret, 0, "Failed to bind net_context");
+
+	ret = net_context_listen(ctx, 1);
+	zassert_equal(ret, 0, "Failed to listen on net_context");
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_NO_WAIT, NULL);
+	zassert_equal(ret, 0, "Failed to set accept on net_context");
+
+	pkt = prepare_syn_packet(NET_AF_INET, net_htons(MY_PORT), net_htons(PEER_PORT));
+	zassert_not_null(pkt, "Failed to prepare SYN");
+	zassert_ok(net_recv_data(net_iface, pkt), "Failed to send SYN");
+
+	/* test_tcp_accept_cb releases the semaphore */
+	test_sem_take(K_MSEC(100), __LINE__);
+	zassert_not_null(accepted_ctx, "No connection accepted");
+
+	return ctx;
+}
+
+static void server_close(struct net_context *ctx)
+{
+	struct net_pkt *pkt;
+
+	pkt = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), net_htons(PEER_PORT));
+	zassert_not_null(pkt, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, pkt), "Failed to send RST");
+
+	k_msleep(10);
+
+	net_context_put(accepted_ctx);
+	net_context_put(ctx);
+}
+
+/* Test case scenario IPv4
+ *   set SO_RCVBUF and SO_SNDBUF on the listening socket,
+ *   send SYN,
+ *   expect a SYN ACK that advertises SO_RCVBUF,
+ *   expect the accepted connection to use both buffer sizes.
+ */
+ZTEST(net_tcp, test_server_buf_inherit)
+{
+	/* Below the window derived from the buffer pools in every scenario */
+	const int rcvbuf = 1000;
+	const int sndbuf = 1100;
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_CONTEXT_RCVBUF);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_CONTEXT_SNDBUF);
+
+	ctx = server_accept(TEST_SERVER_BUF_INHERIT, rcvbuf, sndbuf);
+	conn = accepted_ctx->tcp;
+
+	zexpect_equal(srv_syn_ack_win, rcvbuf, "SYN-ACK window %u, SO_RCVBUF %d",
+		      srv_syn_ack_win, rcvbuf);
+	zexpect_equal(conn->recv_win_max, rcvbuf, "Receive window max %u, SO_RCVBUF %d",
+		      conn->recv_win_max, rcvbuf);
+	zexpect_equal(conn->send_win_max, sndbuf, "Send window max %u, SO_SNDBUF %d",
+		      conn->send_win_max, sndbuf);
+
+	server_close(ctx);
+}
+
+/* Shift count a TCP offering a window of win bytes has to use */
+static int test_win_shift(uint32_t win)
+{
+	int shift = 0;
+
+	/* The window is rounded up when it is scaled */
+	while (shift < (int)NET_TCP_MAX_WINDOW_SHIFT &&
+	       DIV_ROUND_UP(win, 1U << shift) > UINT16_MAX) {
+		shift++;
+	}
+
+	return shift;
+}
+
+static struct tcp *ws_conn;
+static uint16_t ws_port;
+static size_t ws_sent_bytes;
+static uint16_t ws_ack_win;
+static uint32_t ws_ack_recv_win;
+
+static void handle_win_scale_client(struct net_pkt *pkt, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	bool sack_perm;
+	int wnd_shift;
+	int expected_shift;
+
+	zassert_ok(read_tcp_options(pkt, th, &sack_perm, NULL, &wnd_shift, NULL, NULL),
+		   "Cannot read TCP options");
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		expected_shift = IS_ENABLED(CONFIG_NET_TCP_WINDOW_SCALE) ?
+				 test_win_shift(ws_conn->recv_win_max) : -1;
+		zexpect_equal(wnd_shift, expected_shift,
+			      "Window scale %d in the SYN, expected %d",
+			      wnd_shift, expected_shift);
+		zexpect_equal(net_ntohs(th->th_win), MIN(ws_conn->recv_win, UINT16_MAX),
+			      "Window of the SYN is scaled");
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		ws_port = th->th_sport;
+		reply = prepare_syn_ack_packet(NET_AF_INET, net_htons(MY_PORT), ws_port);
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		zexpect_equal(wnd_shift, -1, "Window scale on a segment without SYN");
+		ws_ack_win = net_ntohs(th->th_win);
+		ws_ack_recv_win = ws_conn->recv_win;
+		seq++;
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		/* Count what the stack sends, acknowledge nothing */
+		ws_sent_bytes += net_pkt_get_len(pkt) - net_pkt_ip_hdr_len(pkt) -
+				 net_pkt_ip_opts_len(pkt) - th->th_off * 4U;
+		return;
+	case T_DATA_ACK:
+		test_verify_flags(th, ACK);
+		ws_ack_win = net_ntohs(th->th_win);
+		ws_ack_recv_win = ws_conn->recv_win;
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	default:
+		zassert_true(false, "%s: unexpected state", __func__);
+		return;
+	}
+
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send reply");
+}
+
+/* Connect to the tester, which answers the SYN with the options of the test
+ * case, and return once the handshake is complete. SO_RCVBUF is set before
+ * connecting unless rcvbuf is zero.
+ */
+static struct net_context *win_scale_connect_rcvbuf(enum test_case_no tc, uint16_t win,
+						    int rcvbuf)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = tc;
+	seq = ack = 0;
+	tester_win = win;
+	ws_sent_bytes = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_equal(ret, 0, "Failed to get net_context");
+
+	net_context_ref(ctx);
+	ws_conn = ctx->tcp;
+
+	if (rcvbuf > 0) {
+		zassert_ok(net_context_set_option(ctx, NET_OPT_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+			   "Failed to set SO_RCVBUF");
+	}
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in), NULL, K_MSEC(100), NULL);
+	zassert_equal(ret, 0, "Failed to connect to peer");
+
+	/* The tester releases the semaphore on the ACK of the handshake */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	return ctx;
+}
+
+static struct net_context *win_scale_connect(enum test_case_no tc, uint16_t win)
+{
+	return win_scale_connect_rcvbuf(tc, win, 0);
+}
+
+/* Send a segment without SYN, so the stack takes the tester's window from a
+ * segment that is scaled.
+ */
+static void win_scale_send_ack(void)
+{
+	struct net_pkt *reply;
+
+	reply = prepare_ack_packet(NET_AF_INET, net_htons(MY_PORT), ws_port);
+	zassert_not_null(reply, "Failed to prepare ACK");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send ACK");
+
+	k_msleep(10);
+}
+
+static void win_scale_close(struct net_context *ctx)
+{
+	struct net_pkt *reply;
+
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), ws_port);
+	zassert_not_null(reply, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+
+	k_msleep(10);
+
+	net_context_put(ctx);
+	tester_win = NET_IPV6_MTU;
+}
+
+/* Test case scenario IPv4
+ *   send SYN with window scale,
+ *   expect SYN ACK with window scale,
+ *   send ACK with a window field that is scaled,
+ *   expect both shift counts in use, the peer's window scaled and the window
+ *   scale option on the later segment ignored.
+ */
+ZTEST(net_tcp, test_client_win_scale)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE, 1000U);
+	conn = ctx->tcp;
+
+	zexpect_true(conn->win_scale, "Window scaling not in use");
+	zexpect_equal(conn->send_win_shift, TESTER_WS_SHIFT, "Wrong send shift %u",
+		      conn->send_win_shift);
+	zexpect_equal(conn->recv_win_shift, test_win_shift(conn->recv_win_max),
+		      "Wrong receive shift %u", conn->recv_win_shift);
+	zexpect_equal(ws_ack_win,
+		      DIV_ROUND_UP(ws_ack_recv_win, 1U << conn->recv_win_shift),
+		      "ACK window %u for a window of %u", ws_ack_win, ws_ack_recv_win);
+
+	win_scale_send_ack();
+
+	zexpect_equal(conn->send_win_shift, TESTER_WS_SHIFT,
+		      "Window scale on a segment without SYN was used");
+	zexpect_equal(conn->send_win, MIN(1000U << TESTER_WS_SHIFT, conn->send_win_max),
+		      "Send window %u not scaled", conn->send_win);
+
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send SYN, with window scale when enabled,
+ *   expect SYN ACK without window scale,
+ *   expect no scaling in either direction and a receive window that fits
+ *   the 16 bit window field.
+ */
+ZTEST(net_tcp, test_client_win_scale_no_peer)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE_NO_PEER, 1000U);
+	conn = ctx->tcp;
+
+	zexpect_false(conn->win_scale, "Window scaling in use without an offer");
+	zexpect_equal(conn->send_win_shift, 0U, "Send shift without an offer");
+	zexpect_equal(conn->recv_win_shift, 0U, "Receive shift without an offer");
+	zexpect_true(conn->recv_win_max <= UINT16_MAX, "Receive window %u above 16 bits",
+		     conn->recv_win_max);
+	zexpect_equal(ws_ack_win, ws_ack_recv_win, "ACK window %u for a window of %u",
+		      ws_ack_win, ws_ack_recv_win);
+
+	win_scale_send_ack();
+
+	zexpect_equal(conn->send_win, 1000U, "Send window %u scaled", conn->send_win);
+
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send SYN with window scale,
+ *   expect SYN ACK with a shift count of 15,
+ *   expect a shift count of 14 to be used.
+ */
+ZTEST(net_tcp, test_client_win_scale_clamp)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE_CLAMP, 1000U);
+	conn = ctx->tcp;
+
+	zexpect_equal(conn->send_win_shift, NET_TCP_MAX_WINDOW_SHIFT,
+		      "Send shift %u not limited to 14", conn->send_win_shift);
+
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect with window scaling,
+ *   send one byte, so the receive window is not a multiple of the scale,
+ *   expect an ACK whose window is rounded up, not down,
+ *   send RST right after the receive window but within the advertised one,
+ *   expect it to be accepted as in window.
+ */
+ZTEST(net_tcp, test_client_win_scale_round_up)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	struct net_pkt *reply;
+	uint32_t scale;
+	int rsterr;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE, 1000U);
+	conn = ctx->tcp;
+	scale = 1U << conn->recv_win_shift;
+	if (scale == 1U) {
+		/* The receive window fits 16 bits, nothing is rounded */
+		win_scale_close(ctx);
+		ztest_test_skip();
+	}
+
+	zassert_ok(net_context_recv(ctx, test_tcp_recv_cb, K_NO_WAIT, NULL),
+		   "Failed to set the receive callback");
+
+	t_state = T_DATA_ACK;
+	reply = prepare_data_packet(NET_AF_INET, net_htons(MY_PORT), ws_port, "A", 1U);
+	zassert_not_null(reply, "Failed to prepare data");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send data");
+
+	/* The tester releases the semaphore on the ACK of the data */
+	test_sem_take(K_MSEC(100), __LINE__);
+	seq++;
+
+	zassert_not_equal(ws_ack_recv_win % scale, 0U,
+			  "Receive window %u is a multiple of the scale", ws_ack_recv_win);
+	zexpect_equal(ws_ack_win, DIV_ROUND_UP(ws_ack_recv_win, scale),
+		      "ACK window %u for a window of %u, scale %u", ws_ack_win,
+		      ws_ack_recv_win, scale);
+
+	rsterr = GET_STAT(net_iface, tcp.rsterr);
+	seq += ws_ack_recv_win;
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), ws_port);
+	zassert_not_null(reply, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+	k_msleep(10);
+	zexpect_equal(GET_STAT(net_iface, tcp.rsterr), rsterr,
+		      "RST within the advertised window was dropped");
+
+	/* Close with an RST at the left edge in case the one above was dropped */
+	seq -= ws_ack_recv_win;
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect with window scaling and a peer window above 64 KB,
+ *   queue data until the window is full,
+ *   expect more than 64 KB on the wire without an ACK.
+ *
+ * Without congestion avoidance only the windows limit the data in flight.
+ */
+ZTEST(net_tcp, test_client_win_scale_in_flight)
+{
+	static uint8_t data[1024];
+	struct net_context *ctx;
+	struct tcp *conn;
+	size_t queued = 0;
+	int no_delay = 1;
+	int ret;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_TCP_CONGESTION_AVOIDANCE);
+
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE, 1000U);
+	conn = ctx->tcp;
+	zassert_true(conn->send_win_max > UINT16_MAX, "Send window %u fits 16 bits",
+		     conn->send_win_max);
+
+	win_scale_send_ack();
+	zassert_true(conn->send_win > UINT16_MAX, "Send window %u fits 16 bits",
+		     conn->send_win);
+
+	/* Send the last partial segment too, without waiting for an ACK */
+	zassert_ok(net_tcp_set_option(ctx, TCP_OPT_NODELAY, &no_delay, sizeof(no_delay)),
+		   "Failed to disable Nagle");
+
+	do {
+		ret = net_context_send(ctx, data, sizeof(data), NULL, K_NO_WAIT, NULL);
+		if (ret > 0) {
+			queued += ret;
+		}
+	} while (ret > 0);
+
+	/* Less than the retransmission timeout, so nothing is sent twice */
+	k_msleep(20);
+
+	zexpect_true(ws_sent_bytes > UINT16_MAX, "Only %zu bytes sent", ws_sent_bytes);
+	zexpect_equal(ws_sent_bytes, queued, "%zu bytes sent of %zu queued", ws_sent_bytes,
+		      queued);
+
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect, with and without window scaling from the peer,
+ *   raise SO_RCVBUF above what the receive shift can express,
+ *   expect the receive window limited to 65535 << shift.
+ */
+ZTEST(net_tcp, test_client_win_scale_rcvbuf_after_handshake)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t limit;
+	int rcvbuf;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_CONTEXT_RCVBUF);
+
+	/* Peer without window scaling: the window has to fit 16 bits */
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE_NO_PEER, 1000U);
+	conn = ctx->tcp;
+	rcvbuf = (int)((uint32_t)UINT16_MAX << 2);
+	zassert_ok(net_context_set_option(ctx, NET_OPT_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+		   "Failed to set SO_RCVBUF");
+	/* The option is applied when the next segment arrives */
+	win_scale_send_ack();
+	zexpect_equal(conn->recv_win_max, UINT16_MAX, "Receive window max %u without scaling",
+		      conn->recv_win_max);
+	zexpect_true(conn->recv_win <= UINT16_MAX, "Receive window %u without scaling",
+		     conn->recv_win);
+	win_scale_close(ctx);
+
+	/* Peer with window scaling: the window is limited by our shift */
+	ctx = win_scale_connect(TEST_CLIENT_WIN_SCALE, 1000U);
+	conn = ctx->tcp;
+	limit = (uint32_t)UINT16_MAX << conn->recv_win_shift;
+	rcvbuf = (int)(limit + 4096U);
+	zassert_ok(net_context_set_option(ctx, NET_OPT_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+		   "Failed to set SO_RCVBUF");
+	win_scale_send_ack();
+	zexpect_equal(conn->recv_win_max, limit, "Receive window max %u, limit %u",
+		      conn->recv_win_max, limit);
+	zexpect_true(conn->recv_win <= limit, "Receive window %u, limit %u", conn->recv_win,
+		     limit);
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   set SO_RCVBUF above 64 KB before connecting,
+ *   send SYN with the window scale for SO_RCVBUF,
+ *   expect SYN ACK with window scale,
+ *   expect the receive shift and window to follow SO_RCVBUF.
+ */
+ZTEST(net_tcp, test_client_win_scale_rcvbuf_before_connect)
+{
+	/* Needs a larger shift than the default window of the scenario */
+	const int rcvbuf = 400000;
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_CONTEXT_RCVBUF);
+
+	ctx = win_scale_connect_rcvbuf(TEST_CLIENT_WIN_SCALE, 1000U, rcvbuf);
+	conn = ctx->tcp;
+
+	zexpect_true(conn->win_scale, "Window scaling not in use");
+	zexpect_equal(conn->recv_win_max, rcvbuf, "Receive window max %u, SO_RCVBUF %d",
+		      conn->recv_win_max, rcvbuf);
+	zexpect_equal(conn->recv_win_shift, test_win_shift(rcvbuf), "Wrong receive shift %u",
+		      conn->recv_win_shift);
+	zexpect_equal(ws_ack_win,
+		      DIV_ROUND_UP(ws_ack_recv_win, 1U << conn->recv_win_shift),
+		      "ACK window %u for a window of %u", ws_ack_win, ws_ack_recv_win);
+
+	win_scale_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   set SO_RCVBUF above 64 KB on the listening socket,
+ *   send SYN with window scale,
+ *   expect SYN ACK with the window scale for SO_RCVBUF and a window that is
+ *   not scaled,
+ *   send ACK with a window field that is scaled,
+ *   send data,
+ *   expect both shift counts in use and the window of the ACK scaled.
+ */
+ZTEST(net_tcp, test_server_win_scale)
+{
+	const int rcvbuf = 400000;
+	struct net_context *ctx;
+	struct net_pkt *pkt;
+	struct tcp *conn;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_WINDOW_SCALE);
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_CONTEXT_RCVBUF);
+
+	ctx = server_accept(TEST_SERVER_WIN_SCALE, rcvbuf, 0);
+	conn = accepted_ctx->tcp;
+
+	zexpect_equal(srv_syn_ack_shift, test_win_shift(rcvbuf),
+		      "Window scale %d in the SYN-ACK", srv_syn_ack_shift);
+	zexpect_equal(srv_syn_ack_win, UINT16_MAX, "SYN-ACK window %u", srv_syn_ack_win);
+	zexpect_true(conn->win_scale, "Window scaling not in use");
+	zexpect_equal(conn->send_win_shift, TESTER_WS_SHIFT, "Wrong send shift %u",
+		      conn->send_win_shift);
+	zexpect_equal(conn->recv_win_shift, test_win_shift(rcvbuf), "Wrong receive shift %u",
+		      conn->recv_win_shift);
+	zexpect_equal(conn->recv_win_max, rcvbuf, "Receive window max %u, SO_RCVBUF %d",
+		      conn->recv_win_max, rcvbuf);
+	zexpect_equal(conn->send_win,
+		      MIN((uint32_t)tester_win << TESTER_WS_SHIFT, conn->send_win_max),
+		      "Send window %u not scaled", conn->send_win);
+
+	zassert_ok(net_context_recv(accepted_ctx, test_tcp_recv_cb, K_NO_WAIT, NULL),
+		   "Failed to set the receive callback");
+
+	t_state = T_DATA_ACK;
+	pkt = prepare_data_packet(NET_AF_INET, net_htons(MY_PORT), net_htons(PEER_PORT), "A",
+				  1U);
+	zassert_not_null(pkt, "Failed to prepare data");
+	zassert_ok(net_recv_data(net_iface, pkt), "Failed to send data");
+
+	/* handle_server_handshake releases the semaphore on the ACK of the data */
+	test_sem_take(K_MSEC(100), __LINE__);
+	seq++;
+
+	zexpect_true(srv_ack_recv_win > UINT16_MAX, "Receive window %u fits 16 bits",
+		     srv_ack_recv_win);
+	zexpect_equal(srv_ack_win,
+		      DIV_ROUND_UP(srv_ack_recv_win, 1U << conn->recv_win_shift),
+		      "ACK window %u for a window of %u", srv_ack_win, srv_ack_recv_win);
+
+	server_close(ctx);
+}
+
+/* State of the RTT tests. The tester answers each segment after
+ * rtt_delay_ms, and drops the next segment when rtt_drop_next is set.
+ */
+static struct net_pkt *rtt_reply;
+static bool rtt_reply_give_sem;
+static uint32_t rtt_delay_ms;
+static bool rtt_drop_next;
+static uint16_t rtt_port;
+static bool rtt_seen_data;
+static uint32_t rtt_last_seq;
+static size_t rtt_last_len;
+static uint32_t rtt_last_time;
+static uint32_t rtt_rexmit;
+static uint32_t rtt_rexmit_interval;
+/* The tester answers no data while set; the test sends the ACKs itself */
+static bool rtt_hold;
+static uint32_t rtt_segments;
+/* Sequence number and length of the first data segments since rtt_segments
+ * was cleared
+ */
+static uint32_t rtt_tx_seq[16];
+static uint32_t rtt_tx_len[16];
+/* The stack sent a RST */
+static bool rtt_rst_seen;
+/* SACK block of the last ACK without data the stack sent, 0 and 0 if none */
+static uint32_t rtt_ack_sack_left;
+static uint32_t rtt_ack_sack_right;
+
+static void rtt_reply_send(struct k_work *work)
+{
+	struct net_pkt *reply = rtt_reply;
+
+	ARG_UNUSED(work);
+
+	rtt_reply = NULL;
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send reply");
+
+	if (rtt_reply_give_sem) {
+		test_sem_give();
+	}
+}
+
+static K_WORK_DELAYABLE_DEFINE(rtt_reply_work, rtt_reply_send);
+
+/* Send the reply after rtt_delay_ms, and release the semaphore after it
+ * when give_sem is set.
+ */
+static void rtt_reply_after(struct net_pkt *reply, bool give_sem)
+{
+	zassert_not_null(reply, "Failed to prepare reply");
+	zassert_is_null(rtt_reply, "Reply already pending");
+
+	rtt_reply = reply;
+	rtt_reply_give_sem = give_sem;
+	k_work_reschedule(&rtt_reply_work, K_MSEC(rtt_delay_ms));
+}
+
+static void handle_rtt_client(struct net_pkt *pkt, struct tcphdr *th)
+{
+	uint32_t th_seq = net_ntohl(th->th_seq);
+	uint32_t now = k_uptime_get_32();
+	size_t len;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		if (rtt_drop_next) {
+			rtt_drop_next = false;
+			return;
+		}
+		seq = 0U;
+		ack = th_seq + 1U;
+		rtt_port = th->th_sport;
+		t_state = T_SYN_ACK;
+		rtt_reply_after(prepare_syn_ack_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port),
+				false);
+		return;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		seq++;
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		if ((th->th_flags & RST) != 0U) {
+			rtt_rst_seen = true;
+		}
+
+		len = net_pkt_get_len(pkt) - net_pkt_ip_hdr_len(pkt) - net_pkt_ip_opts_len(pkt) -
+		      th->th_off * 4U;
+		if (len == 0U) {
+			bool sack_perm;
+
+			zassert_ok(read_tcp_options(pkt, th, &sack_perm, NULL, NULL,
+						    &rtt_ack_sack_left, &rtt_ack_sack_right),
+				   "Cannot read TCP options");
+			return;
+		}
+
+		if (rtt_seen_data && (th_seq == rtt_last_seq)) {
+			rtt_rexmit++;
+			rtt_rexmit_interval = now - rtt_last_time;
+		}
+		rtt_seen_data = true;
+		rtt_last_seq = th_seq;
+		rtt_last_len = len;
+		rtt_last_time = now;
+
+		if (rtt_segments < ARRAY_SIZE(rtt_tx_seq)) {
+			rtt_tx_seq[rtt_segments] = th_seq;
+			rtt_tx_len[rtt_segments] = (uint32_t)len;
+		}
+
+		rtt_segments++;
+		if (rtt_hold) {
+			return;
+		}
+
+		/* A retransmission before the pending ACK is sent */
+		if (rtt_reply != NULL) {
+			return;
+		}
+
+		if (rtt_drop_next) {
+			rtt_drop_next = false;
+			return;
+		}
+
+		ack = th_seq + (uint32_t)len;
+		rtt_reply_after(prepare_ack_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port),
+				true);
+		return;
+	default:
+		return;
+	}
+}
+
+static void handle_server_rtt(struct tcphdr *th)
+{
+	if (t_state != T_SYN) {
+		return;
+	}
+
+	test_verify_flags(th, SYN | ACK);
+	seq++;
+	ack = net_ntohl(th->th_seq) + 1U;
+	t_state = T_DATA;
+
+	/* test_tcp_accept_cb releases the semaphore */
+	rtt_reply_after(prepare_ack_packet(NET_AF_INET, net_htons(MY_PORT), net_htons(PEER_PORT)),
+			false);
+}
+
+/* Connect to the tester, which answers the SYN after delay_ms, or only the
+ * retransmitted SYN when drop_syn is set.
+ */
+static struct net_context *rtt_connect_as(enum test_case_no tc, uint32_t delay_ms, bool drop_syn)
+{
+	struct net_context *ctx;
+	int no_delay = 1;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = tc;
+	seq = ack = 0;
+	rtt_delay_ms = delay_ms;
+	rtt_drop_next = drop_syn;
+	rtt_hold = false;
+	rtt_seen_data = false;
+	rtt_rexmit = 0U;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_equal(ret, 0, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in), NULL, K_MSEC(1000), NULL);
+	zassert_equal(ret, 0, "Failed to connect to peer");
+
+	/* The tester releases the semaphore on the ACK of the handshake */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	zassert_ok(net_tcp_set_option(ctx, TCP_OPT_NODELAY, &no_delay, sizeof(no_delay)),
+		   "Failed to disable Nagle");
+
+	return ctx;
+}
+
+static struct net_context *rtt_connect(uint32_t delay_ms, bool drop_syn)
+{
+	return rtt_connect_as(TEST_CLIENT_RTT, delay_ms, drop_syn);
+}
+
+/* Send one byte and wait until the tester has acknowledged it after
+ * delay_ms.
+ */
+static void rtt_exchange(struct net_context *ctx, uint32_t delay_ms)
+{
+	int ret;
+
+	rtt_delay_ms = delay_ms;
+
+	ret = net_context_send(ctx, "A", 1U, NULL, K_NO_WAIT, NULL);
+	zassert_equal(ret, 1, "Failed to send data (%d)", ret);
+
+	test_sem_take(K_MSEC(delay_ms + 1000U), __LINE__);
+
+	/* Let the stack process the ACK */
+	k_msleep(10);
+}
+
+static void rtt_close(struct net_context *ctx)
+{
+	struct net_pkt *reply;
+
+	(void)k_work_cancel_delayable(&rtt_reply_work);
+	if (rtt_reply != NULL) {
+		net_pkt_unref(rtt_reply);
+		rtt_reply = NULL;
+	}
+
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port);
+	zassert_not_null(reply, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+
+	k_msleep(10);
+
+	net_context_put(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   expect SYN ACK after 60 ms,
+ *   expect the first RTT sample from the handshake: SRTT of 60 ms,
+ *   RTTVAR of 30 ms and an RTO of SRTT + 4 * RTTVAR (RFC 6298, rule 2.2).
+ */
+ZTEST(net_tcp, test_client_rtt_handshake)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t srtt;
+
+	ctx = rtt_connect(60U, false);
+	conn = ctx->tcp;
+	srtt = conn->srtt >> 3;
+
+	zexpect_true(conn->rtt_sampled, "No RTT sample from the handshake");
+	/* On qemu the delay runs in host time and host scheduling can add to it,
+	 * so the upper bound is only below twice the delay.
+	 */
+	zexpect_true((srtt >= 60U) && (srtt < 120U), "SRTT %u for a 60 ms RTT", srtt);
+	zexpect_equal(conn->rttvar >> 2, srtt / 2U, "RTTVAR %u for SRTT %u", conn->rttvar >> 2,
+		      srtt);
+	zexpect_equal(conn->rto, 3U * srtt, "RTO %u for SRTT %u", conn->rto, srtt);
+
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   receive SYN,
+ *   send SYN ACK,
+ *   expect ACK after 60 ms,
+ *   expect the first RTT sample of the accepted connection from the handshake.
+ */
+ZTEST(net_tcp, test_server_rtt_handshake)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t srtt;
+
+	rtt_delay_ms = 60U;
+	ctx = server_accept(TEST_SERVER_RTT, 0, 0);
+	conn = accepted_ctx->tcp;
+	srtt = conn->srtt >> 3;
+
+	zexpect_true(conn->rtt_sampled, "No RTT sample from the handshake");
+	zexpect_true((srtt >= 60U) && (srtt < 120U), "SRTT %u for a 60 ms RTT", srtt);
+	zexpect_equal(conn->rto, 3U * srtt, "RTO %u for SRTT %u", conn->rto, srtt);
+
+	server_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   peer doesn't reply,
+ *   send SYN again, the peer replies SYN ACK,
+ *   expect no RTT sample and an RTO of 3 seconds for the data
+ *   (RFC 6298, rule 5.7),
+ *   expect the first sample from the data to replace it.
+ */
+ZTEST(net_tcp, test_client_rtt_syn_retransmitted)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	ctx = rtt_connect(0U, true);
+	conn = ctx->tcp;
+
+	zexpect_false(conn->rtt_sampled, "RTT sample from a retransmitted SYN");
+	zexpect_equal(conn->rto, MAX(3000U, CONFIG_NET_TCP_INIT_RETRANSMISSION_TIMEOUT),
+		      "RTO %u after a retransmitted SYN", conn->rto);
+	zexpect_equal(conn->rto_backoff, 0U, "Backoff %u kept after the handshake",
+		      conn->rto_backoff);
+
+	rtt_exchange(ctx, 0U);
+
+	zexpect_true(conn->rtt_sampled, "No RTT sample from the data");
+	zexpect_equal(conn->rto, CONFIG_NET_TCP_MIN_RTO, "RTO %u after an RTT of 0 ms",
+		      conn->rto);
+
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   send data, the peer acknowledges it after a delay that grows to three
+ *   times the initial RTO,
+ *   expect the RTO to stay above the delay, so nothing is retransmitted,
+ *   send data, the peer acknowledges it at once,
+ *   expect the RTO to fall back to the minimum.
+ */
+ZTEST(net_tcp, test_client_rtt_follows_delay)
+{
+	/* Each delay stays below the RTO derived from the ones before it */
+	static const uint32_t delays[] = { 50U, 70U, 90U, 120U, 160U, 220U, 300U };
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	BUILD_ASSERT(CONFIG_NET_TCP_INIT_RETRANSMISSION_TIMEOUT == 100,
+		     "The delays are chosen for an initial RTO of 100 ms");
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+
+	ARRAY_FOR_EACH(delays, i) {
+		rtt_exchange(ctx, delays[i]);
+		zexpect_equal(rtt_rexmit, 0U, "Retransmission with an RTT of %u ms, RTO %u",
+			      delays[i], conn->rto);
+	}
+
+	zexpect_true(conn->rto > delays[ARRAY_SIZE(delays) - 1U], "RTO %u below the RTT",
+		     conn->rto);
+
+	for (int i = 0; i < 30; i++) {
+		rtt_exchange(ctx, 0U);
+	}
+
+	zexpect_equal(conn->rto, CONFIG_NET_TCP_MIN_RTO, "RTO %u after an RTT of 0 ms",
+		      conn->rto);
+	zexpect_equal(rtt_rexmit, 0U, "%u retransmissions", rtt_rexmit);
+
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   send data, the peer drops it and acknowledges the retransmission,
+ *   expect no RTT sample from it (Karn's algorithm) and the backoff kept,
+ *   send data, the peer drops it again,
+ *   expect the retransmission after the backed off RTO,
+ *   send data, the peer acknowledges it,
+ *   expect the sample to end the backoff.
+ */
+ZTEST(net_tcp, test_client_rtt_karn)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t srtt;
+	uint32_t rttvar;
+	uint32_t backed_off;
+
+	BUILD_ASSERT(CONFIG_NET_TCP_RETRY_COUNT >= 2, "Two retransmissions are needed");
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_TCP_RANDOMIZED_RTO);
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+	srtt = conn->srtt;
+	rttvar = conn->rttvar;
+
+	rtt_drop_next = true;
+	rtt_exchange(ctx, 0U);
+
+	zexpect_equal(rtt_rexmit, 1U, "%u retransmissions", rtt_rexmit);
+	zexpect_equal(conn->srtt, srtt, "SRTT changed by a retransmitted segment");
+	zexpect_equal(conn->rttvar, rttvar, "RTTVAR changed by a retransmitted segment");
+	zexpect_equal(conn->rto_backoff, 1U, "Backoff %u after the ACK of a retransmission",
+		      conn->rto_backoff);
+
+	rtt_drop_next = true;
+	rtt_exchange(ctx, 0U);
+
+	/* Less one tick, as the send time is read after the timer was set */
+	backed_off = conn->rto + (conn->rto >> 1) - k_ticks_to_ms_ceil32(1U);
+	zexpect_equal(rtt_rexmit, 2U, "%u retransmissions", rtt_rexmit);
+	zexpect_true(rtt_rexmit_interval >= backed_off,
+		     "Retransmission after %u ms, backed off RTO %u", rtt_rexmit_interval,
+		     backed_off);
+
+	rtt_exchange(ctx, 0U);
+
+	zexpect_equal(rtt_rexmit, 2U, "%u retransmissions", rtt_rexmit);
+	zexpect_equal(conn->rto_backoff, 0U, "Backoff %u after an RTT sample",
+		      conn->rto_backoff);
+
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   raise the RTO close to the maximum and back it off,
+ *   send data, the peer drops it,
+ *   expect the retransmission timer limited to CONFIG_NET_TCP_MAX_RTO.
+ */
+ZTEST(net_tcp, test_client_rtt_max_rto)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t remaining;
+	int ret;
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+
+	conn->rto = CONFIG_NET_TCP_MAX_RTO - 1000U;
+	conn->rto_backoff = 2U;
+
+	rtt_drop_next = true;
+	ret = net_context_send(ctx, "A", 1U, NULL, K_NO_WAIT, NULL);
+	zassert_equal(ret, 1, "Failed to send data (%d)", ret);
+
+	/* The kernel adds one tick to a relative timeout */
+	remaining = k_ticks_to_ms_floor32(k_work_delayable_remaining_get(&conn->send_data_timer) -
+					  1);
+	zexpect_true(remaining <= CONFIG_NET_TCP_MAX_RTO, "RTO %u above the maximum", remaining);
+	zexpect_true(remaining > CONFIG_NET_TCP_MAX_RTO - 1000U, "RTO %u not backed off",
+		     remaining);
+
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect with a retransmitted SYN, so the RTO is 3 seconds,
+ *   close the connection,
+ *   expect the FIN timer to outlast the retransmissions of the FIN.
+ */
+ZTEST(net_tcp, test_client_rtt_fin_timeout)
+{
+	struct net_context *ctx;
+	struct net_pkt *reply;
+	struct tcp *conn;
+	uint32_t last_rexmit = 0U;
+	uint32_t remaining;
+	uint32_t rto;
+
+	ctx = rtt_connect(0U, true);
+	conn = ctx->tcp;
+	zassert_true(conn->rto > CONFIG_NET_TCP_INIT_RETRANSMISSION_TIMEOUT,
+		     "RTO %u not raised", conn->rto);
+
+	/* Time from the FIN to its last retransmission */
+	rto = conn->rto;
+	for (int i = 0; i < CONFIG_NET_TCP_RETRY_COUNT; i++) {
+		last_rexmit += rto;
+		rto += rto >> 1;
+	}
+
+	net_context_put(ctx);
+
+	remaining = k_ticks_to_ms_floor32(k_work_delayable_remaining_get(&conn->fin_timer));
+	zexpect_true(remaining > last_rexmit,
+		     "FIN timer %u ms, last FIN retransmission after %u ms", remaining,
+		     last_rexmit);
+
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port);
+	zassert_not_null(reply, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+
+	k_msleep(10);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   raise the RTO to the maximum, as a peer that delays its ACKs can,
+ *   close the connection,
+ *   expect the FIN timer limited to twice CONFIG_NET_TCP_MAX_RTO, not the time of
+ *   all the FIN retransmissions at that RTO.
+ */
+ZTEST(net_tcp, test_client_rtt_fin_timeout_limit)
+{
+	struct net_context *ctx;
+	struct net_pkt *reply;
+	struct tcp *conn;
+	uint32_t remaining;
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+
+	conn->rto = CONFIG_NET_TCP_MAX_RTO;
+
+	net_context_put(ctx);
+
+	/* The kernel adds one tick to a relative timeout */
+	remaining = k_ticks_to_ms_floor32(k_work_delayable_remaining_get(&conn->fin_timer) - 1);
+	zexpect_true(remaining <= 2U * CONFIG_NET_TCP_MAX_RTO,
+		     "FIN timer %u ms above twice the maximum RTO", remaining);
+	zexpect_true(remaining > 2U * CONFIG_NET_TCP_MAX_RTO - 1000U,
+		     "FIN timer %u ms does not follow the RTO", remaining);
+
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port);
+	zassert_not_null(reply, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+
+	k_msleep(10);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   raise the RTO to the maximum,
+ *   close the connection,
+ *   expect the FIN timer to expire after the FIN retransmission and the wait
+ *   for its ACK.
+ */
+ZTEST(net_tcp, test_client_rtt_fin_rexmit_at_max_rto)
+{
+	struct net_context *ctx;
+	struct net_pkt *reply;
+	struct tcp *conn;
+	uint32_t rexmit;
+	uint32_t fin;
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+
+	conn->rto = CONFIG_NET_TCP_MAX_RTO;
+
+	net_context_put(ctx);
+
+	/* send_data_timer retransmits the FIN, fin_timer closes the connection */
+	rexmit = k_ticks_to_ms_floor32(k_work_delayable_remaining_get(&conn->send_data_timer));
+	fin = k_ticks_to_ms_floor32(k_work_delayable_remaining_get(&conn->fin_timer));
+	zexpect_true(rexmit > 0U, "FIN retransmission not scheduled");
+	zexpect_true(fin > rexmit, "FIN timer %u ms, FIN retransmission after %u ms", fin,
+		     rexmit);
+	zexpect_true(fin >= rexmit + CONFIG_NET_TCP_MAX_RTO - 1000U,
+		     "FIN timer %u ms leaves no RTO after the FIN retransmission at %u ms", fin,
+		     rexmit);
+
+	reply = prepare_rst_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port);
+	zassert_not_null(reply, "Failed to prepare RST");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send RST");
+
+	k_msleep(10);
+}
+
+/* Send an ACK of ack_seq to the stack */
+static void rtt_inject_ack(uint32_t ack_seq)
+{
+	struct net_pkt *reply;
+
+	ack = ack_seq;
+	reply = prepare_ack_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port);
+	zassert_not_null(reply, "Failed to prepare ACK");
+	zassert_ok(net_recv_data(net_iface, reply), "Failed to send ACK");
+
+	/* Let the stack process the ACK */
+	k_msleep(5);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   send three segments, the peer answers none,
+ *   expect the first one again after the RTO,
+ *   the peer acknowledges the first one only,
+ *   expect the stack to send the rest again without timing it,
+ *   the peer acknowledges the rest,
+ *   expect no RTT sample (Karn's algorithm) and the backoff kept,
+ *   send new data, expect the sample to end the backoff.
+ */
+ZTEST(net_tcp, test_client_rtt_karn_go_back_n)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+	uint32_t srtt;
+	uint32_t rttvar;
+	int ret;
+
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_TCP_RANDOMIZED_RTO);
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+	base = conn->seq;
+	srtt = conn->srtt;
+	rttvar = conn->rttvar;
+
+	rtt_hold = true;
+	for (int i = 0; i < 3; i++) {
+		ret = net_context_send(ctx, "A", 1U, NULL, K_NO_WAIT, NULL);
+		zassert_equal(ret, 1, "Failed to send data (%d)", ret);
+	}
+
+	zexpect_true(conn->rtt_pending, "First segment not timed");
+	zexpect_equal(conn->rtt_seq, base + 1U, "Timed segment ends at %u, not %u",
+		      conn->rtt_seq, base + 1U);
+
+	/* The RTO fires and the first segment is sent again */
+	k_msleep(conn->rto + 20U);
+	zexpect_false(conn->rtt_pending, "Sample kept across the RTO");
+	zexpect_equal(conn->rto_backoff, 1U, "Backoff %u after the RTO", conn->rto_backoff);
+
+	/* The ACK of the first segment makes the stack go back to the rest */
+	rtt_inject_ack(base + 1U);
+	zexpect_false(conn->rtt_pending, "Retransmitted data is being timed");
+
+	rtt_inject_ack(base + 3U);
+	zexpect_equal(conn->srtt, srtt, "SRTT changed by retransmitted data");
+	zexpect_equal(conn->rttvar, rttvar, "RTTVAR changed by retransmitted data");
+	zexpect_equal(conn->rto_backoff, 1U, "Backoff %u after the ACK of retransmitted data",
+		      conn->rto_backoff);
+
+	rtt_hold = false;
+	rtt_exchange(ctx, 0U);
+	zexpect_equal(conn->rto_backoff, 0U, "Backoff %u after an RTT sample",
+		      conn->rto_backoff);
+
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect,
+ *   send two segments, the peer answers three duplicate ACKs,
+ *   expect the fast retransmit to cancel the running RTT sample,
+ *   the peer acknowledges everything,
+ *   expect no RTT sample, as the timed segment was sent twice.
+ */
+ZTEST(net_tcp, test_client_rtt_fast_retransmit)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+	uint32_t srtt;
+	uint32_t rttvar;
+	int ret;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_FAST_RETRANSMIT);
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+	base = conn->seq;
+	srtt = conn->srtt;
+	rttvar = conn->rttvar;
+
+	rtt_hold = true;
+	for (int i = 0; i < 2; i++) {
+		ret = net_context_send(ctx, "A", 1U, NULL, K_NO_WAIT, NULL);
+		zassert_equal(ret, 1, "Failed to send data (%d)", ret);
+	}
+
+	zexpect_true(conn->rtt_pending, "First segment not timed");
+	rtt_segments = 0U;
+
+	for (int i = 0; i < 3; i++) {
+		rtt_inject_ack(base);
+	}
+
+	zexpect_equal(rtt_segments, 1U, "%u segments after three duplicate ACKs", rtt_segments);
+	zexpect_false(conn->rtt_pending, "Sample kept across a fast retransmit");
+
+	rtt_inject_ack(base + 2U);
+	zexpect_equal(conn->srtt, srtt, "SRTT changed by a retransmitted segment");
+	zexpect_equal(conn->rttvar, rttvar, "RTTVAR changed by a retransmitted segment");
+
+	rtt_hold = false;
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect with Nagle's algorithm on,
+ *   send one byte, then one more that Nagle's algorithm holds back,
+ *   the peer answers three duplicate ACKs,
+ *   expect the fast retransmit to resend the first byte only,
+ *   the peer acknowledges it,
+ *   expect the held byte to be sent once and timed.
+ */
+ZTEST(net_tcp, test_client_rtt_fast_retransmit_unsent)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+	int no_delay = 0;
+	int ret;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_FAST_RETRANSMIT);
+
+	ctx = rtt_connect(0U, false);
+	conn = ctx->tcp;
+	base = conn->seq;
+
+	zassert_ok(net_tcp_set_option(ctx, TCP_OPT_NODELAY, &no_delay, sizeof(no_delay)),
+		   "Failed to enable Nagle");
+
+	rtt_hold = true;
+	rtt_segments = 0U;
+	for (int i = 0; i < 2; i++) {
+		ret = net_context_send(ctx, "A", 1U, NULL, K_NO_WAIT, NULL);
+		zassert_equal(ret, 1, "Failed to send data (%d)", ret);
+	}
+
+	zassert_equal(rtt_segments, 1U, "%u segments with Nagle's algorithm", rtt_segments);
+
+	for (int i = 0; i < 3; i++) {
+		rtt_inject_ack(base);
+	}
+
+	zexpect_equal(rtt_segments, 2U, "%u segments after three duplicate ACKs", rtt_segments);
+	zexpect_equal(rtt_last_seq, base, "Fast retransmit from %u, expected %u", rtt_last_seq,
+		      base);
+	zexpect_equal(rtt_last_len, 1U, "Fast retransmit of %zu bytes, expected 1", rtt_last_len);
+	zexpect_equal(conn->send_max, base + 1U, "send_max %u moved by the fast retransmit",
+		      conn->send_max - base);
+
+	rtt_inject_ack(base + 1U);
+
+	zexpect_equal(rtt_segments, 3U, "%u segments after the ACK", rtt_segments);
+	zexpect_equal(rtt_last_seq, base + 1U, "Held byte sent from %u, expected %u",
+		      rtt_last_seq, base + 1U);
+	zexpect_true(conn->rtt_pending, "Held byte not timed");
+
+	rtt_inject_ack(base + 2U);
+	zexpect_false(conn->rtt_pending, "No RTT sample from the held byte");
+
+	rtt_hold = false;
+	rtt_close(ctx);
+}
+
+#if defined(CONFIG_NET_TCP_SACK_RECV) || defined(CONFIG_NET_TCP_SACK_SEND)
+/* Connect to a tester that offers SACK and an MSS of TESTER_SACK_MSS. The
+ * handshake takes 70 ms, so the RTO of about 210 ms leaves time for the ACKs
+ * of a test. The congestion window is opened, so that a test can have many
+ * segments in flight without slow start.
+ */
+static struct net_context *sack_connect(void)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+
+	tester_sack_opts_len = 0U;
+	tester_win = NET_IPV6_MTU;
+	rtt_rst_seen = false;
+
+	ctx = rtt_connect_as(TEST_CLIENT_SACK, 70U, false);
+	conn = ctx->tcp;
+	zassert_true(conn->sack_perm, "SACK not negotiated");
+
+#ifdef CONFIG_NET_TCP_CONGESTION_AVOIDANCE
+	conn->ca.cwnd = 16U * TESTER_SACK_MSS;
+	conn->ca.ssthresh = conn->ca.cwnd;
+#endif
+
+	return ctx;
+}
+
+static void sack_close(struct net_context *ctx)
+{
+	tester_sack_opts_len = 0U;
+	rtt_hold = false;
+	rtt_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   connect with SACK, the peer sends a segment after a hole,
+ *   expect the duplicate ACK to report the segment in a SACK block only when
+ *   CONFIG_NET_TCP_SACK_RECV is enabled.
+ */
+ZTEST(net_tcp, test_client_sack_recv_block)
+{
+	struct net_context *ctx;
+	struct net_pkt *data;
+
+	ctx = sack_connect();
+	rtt_ack_sack_left = 0U;
+	rtt_ack_sack_right = 0U;
+
+	seq += 10U;
+	data = prepare_data_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port, "BBBBB", 5U);
+	seq -= 10U;
+	zassert_not_null(data, "Failed to prepare data");
+	zassert_ok(net_recv_data(net_iface, data), "Failed to send data");
+	k_msleep(10);
+
+	if (IS_ENABLED(CONFIG_NET_TCP_SACK_RECV)) {
+		zexpect_equal(rtt_ack_sack_left, seq + 10U, "SACK block from %u",
+			      rtt_ack_sack_left - seq);
+		zexpect_equal(rtt_ack_sack_right, seq + 15U, "SACK block to %u",
+			      rtt_ack_sack_right - seq);
+	} else {
+		zexpect_equal(rtt_ack_sack_right, 0U, "SACK block with SACK_RECV disabled");
+	}
+
+	sack_close(ctx);
+}
+
+#if defined(CONFIG_NET_TCP_SACK_SEND)
+/* Send count segments of len bytes, which the tester does not answer */
+static void sack_send(struct net_context *ctx, uint32_t count, uint32_t len)
+{
+	static const uint8_t data[TESTER_SACK_MSS];
+	int ret;
+
+	zassert_true(len <= TESTER_SACK_MSS, "Segments of %u bytes", len);
+
+	rtt_hold = true;
+	rtt_segments = 0U;
+
+	for (uint32_t i = 0U; i < count; i++) {
+		ret = net_context_send(ctx, data, len, NULL, K_NO_WAIT, NULL);
+		zassert_equal(ret, len, "Failed to send data (%d)", ret);
+	}
+
+	k_msleep(10);
+	zassert_equal(rtt_segments, count, "%u of %u segments sent", rtt_segments, count);
+	zassert_equal(rtt_tx_len[0], len, "Segment of %u bytes", rtt_tx_len[0]);
+
+	rtt_segments = 0U;
+}
+
+/* Put count SACK blocks on the next segment of the tester. The edges are
+ * pairs of left and right edges, as offsets from base.
+ */
+static void sack_opts_set(uint32_t base, const int32_t *edges, size_t count)
+{
+	zassert_true(count <= NET_TCP_SACK_MAX_BLOCKS, "%zu SACK blocks", count);
+
+	if (count > 0U) {
+		tester_sack_opts[0] = NET_TCP_NOP_OPT;
+		tester_sack_opts[1] = NET_TCP_NOP_OPT;
+		tester_sack_opts[2] = NET_TCP_SACK_OPT;
+		tester_sack_opts[3] = (uint8_t)(2U + (count * NET_TCP_SACK_BLOCK_SIZE));
+
+		for (size_t i = 0U; i < count; i++) {
+			uint8_t *block = &tester_sack_opts[4U + (i * NET_TCP_SACK_BLOCK_SIZE)];
+
+			sys_put_be32(base + (uint32_t)edges[2U * i], block);
+			sys_put_be32(base + (uint32_t)edges[(2U * i) + 1U], block + 4);
+		}
+
+		tester_sack_opts_len = (uint8_t)(4U + (count * NET_TCP_SACK_BLOCK_SIZE));
+	}
+}
+
+/* Send an ACK of base + ack_off that carries count SACK blocks */
+static void sack_inject(uint32_t base, uint32_t ack_off, const int32_t *edges, size_t count)
+{
+	sack_opts_set(base, edges, count);
+	rtt_inject_ack(base + ack_off);
+	tester_sack_opts_len = 0U;
+}
+
+/* As sack_inject(), but the blocks come on a segment with data after a hole,
+ * which is not a duplicate ACK in the sense of RFC 5681.
+ */
+static void sack_inject_data(uint32_t base, uint32_t ack_off, const int32_t *edges, size_t count)
+{
+	struct net_pkt *data;
+
+	sack_opts_set(base, edges, count);
+	ack = base + ack_off;
+	seq += 10U;
+	data = prepare_data_packet(NET_AF_INET, net_htons(MY_PORT), rtt_port, "BBBBB", 5U);
+	seq -= 10U;
+	tester_sack_opts_len = 0U;
+	zassert_not_null(data, "Failed to prepare data");
+	zassert_ok(net_recv_data(net_iface, data), "Failed to send data");
+	k_msleep(5);
+}
+
+
+/* Test case scenario IPv4
+ *   connect with SACK, send 8 segments of 20 bytes,
+ *   the peer loses the third one and SACKs the ones after it,
+ *   expect only the lost segment to be resent, on the third duplicate ACK,
+ *   although less than two full-sized segments are SACKed (RFC 6675
+ *   section 5, step 1),
+ *   expect no further retransmission when the rest is SACKed,
+ *   expect the recovery to end on the ACK of all data, with cwnd at ssthresh.
+ */
+ZTEST(net_tcp, test_client_sack_single_loss)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, SMALL_SEG(1));
+
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(4)}, 1U);
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(5)}, 1U);
+	zexpect_equal(rtt_segments, 0U, "Retransmission before three duplicate ACKs");
+
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(6)}, 1U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base + SMALL_SEG(2), "Resent %u", rtt_tx_seq[0] - base);
+	zexpect_equal(rtt_tx_len[0], SMALL_SEG(1), "Resent %u bytes", rtt_tx_len[0]);
+
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(7)}, 1U);
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(8)}, 1U);
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+
+	rtt_inject_ack(base + SMALL_SEG(8));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+	zexpect_equal(conn->sack_count, 0U, "%u ranges left", conn->sack_count);
+#ifdef CONFIG_NET_TCP_CONGESTION_AVOIDANCE
+	zexpect_equal(conn->ca.cwnd, conn->ca.ssthresh, "cwnd %u, ssthresh %u", conn->ca.cwnd,
+		      conn->ca.ssthresh);
+#endif
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 8 segments of 20 bytes, the third one arrives late,
+ *   two duplicate ACKs with SACK blocks, then the ACK of the late segment,
+ *   then a duplicate ACK for another segment out of order,
+ *   expect no retransmission, as the cumulative ACK resets the count of
+ *   duplicate ACKs (RFC 6675 section 5).
+ */
+ZTEST(net_tcp, test_client_sack_reordering)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, SMALL_SEG(1));
+
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(4)}, 1U);
+	sack_inject(base, SMALL_SEG(2), (const int32_t[]){SMALL_SEG(3), SMALL_SEG(5)}, 1U);
+	rtt_inject_ack(base + SMALL_SEG(5));
+	sack_inject(base, SMALL_SEG(5), (const int32_t[]){SMALL_SEG(6), SMALL_SEG(7)}, 1U);
+	zexpect_false(conn->sack_recovery, "Loss recovery after reordering");
+	zexpect_equal(rtt_segments, 0U, "%u segments resent", rtt_segments);
+
+	rtt_inject_ack(base + SMALL_SEG(8));
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 8 segments, the peer loses the first one and sends duplicate ACKs
+ *   without a SACK option, which RFC 2018 section 4 allows,
+ *   expect the first segment to be resent on the third duplicate ACK,
+ *   expect the send window to be closed, as the queued data exceeds the
+ *   reduced cwnd.
+ */
+ZTEST(net_tcp, test_client_sack_plain_dup_acks)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, TESTER_SACK_MSS);
+	zassert_equal(k_sem_count_get(&conn->tx_sem), 1U, "Send window closed");
+
+	rtt_inject_ack(base);
+	rtt_inject_ack(base);
+	zexpect_equal(rtt_segments, 0U, "Retransmission before three duplicate ACKs");
+
+	rtt_inject_ack(base);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base, "Resent %u", rtt_tx_seq[0] - base);
+	zexpect_equal(rtt_tx_len[0], TESTER_SACK_MSS, "Resent %u bytes", rtt_tx_len[0]);
+#ifdef CONFIG_NET_TCP_CONGESTION_AVOIDANCE
+	zexpect_equal(k_sem_count_get(&conn->tx_sem), 0U, "Send window open with cwnd %u",
+		      conn->ca.cwnd);
+#endif
+
+	rtt_inject_ack(base + SEG(8));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 8 segments, the peer loses the second and the fifth, SACKs the
+ *   third and the fourth, and drops the segments after the fifth, so its
+ *   next duplicate ACK repeats the same SACK block,
+ *   expect the second segment to be resent on that third duplicate ACK.
+ */
+ZTEST(net_tcp, test_client_sack_repeated_block)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, TESTER_SACK_MSS);
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(2), SEG(3)}, 1U);
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(2), SEG(4)}, 1U);
+	zexpect_equal(rtt_segments, 0U, "Retransmission before three duplicate ACKs");
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(2), SEG(4)}, 1U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base + SEG(1), "Resent %u", rtt_tx_seq[0] - base);
+
+	rtt_inject_ack(base + SEG(8));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   with a scoreboard of one or two ranges, send 8 segments, the peer loses
+ *   every other one and reports the others on segments that carry data,
+ *   expect a block that does not fit the scoreboard to count as new SACK
+ *   information only when it reports octets not reported before (RFC 6675
+ *   section 2),
+ *   expect the first segment to be resent on the third segment with new
+ *   SACK information.
+ */
+ZTEST(net_tcp, test_client_sack_scoreboard_full_dup_acks)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	/* With three ranges, IsLost() starts the recovery on its own */
+	if (CONFIG_NET_TCP_SACK_SCOREBOARD > 2) {
+		ztest_test_skip();
+	}
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, TESTER_SACK_MSS);
+
+	sack_inject_data(base, 0U, (const int32_t[]){SEG(1), SEG(2)}, 1U);
+	sack_inject_data(base, 0U, (const int32_t[]){SEG(3), SEG(4), SEG(1), SEG(2)}, 2U);
+	sack_inject_data(base, 0U, (const int32_t[]){SEG(3), SEG(4), SEG(1), SEG(2)}, 2U);
+	zexpect_false(conn->sack_recovery, "Loss recovery on a repeated block");
+	zexpect_equal(rtt_segments, 0U, "%u segments resent", rtt_segments);
+
+	sack_inject_data(base, 0U,
+			 (const int32_t[]){SEG(5), SEG(6), SEG(3), SEG(4), SEG(1), SEG(2)}, 3U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base, "Resent %u", rtt_tx_seq[0] - base);
+
+	rtt_inject_ack(base + SEG(8));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 8 segments, the peer loses the first one and SACKs the next three
+ *   in one ACK,
+ *   expect the first segment to be resent at once, as more than two segments
+ *   are SACKed above it (IsLost() of RFC 6675),
+ *   expect no RTT sample from the ACK that follows (Karn's algorithm).
+ */
+ZTEST(net_tcp, test_client_sack_lost_entry)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+	uint32_t srtt;
+	uint32_t rttvar;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	srtt = conn->srtt;
+	rttvar = conn->rttvar;
+	sack_send(ctx, 8U, TESTER_SACK_MSS);
+	zassert_true(conn->rtt_pending, "First segment not timed");
+
+	sack_inject(base, 0U, (const int32_t[]){SEG(1), SEG(4)}, 1U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base, "Resent %u", rtt_tx_seq[0] - base);
+	zexpect_false(conn->rtt_pending, "Sample kept across a retransmission");
+
+	rtt_inject_ack(base + SEG(8));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+	zexpect_equal(conn->srtt, srtt, "SRTT changed by a retransmitted segment");
+	zexpect_equal(conn->rttvar, rttvar, "RTTVAR changed by a retransmitted segment");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 10 segments, the peer loses the second and the fifth,
+ *   expect both to be resent once, in order, without a timeout.
+ */
+ZTEST(net_tcp, test_client_sack_holes)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	if (CONFIG_NET_TCP_SACK_SCOREBOARD < 2) {
+		ztest_test_skip();
+	}
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 10U, TESTER_SACK_MSS);
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(2), SEG(4)}, 1U);
+	zexpect_equal(rtt_segments, 0U, "Retransmission after one duplicate ACK");
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(5), SEG(7), SEG(2), SEG(4)}, 2U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(5), SEG(10), SEG(2), SEG(4)}, 2U);
+	zexpect_equal(rtt_segments, 2U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base + SEG(1), "First resent %u", rtt_tx_seq[0] - base);
+	zexpect_equal(rtt_tx_seq[1], base + SEG(4), "Second resent %u", rtt_tx_seq[1] - base);
+
+	rtt_inject_ack(base + SEG(10));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+	zexpect_equal(rtt_segments, 2U, "%u segments resent", rtt_segments);
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 10 segments, the peer loses the second and the eighth and reports
+ *   the rest in one ACK,
+ *   expect the second segment to be resent as lost, and the eighth one too,
+ *   since cwnd allows it, although only two segments are SACKed above it
+ *   (RFC 6675 NextSeg() rule 3).
+ */
+ZTEST(net_tcp, test_client_sack_unlost_hole)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	if (CONFIG_NET_TCP_SACK_SCOREBOARD < 2) {
+		ztest_test_skip();
+	}
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 10U, TESTER_SACK_MSS);
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(8), SEG(10), SEG(2), SEG(7)}, 2U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+	zexpect_equal(rtt_segments, 2U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base + SEG(1), "First resent %u", rtt_tx_seq[0] - base);
+	zexpect_equal(rtt_tx_seq[1], base + SEG(7), "Second resent %u", rtt_tx_seq[1] - base);
+
+	rtt_inject_ack(base + SEG(10));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   queue 12 segments with cwnd at 6 segments, so 6 are sent,
+ *   the peer loses the first two and SACKs the other four,
+ *   expect cwnd to drop to 3 segments, both lost segments to be resent and
+ *   one new segment to be sent, as pipe allows (RFC 6675 NextSeg() rule 2),
+ *   and not timed, since its ACK also covers the resent segments,
+ *   the peer acknowledges the first segment,
+ *   expect one more new segment.
+ */
+ZTEST(net_tcp, test_client_sack_new_data)
+{
+	static const uint8_t data[12U * TESTER_SACK_MSS];
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+	int ret;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_CONGESTION_AVOIDANCE);
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+#ifdef CONFIG_NET_TCP_CONGESTION_AVOIDANCE
+	conn->ca.cwnd = SEG(6);
+#endif
+	rtt_hold = true;
+	rtt_segments = 0U;
+
+	ret = net_context_send(ctx, data, sizeof(data), NULL, K_NO_WAIT, NULL);
+	zassert_equal(ret, sizeof(data), "Failed to send data (%d)", ret);
+	k_msleep(10);
+	zassert_equal(rtt_segments, 6U, "%u segments sent", rtt_segments);
+	rtt_segments = 0U;
+
+	sack_inject(base, 0U, (const int32_t[]){SEG(2), SEG(6)}, 1U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+#ifdef CONFIG_NET_TCP_CONGESTION_AVOIDANCE
+	zexpect_equal(conn->ca.cwnd, SEG(3), "cwnd %u", conn->ca.cwnd);
+#endif
+	zexpect_equal(rtt_segments, 3U, "%u segments sent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base, "First sent %u", rtt_tx_seq[0] - base);
+	zexpect_equal(rtt_tx_seq[1], base + SEG(1), "Second sent %u", rtt_tx_seq[1] - base);
+	zexpect_equal(rtt_tx_seq[2], base + SEG(6), "Third sent %u", rtt_tx_seq[2] - base);
+	zexpect_false(conn->rtt_pending, "New data timed in loss recovery");
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(2), SEG(6)}, 1U);
+	zexpect_equal(rtt_segments, 4U, "%u segments sent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[3], base + SEG(7), "Fourth sent %u", rtt_tx_seq[3] - base);
+
+	rtt_inject_ack(base + SEG(8));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 10 segments, the peer loses the first six,
+ *   expect loss recovery with cwnd = ssthresh = five segments, half the data
+ *   in flight, and only five segments resent, as pipe allows (RFC 6675 step C),
+ *   the peer acknowledges the first one,
+ *   expect the sixth segment to be resent.
+ */
+ZTEST(net_tcp, test_client_sack_pipe)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_NET_TCP_CONGESTION_AVOIDANCE);
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 10U, TESTER_SACK_MSS);
+
+	sack_inject(base, 0U, (const int32_t[]){SEG(6), SEG(10)}, 1U);
+	zexpect_true(conn->sack_recovery, "No loss recovery");
+#ifdef CONFIG_NET_TCP_CONGESTION_AVOIDANCE
+	zexpect_equal(conn->ca.cwnd, SEG(5), "cwnd %u", conn->ca.cwnd);
+	zexpect_equal(conn->ca.ssthresh, SEG(5), "ssthresh %u", conn->ca.ssthresh);
+#endif
+	zexpect_equal(rtt_segments, 5U, "%u segments resent", rtt_segments);
+	for (uint32_t i = 0U; i < MIN(rtt_segments, 5U); i++) {
+		zexpect_equal(rtt_tx_seq[i], base + (i * TESTER_SACK_MSS), "Segment %u resent %u",
+			      i, rtt_tx_seq[i] - base);
+	}
+
+	sack_inject(base, SEG(1), (const int32_t[]){SEG(6), SEG(10)}, 1U);
+	zexpect_equal(rtt_segments, 6U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[5], base + SEG(5), "Resent %u", rtt_tx_seq[5] - base);
+
+	rtt_inject_ack(base + SEG(10));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 6 segments, the peer loses the first and the last,
+ *   expect the first one to be resent,
+ *   the peer acknowledges all but the last,
+ *   expect the last one to be resent at once, as the rescue retransmission
+ *   of RFC 6675 NextSeg() rule (4), and not after the RTO.
+ */
+ZTEST(net_tcp, test_client_sack_rescue)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 6U, TESTER_SACK_MSS);
+
+	sack_inject(base, 0U, (const int32_t[]){SEG(1), SEG(5)}, 1U);
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base, "Resent %u", rtt_tx_seq[0] - base);
+
+	rtt_inject_ack(base + SEG(5));
+	zexpect_true(conn->sack_recovery, "Recovery ended early");
+	zexpect_equal(rtt_segments, 2U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[1], base + SEG(5), "Resent %u", rtt_tx_seq[1] - base);
+
+	rtt_inject_ack(base + SEG(6));
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 8 segments, the peer acknowledges them one at a time with SACK
+ *   blocks below the cumulative ACK, beyond the data sent, with the edges
+ *   swapped and with no data,
+ *   expect the blocks to be ignored and no retransmission,
+ *   the peer sends one ACK with an invalid and a valid block,
+ *   expect the valid one to be recorded.
+ */
+ZTEST(net_tcp, test_client_sack_invalid_blocks)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, TESTER_SACK_MSS);
+
+	sack_inject(base, SEG(1), (const int32_t[]){0, SEG(1)}, 1U);
+	sack_inject(base, SEG(2), (const int32_t[]){SEG(7), SEG(9)}, 1U);
+	sack_inject(base, SEG(3), (const int32_t[]){SEG(5), SEG(4)}, 1U);
+	sack_inject(base, SEG(4), (const int32_t[]){SEG(5), SEG(5)}, 1U);
+	zexpect_equal(conn->sack_count, 0U, "%u ranges recorded", conn->sack_count);
+	zexpect_false(conn->sack_recovery, "Loss recovery from invalid blocks");
+	zexpect_equal(rtt_segments, 0U, "%u segments resent", rtt_segments);
+	zexpect_false(rtt_rst_seen, "Connection reset");
+
+	sack_inject(base, SEG(4), (const int32_t[]){0, SEG(1), SEG(5), SEG(6)}, 2U);
+	zexpect_equal(conn->sack_count, 1U, "%u ranges recorded", conn->sack_count);
+	zexpect_equal(conn->sack_ranges[0].left, base + SEG(5), "Range from %u",
+		      conn->sack_ranges[0].left - base);
+	zexpect_equal(conn->sack_ranges[0].right, base + SEG(6), "Range to %u",
+		      conn->sack_ranges[0].right - base);
+
+	rtt_inject_ack(base + SEG(8));
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 2 segments, the peer sends a SACK option of 6 bytes, which holds no
+ *   complete block,
+ *   expect the option to be ignored, as SACK is only advisory, and the ACK
+ *   to be processed without a reset.
+ */
+ZTEST(net_tcp, test_client_sack_bad_length)
+{
+	static const uint8_t bad_sack[8] = {
+		0x01, 0x01, /* NOP, NOP */
+		0x05, 0x06, 0x00, 0x00, 0x00, 0x64 /* SACK, 6 bytes */ };
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 2U, TESTER_SACK_MSS);
+
+	memcpy(tester_sack_opts, bad_sack, sizeof(bad_sack));
+	tester_sack_opts_len = sizeof(bad_sack);
+	rtt_inject_ack(base + SEG(1));
+	tester_sack_opts_len = 0U;
+	zexpect_false(rtt_rst_seen, "RST for an invalid SACK option");
+	zexpect_equal(conn->seq, base + SEG(1), "ACK not processed, seq at %u",
+		      conn->seq - base);
+	zexpect_equal(conn->sack_count, 0U, "%u ranges recorded", conn->sack_count);
+
+	rtt_inject_ack(base + SEG(2));
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 8 segments, the peer loses the third and SACKs the fourth,
+ *   expect the RTO to resend the third segment and the SACK information to be
+ *   discarded (RFC 2018 section 5),
+ *   the peer acknowledges the third segment,
+ *   expect the fourth one to be resent although it was SACKed, since the peer
+ *   may have discarded it (RFC 2018 section 8),
+ *   the peer sends three duplicate ACKs with new SACK information,
+ *   expect no loss recovery before all data sent before the timeout is
+ *   acknowledged (RFC 6675 section 5.1).
+ */
+ZTEST(net_tcp, test_client_sack_rto)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t base;
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, 8U, TESTER_SACK_MSS);
+
+	sack_inject(base, SEG(2), (const int32_t[]){SEG(3), SEG(4)}, 1U);
+	zassert_equal(conn->sack_count, 1U, "%u ranges recorded", conn->sack_count);
+
+	/* One RTO, the next one comes after 1.5 times as long */
+	k_msleep((net_tcp_get_rto(conn) * 5U) / 4U);
+	zexpect_equal(rtt_segments, 1U, "%u segments resent", rtt_segments);
+	zexpect_equal(rtt_tx_seq[0], base + SEG(2), "Resent %u", rtt_tx_seq[0] - base);
+	zexpect_equal(conn->sack_count, 0U, "SACK information kept across the RTO");
+	zexpect_true(conn->sack_rto_hold, "No recovery point after the RTO");
+
+	rtt_inject_ack(base + SEG(3));
+	zexpect_true(rtt_segments >= 2U, "Nothing resent after the ACK");
+	zexpect_equal(rtt_tx_seq[1], base + SEG(3), "Resent %u", rtt_tx_seq[1] - base);
+
+	sack_inject(base, SEG(3), (const int32_t[]){SEG(5), SEG(6)}, 1U);
+	sack_inject(base, SEG(3), (const int32_t[]){SEG(5), SEG(7)}, 1U);
+	sack_inject(base, SEG(3), (const int32_t[]){SEG(5), SEG(8)}, 1U);
+	zexpect_false(conn->sack_recovery, "Loss recovery before the recovery point");
+
+	rtt_inject_ack(base + SEG(8));
+	zexpect_false(conn->sack_rto_hold, "Recovery point not reached");
+
+	sack_close(ctx);
+}
+
+/* Test case scenario IPv4
+ *   send 2 * (N + 1) segments, N being the size of the scoreboard, the peer
+ *   loses every other one and SACKs the others from the highest down,
+ *   expect the scoreboard to keep the N lowest ranges,
+ *   the peer acknowledges all data,
+ *   expect the scoreboard to be empty and the recovery to end.
+ */
+ZTEST(net_tcp, test_client_sack_scoreboard_full)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t count = 2U * (CONFIG_NET_TCP_SACK_SCOREBOARD + 1U);
+	uint32_t base;
+
+	if (count > 12U) {
+		ztest_test_skip();
+	}
+
+	ctx = sack_connect();
+	conn = ctx->tcp;
+	base = conn->seq;
+	sack_send(ctx, count, TESTER_SACK_MSS);
+
+	for (int32_t i = CONFIG_NET_TCP_SACK_SCOREBOARD; i >= 0; i--) {
+		int32_t left = ((2 * i) + 1) * (int32_t)TESTER_SACK_MSS;
+
+		sack_inject(base, 0U, (const int32_t[]){left, left + (int32_t)TESTER_SACK_MSS}, 1U);
+	}
+
+	zassert_equal(conn->sack_count, CONFIG_NET_TCP_SACK_SCOREBOARD, "%u ranges recorded",
+		      conn->sack_count);
+	zexpect_equal(conn->sack_ranges[conn->sack_count - 1U].right,
+		      base + (2U * CONFIG_NET_TCP_SACK_SCOREBOARD * TESTER_SACK_MSS),
+		      "Highest range ends at %u",
+		      conn->sack_ranges[conn->sack_count - 1U].right - base);
+
+	rtt_inject_ack(base + (count * TESTER_SACK_MSS));
+	zexpect_equal(conn->sack_count, 0U, "%u ranges left", conn->sack_count);
+	zexpect_false(conn->sack_recovery, "Recovery did not end");
+	zexpect_false(rtt_rst_seen, "Connection reset");
+
+	sack_close(ctx);
+}
+#endif /* CONFIG_NET_TCP_SACK_SEND */
+#endif /* CONFIG_NET_TCP_SACK_RECV || CONFIG_NET_TCP_SACK_SEND */
+
+static void handle_advertised_recv_window(struct tcphdr *th)
+{
+	test_verify_flags(th, SYN);
+
+	zassert_not_equal(net_ntohs(th_win(th)), 0, "Advertised receive window is zero");
+
+	test_sem_give();
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   expect the advertised receive window to be usable.
+ *
+ * The window is derived from the buffer pool but travels in a 16 bit header
+ * field, so a pool that works out to 65536 has to be capped rather than
+ * truncated to zero.
+ */
+ZTEST(net_tcp, test_advertised_recv_window)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_ADVERTISED_RECV_WINDOW;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_equal(ret, 0, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	/* The peer never answers, so the connect itself is expected to fail.
+	 * All this test needs is the SYN the stack puts on the wire.
+	 */
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in), NULL, K_MSEC(150), NULL);
+	zassert_true(ret < 0, "Connect on no response from peer");
+
+	test_sem_take(K_MSEC(500), __LINE__);
+
+	net_context_put(ctx);
+}
+
+static void handle_syn_rst_ack(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_rst_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		t_state = T_CLOSING;
+		break;
+	default:
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   peer replies RST+ACK,
+ *   net_context_connect should report an error
+ */
+ZTEST(net_tcp, test_client_syn_rst_ack)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_SYN_RST_ACK;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(1000), NULL);
+
+	zassert_true(ret < 0, "Connect successful on RST+ACK");
+	zassert_not_equal(net_context_get_state(ctx), NET_CONTEXT_CONNECTED,
+			  "Context should not be connected");
+
+	net_context_put(ctx);
+}
+
+static void handle_client_peer_close_on_connect(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		seq++;
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		seq++;
+		t_state = T_FIN_ACK;
+		break;
+	case T_FIN_ACK:
+		test_verify_flags(th, FIN | ACK);
+		ack++;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		t_state = T_CLOSING;
+		break;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	zassert_ok(net_recv_data(net_iface, reply), "%s failed", __func__);
+}
+
+static void peer_close_on_connect(k_timeout_t timeout)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_PEER_CLOSE_ON_CONNECT;
+	seq = ack = 0;
+
+	zassert_ok(net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx),
+		   "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in), NULL, timeout, NULL);
+
+	zassert_ok(ret, "Connect failed (%d) after a completed handshake", ret);
+	zassert_equal(t_state, T_CLOSING, "Peer did not close the connection");
+
+	net_context_put(ctx);
+}
+
+/* Test case scenario IPv4
+ *   expect SYN,
+ *   send SYN ACK,
+ *   expect ACK,
+ *   send FIN ACK,
+ *   expect FIN ACK,
+ *   send ACK,
+ *   connect() must succeed although the peer closed the connection
+ *   before the connecting thread ran again.
+ *   Socket buffer options make tcp_in() wait for the context lock, which
+ *   connect() holds, so the close cannot overtake connect() with those.
+ *   On SMP, the RX thread runs on another CPU, so the order of the close
+ *   and the checks in connect() is not deterministic.
+ */
+ZTEST(net_tcp, test_client_peer_close_on_connect)
+{
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_CONTEXT_RCVBUF);
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_CONTEXT_SNDBUF);
+	Z_TEST_SKIP_IFDEF(CONFIG_SMP);
+
+	peer_close_on_connect(K_MSEC(1000));
+}
+
+/* As test_client_peer_close_on_connect, with a non-blocking connect().
+ * From a preemptible thread, the cooperative RX thread completes the
+ * handshake and the close before connect() checks the connection, so
+ * connect() must return 0, not -EINPROGRESS. On SMP, the RX thread runs
+ * on another CPU, so the thread priority does not decide the order.
+ */
+ZTEST(net_tcp, test_client_peer_close_on_connect_nonblock)
+{
+	int prio = k_thread_priority_get(k_current_get());
+
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_CONTEXT_RCVBUF);
+	Z_TEST_SKIP_IFDEF(CONFIG_NET_CONTEXT_SNDBUF);
+	Z_TEST_SKIP_IFDEF(CONFIG_SMP);
+
+	k_thread_priority_set(k_current_get(), K_LOWEST_APPLICATION_THREAD_PRIO);
+	peer_close_on_connect(K_NO_WAIT);
+	k_thread_priority_set(k_current_get(), prio);
+}
+
+static void handle_client_fin_wait_2_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+send_next:
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is success */
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		test_verify_flags(th, PSH | ACK);
+		seq++;
+		ack = ack + 1U;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		t_state = T_FIN;
+		test_sem_give();
+		break;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		ack = ack + 1U;
+		t_state = T_FIN_2;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_FIN_2:
+		t_state = T_FIN_ACK;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_FIN_ACK:
+		test_verify_flags(th, ACK);
+		test_sem_give();
+		return;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	if (t_state == T_FIN_2) {
+		goto send_next;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK,
+ *   send Data,
+ *   expect ACK,
+ *   send FIN,
+ *   expect ACK,
+ *   expect FIN,
+ *   send ACK,
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_fin_wait_2_ipv4)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41; /* "A" */
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_FIN_WAIT_2_IPV4;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to SYN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to send data to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to FIN | ACK
+	 */
+	test_sem_take(K_MSEC(300), __LINE__);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+static void handle_client_fin_wait_2_failure_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+send_next:
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is success */
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		test_verify_flags(th, PSH | ACK);
+		seq++;
+		ack = ack + 1U;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		t_state = T_FIN;
+		test_sem_give();
+		break;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		ack = ack + 1U;
+		t_state = T_FIN_2;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_FIN_2:
+		t_state = T_FIN_ACK;
+		/* We do not send last FIN that would move the state to TIME_WAIT.
+		 * Make sure that the stack can recover from this by closing the
+		 * connection.
+		 */
+		reply = NULL;
+		break;
+	case T_FIN_ACK:
+		reply = NULL;
+		return;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	if (reply != NULL) {
+		ret = net_recv_data(net_iface, reply);
+		if (ret < 0) {
+			goto fail;
+		}
+	}
+
+	if (t_state == T_FIN_2) {
+		goto send_next;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+static bool closed;
+static K_SEM_DEFINE(wait_data, 0, 1);
+
+static void connection_closed(struct tcp *conn, void *user_data)
+{
+	struct k_sem *my_sem = user_data;
+
+	k_sem_give(my_sem);
+	closed = true;
+}
+
+/* Test case scenario IPv4
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK,
+ *   send Data,
+ *   expect ACK,
+ *   send FIN,
+ *   expect ACK,
+ *   expect FIN,
+ *   send ACK,
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_fin_wait_2_ipv4_failure)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41; /* "A" */
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_FIN_WAIT_2_IPV4_FAILURE;
+	seq = ack = 0;
+	closed = false;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to SYN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to send data to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	k_sem_reset(&wait_data);
+	k_sem_take(&wait_data, K_NO_WAIT);
+
+	tcp_install_close_cb(ctx, connection_closed, &wait_data);
+
+	net_context_put(ctx);
+
+	/* The lock is released after we have closed the connection. */
+	k_sem_take(&wait_data, K_MSEC(10000));
+	zassert_equal(closed, true, "Connection was not closed!");
+}
+
+static uint32_t get_rel_seq(struct tcphdr *th)
+{
+	return net_ntohl(th->th_seq) - device_initial_seq;
+}
+
+static void handle_data_fin1_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+send_next:
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		device_initial_seq = net_ntohl(th->th_seq);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		seq++;
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is success */
+		reply = prepare_data_packet(af, net_htons(MY_PORT),
+					    th->th_sport, "A", 1U);
+		t_state = T_DATA_ACK;
+		break;
+	case T_DATA_ACK:
+		test_verify_flags(th, ACK);
+		test_sem_give();
+		reply = NULL;
+		t_state = T_FIN;
+		return;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		zassert_true(get_rel_seq(th) == 1,
+			     "%s:%d unexpected sequence number in original FIN, got %d",
+			     __func__, __LINE__, get_rel_seq(th));
+		zassert_true(net_ntohl(th->th_ack) == 2,
+			     "%s:%d unexpected acknowledgment in original FIN, got %d", __func__,
+			     __LINE__, net_ntohl(th->th_ack));
+		t_state = T_FIN_1;
+		/* retransmit the data that we already send*/
+		reply = prepare_data_packet(af, net_htons(MY_PORT),
+					    th->th_sport, "A", 1U);
+		seq++;
+		break;
+	case T_FIN_1:
+		/* The FIN retransmit timer should not yet be expired */
+		test_verify_flags(th, ACK);
+		/* The ACK to an old data packet should be with the SND.NXT seq,
+		 * and the RCV.NXT ack.
+		 */
+		zassert_true(get_rel_seq(th) == 2,
+			     "%s:%i unexpected sequence number in retransmitted FIN, got %d",
+			     __func__, __LINE__, get_rel_seq(th));
+		zassert_true(net_ntohl(th->th_ack) == 2,
+			     "%s:%i unexpected acknowledgment in retransmitted FIN, got %d",
+			     __func__, __LINE__, net_ntohl(th->th_ack));
+		ack = ack + 1U;
+		t_state = T_FIN_2;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_FIN_2:
+		t_state = T_FIN_ACK;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_FIN_ACK:
+		test_verify_flags(th, ACK);
+		test_sem_give();
+		return;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	if (t_state == T_FIN_2) {
+		goto send_next;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv4
+ *   expect SYN,
+ *   send SYN ACK,
+ *   expect ACK,
+ *   expect Data,
+ *   send ACK,
+ *   expect FIN,
+ *   resend Data,
+ *   expect FIN,
+ *   send ACK,
+ *   send FIN,
+ *   expect ACK
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_fin_wait_1_retransmit_ipv4)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_FIN_WAIT_1_RETRANSMIT_IPV4;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Do not perform a receive, as I cannot get it to work and it is not required to get the
+	 * test functional, the receive functionality is covered by other tests.
+	 */
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to FIN | ACK
+	 */
+	test_sem_take(K_MSEC(300), __LINE__);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+static void handle_data_during_fin1_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		device_initial_seq = net_ntohl(th->th_seq);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		seq++;
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		test_sem_give();
+		t_state = T_FIN;
+		return;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		zassert_true(get_rel_seq(th) == 1,
+			     "%s:%d unexpected sequence number in original FIN, got %d",
+			     __func__, __LINE__, get_rel_seq(th));
+		zassert_true(net_ntohl(th->th_ack) == 1,
+			     "%s:%d unexpected acknowledgment in original FIN, got %d", __func__,
+			     __LINE__, net_ntohl(th->th_ack));
+
+		ack = ack + 1U;
+
+		/* retransmit the data that we already send / missed */
+		reply = prepare_data_packet(af, net_htons(MY_PORT),
+					    th->th_sport, "A", 1U);
+
+		t_state = T_FIN_1;
+		break;
+	case T_FIN_1:
+		test_verify_flags(th, RST);
+		zassert_true(get_rel_seq(th) == 2,
+			     "%s:%d unexpected sequence number in original FIN, got %d",
+			     __func__, __LINE__, get_rel_seq(th));
+		test_sem_give();
+		return;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv4
+ *   expect SYN,
+ *   send SYN ACK,
+ *   expect ACK,
+ *   expect Data,
+ *   send ACK,
+ *   expect FIN,
+ *   resend Data,
+ *   expect FIN,
+ *   send ACK,
+ *   send FIN,
+ *   expect ACK
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_data_during_fin_1_ipv4)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_DATA_DURING_FIN_1_IPV4;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to FIN | ACK
+	 */
+	test_sem_take(K_MSEC(300), __LINE__);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+
+static void handle_client_closing_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is success */
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		test_verify_flags(th, PSH | ACK);
+		seq++;
+		ack = ack + 1U;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		t_state = T_FIN;
+		test_sem_give();
+		break;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		ack = ack + 1U;
+		t_state = T_CLOSING;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_CLOSING:
+		test_verify_flags(th, ACK);
+		t_state = T_FIN_ACK;
+		seq++;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	if (t_state == T_FIN_ACK) {
+		test_sem_give();
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv6
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK,
+ *   send Data,
+ *   expect ACK,
+ *   send FIN,
+ *   expect FIN,
+ *   send ACK,
+ *   expect ACK,
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_closing_ipv6)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41; /* "A" */
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_CLOSING_IPV6;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_v6_s,
+				  sizeof(struct net_sockaddr_in6),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to SYN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to send data to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to FIN | ACK
+	 */
+	test_sem_take(K_MSEC(300), __LINE__);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+/* In this test we check that things work properly if we do not receive
+ * the final ACK that leads to TIME_WAIT state.
+ */
+static void handle_client_closing_failure_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply;
+	int ret;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is success */
+		t_state = T_DATA;
+		test_sem_give();
+		return;
+	case T_DATA:
+		test_verify_flags(th, PSH | ACK);
+		seq++;
+		ack = ack + 1U;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		t_state = T_FIN;
+		test_sem_give();
+		break;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		t_state = T_FIN_1;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_FIN_1:
+		/* The FIN retransmit timer should not yet be expired */
+		test_verify_flags(th, ACK);
+		zassert_equal(net_ntohl(th->th_seq), ack + 1, "FIN seq was not correct!");
+		zassert_equal(net_ntohl(th->th_ack), seq + 1, "FIN ack was not correct!");
+		t_state = T_CLOSING;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), th->th_sport);
+		break;
+	case T_CLOSING:
+		/* The FIN retransmit timer could have expired */
+		if (th_flags(th) == (FIN | ACK)) {
+			zassert_equal(net_ntohl(th->th_seq), ack, "FIN seq was not correct!");
+			zassert_equal(net_ntohl(th->th_ack), seq + 1, "FIN ack was not correct!");
+		} else if (th_flags(th) == ACK) {
+			zassert_equal(net_ntohl(th->th_seq), ack + 1, "FIN seq was not correct!");
+			zassert_equal(net_ntohl(th->th_ack), seq + 1, "FIN ack was not correct!");
+		} else {
+			zassert_true(false, "Wrong flag received: 0x%x", th_flags(th));
+		}
+
+		/* Simulate the case where we do not receive final ACK */
+		reply = NULL;
+		break;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	if (reply != NULL) {
+		ret = net_recv_data(net_iface, reply);
+		if (ret < 0) {
+			goto fail;
+		}
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+/* Test case scenario IPv6
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK,
+ *   send Data,
+ *   expect ACK,
+ *   send FIN,
+ *   expect FIN,
+ *   send ACK,
+ *   expect ACK but fail to receive it
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_closing_failure_ipv6)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41; /* "A" */
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_CLOSING_FAILURE_IPV6;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_v6_s,
+				  sizeof(struct net_sockaddr_in6),
+				  NULL,
+				  K_MSEC(100), NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to connect to peer");
+	}
+
+	/* Peer will release the semaphore after it receives
+	 * proper ACK to SYN | ACK
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to send data to peer");
+	}
+
+	/* Peer will release the semaphore after it sends ACK for data */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* The lock is not released as we do not receive final ACK.
+	 */
+	test_sem_take_failure(K_MSEC(400), __LINE__);
+}
+
+static struct net_context *create_server_socket(uint32_t my_seq,
+						uint32_t my_ack)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_IPV6;
+	seq = my_seq;
+	ack = my_ack;
+
+	ret = net_context_get(NET_AF_INET6, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_v6_s,
+			       sizeof(struct net_sockaddr_in6));
+	if (ret < 0) {
+		zassert_true(false, "Failed to bind net_context");
+	}
+
+	ret = net_context_listen(ctx, 1);
+	if (ret < 0) {
+		zassert_true(false, "Failed to listen on net_context");
+	}
+
+	/* Trigger the peer to send SYN  */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	ret = net_context_accept(ctx, test_tcp_accept_cb, K_FOREVER, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to set accept on net_context");
+	}
+
+	/* test_tcp_accept_cb will release the semaphore after successful
+	 * connection.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	return ctx;
+}
+
+static void check_rst_fail(uint32_t seq_value)
+{
+	struct net_pkt *reply;
+	int rsterr_before, rsterr_after;
+	int ret;
+
+	rsterr_before = GET_STAT(net_iface, tcp.rsterr);
+
+	/* Invalid seq in the RST packet */
+	seq = seq_value;
+
+	reply = prepare_rst_packet(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT));
+
+	ret = net_recv_data(net_iface, reply);
+	zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	rsterr_after = GET_STAT(net_iface, tcp.rsterr);
+
+	zassert_equal(rsterr_before + 1, rsterr_after,
+		      "RST packet not skipped (before %d, after %d)",
+		      rsterr_before, rsterr_after);
+}
+
+static void check_rst_succeed(struct net_context *ctx,
+			      uint32_t seq_value)
+{
+	struct net_pkt *reply;
+	int rsterr_before, rsterr_after;
+	int ret;
+
+	/* Make sure that various other corner cases work */
+	if (ctx == NULL) {
+		ctx = create_server_socket(0, 0);
+	}
+
+	/* Another valid seq in the RST packet */
+	seq = ack + seq_value;
+
+	reply = prepare_rst_packet(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT));
+
+	rsterr_before = GET_STAT(net_iface, tcp.rsterr);
+
+	ret = net_recv_data(net_iface, reply);
+	zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	rsterr_after = GET_STAT(net_iface, tcp.rsterr);
+
+	zassert_equal(rsterr_before, rsterr_after,
+		      "RST packet skipped (before %d, after %d)",
+		      rsterr_before, rsterr_after);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+
+	/* Let other threads run (so the TCP context is actually freed) */
+	k_msleep(10);
+}
+
+ZTEST(net_tcp, test_client_invalid_rst)
+{
+	struct net_context *ctx;
+	struct tcp *conn;
+	uint32_t wnd;
+
+	ctx = create_server_socket(0, 0);
+
+	/* The window of the accepted connection, not of the listener */
+	conn = accepted_ctx->tcp;
+	wnd = conn->recv_win;
+
+	/* Failure cases, the RST packets should be dropped */
+	check_rst_fail(ack - 1);
+	check_rst_fail(ack + wnd);
+
+	/* Then send a valid seq in the RST packet */
+	check_rst_succeed(ctx, wnd - 1);
+	check_rst_succeed(NULL, 0);
+	check_rst_succeed(NULL, 1);
+
+	/* net_context is released within check_rst_succeed() */
+}
+
+#define MAX_DATA 100
+#define OUT_OF_ORDER_SEQ_INIT -15
+static uint32_t expected_ack;
+static struct net_context *ooo_ctx;
+
+static void handle_server_recv_out_of_order(struct net_pkt *pkt)
+{
+	struct tcphdr th;
+	int ret;
+
+	ret = read_tcp_header(pkt, &th);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	/* Verify that we received all the queued data */
+	zassert_equal(expected_ack, net_ntohl(th.th_ack),
+		      "Not all pending data received. "
+		      "Expected ACK %u but got %u",
+		      expected_ack, net_ntohl(th.th_ack));
+
+	/* An ACK that leaves a hole behind carries a SACK block covering
+	 * the data held out of order; once the hole is filled it does not.
+	 */
+	if (th.th_off > 5) {
+		bool sack_perm;
+		uint32_t left, right;
+
+		zassert_ok(read_tcp_options(pkt, &th, &sack_perm, NULL, NULL,
+					    &left, &right),
+			   "Cannot read TCP options");
+
+		if (left != 0 || right != 0) {
+			zassert_true(net_tcp_seq_greater(left,
+							 net_ntohl(th.th_ack)),
+				     "SACK block starts at or below the ACK: "
+				     "left %u ack %u", left,
+				     net_ntohl(th.th_ack));
+			zassert_true(net_tcp_seq_greater(right, left),
+				     "SACK block is empty or reversed: "
+				     "left %u right %u", left, right);
+		}
+	}
+
+	test_sem_give();
+
+	return;
+
+fail:
+	zassert_true(false, "%s failed", __func__);
+	net_pkt_unref(pkt);
+}
+
+struct out_of_order_check_struct {
+	int seq_offset;
+	int length;
+	int ack_offset;
+	int delay_ms;
+};
+
+static struct out_of_order_check_struct out_of_order_check_list[] = {
+	{ 30, 10, 0, 0}, /* First packet will be out-of-order */
+	{ 20, 12, 0, 0},
+	{ 10,  9, 0, 0}, /* Section with a gap */
+	{ 0,  10, 10, 0},
+	{ 10, 10, 40, 0}, /* First sequence complete */
+	{ 32,  6, 40, 0}, /* Invalid seqnum (old) */
+	{ 30, 16, 46, 0}, /* Partial data valid */
+	{ 50,  6, 46, 0},
+	{ 50,  3, 46, 0}, /* Discardable packet */
+	{ 55,  5, 46, 0},
+	{ 30, 20, 60, 0}, /* Partial data valid with pending data merge */
+	{ 61,  2, 60, 0},
+	{ 60,  5, 65, 0}, /* Over lapped incoming packet */
+	{ 66,  4, 65, 0},
+	{ 65,  5, 70, 0}, /* Over lapped incoming packet, at boundary */
+	{ 72,  2, 70, 0},
+	{ 71,  4, 70, 0},
+	{ 70,  1, 75, 0}, /* Over lapped in out of order processing */
+	{ 78,  2, 75, 0},
+	{ 77,  3, 75, 0},
+	{ 75,  2, 80, 0}, /* Over lapped in out of order processing, at boundary */
+	{ 90, 10, 80, 0}, /* Two queued segments, the third overlaps the tail */
+	{ 100, 10, 80, 0},
+	{ 105, 10, 80, 0},
+	{ 80, 10, 115, 0}, /* Fill the gap, all queued data is acknowledged */
+};
+
+static void checklist_based_out_of_order_test(struct out_of_order_check_struct *check_list,
+					      int num_checks, int sequence_base)
+{
+	const uint8_t *data = lorem_ipsum + 10;
+	struct net_pkt *pkt;
+	int ret, i;
+	struct out_of_order_check_struct *check_ptr;
+
+	for (i = 0; i < num_checks; i++) {
+		check_ptr = &check_list[i];
+
+		seq = sequence_base + check_ptr->seq_offset;
+		pkt = prepare_data_packet(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT),
+				  &data[check_ptr->seq_offset], check_ptr->length);
+		zassert_not_null(pkt, "Cannot create pkt");
+
+		/* Initial ack for the last correctly received byte = SYN flag */
+		expected_ack = sequence_base + check_ptr->ack_offset;
+
+		ret = net_recv_data(net_iface, pkt);
+		zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+		/* Let the IP stack to process the packet properly */
+		k_yield();
+
+		/* Peer will release the semaphore after it sends proper ACK to the
+		 * queued data.
+		 */
+		test_sem_take(K_MSEC(1000), __LINE__);
+
+		/* Optionally wait between transfers */
+		if (check_ptr->delay_ms) {
+			k_sleep(K_MSEC(check_ptr->delay_ms));
+		}
+	}
+}
+
+static void test_server_recv_out_of_order_data(void)
+{
+	/* Only run the tests if queueing is enabled */
+	if (CONFIG_NET_TCP_RECV_QUEUE_TIMEOUT == 0) {
+		return;
+	}
+
+	k_sem_reset(&test_sem);
+
+	/* Start the sequence numbering so that we will wrap it (just for
+	 * testing purposes)
+	 */
+	ooo_ctx = create_server_socket(OUT_OF_ORDER_SEQ_INIT, -15U);
+
+	/* This will force the packet to be routed to our checker func
+	 * handle_server_recv_out_of_order()
+	 */
+	test_case_no = TEST_SERVER_RECV_OUT_OF_ORDER_DATA;
+
+	/* Run over the checklist to complete the test */
+	checklist_based_out_of_order_test(out_of_order_check_list,
+					  ARRAY_SIZE(out_of_order_check_list),
+					  OUT_OF_ORDER_SEQ_INIT + 1);
+}
+
+struct out_of_order_check_struct reorder_timeout_list[] = {
+	/* Wait more then the receive queue timeout */
+	{ 125, 10, 115, CONFIG_NET_TCP_RECV_QUEUE_TIMEOUT * 2},
+	/* First message has been timeout, so only this is acknowledged */
+	{ 115, 10, 125, 0},
+};
+
+
+/* This test expects that the system is in correct state after a call to
+ * test_server_recv_out_of_order_data(), so this test must be run after that
+ * test.
+ */
+static void test_server_timeout_out_of_order_data(void)
+{
+	struct net_pkt *rst;
+	int ret;
+
+	if (CONFIG_NET_TCP_RECV_QUEUE_TIMEOUT == 0) {
+		return;
+	}
+
+	k_sem_reset(&test_sem);
+
+	checklist_based_out_of_order_test(reorder_timeout_list,
+					  ARRAY_SIZE(reorder_timeout_list),
+					  OUT_OF_ORDER_SEQ_INIT + 1);
+
+	/* Just send a RST packet to abort the underlying connection, so that
+	 * the testcase does not need to implement full TCP closing handshake.
+	 */
+	seq = expected_ack + 1;
+	rst = prepare_rst_packet(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT));
+
+	ret = net_recv_data(net_iface, rst);
+	zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(ooo_ctx);
+	net_context_put(accepted_ctx);
+}
+
+ZTEST(net_tcp, test_server_out_of_order_data)
+{
+	test_server_recv_out_of_order_data();
+	test_server_timeout_out_of_order_data();
+}
+
+static void handle_server_rst_on_closed_port(net_sa_family_t af, struct tcphdr *th)
+{
+	switch (t_state) {
+	case T_SYN_ACK:
+		/* Port was closed so expect RST instead of SYN */
+		test_verify_flags(th, RST | ACK);
+		zassert_equal(net_ntohl(th->th_seq), 0, "Invalid SEQ value");
+		zassert_equal(net_ntohl(th->th_ack), seq + 1, "Invalid ACK value");
+		t_state = T_CLOSING;
+		test_sem_give();
+		break;
+	default:
+		return;
+	}
+}
+
+/* Test case scenario
+ *   Send SYN
+ *   expect RST ACK (closed port)
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_rst_on_closed_port)
+{
+	t_state = T_SYN;
+	test_case_no = TEST_SERVER_RST_ON_CLOSED_PORT;
+	seq = ack = 0;
+
+	k_sem_reset(&test_sem);
+
+	/* Trigger the peer to send SYN */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Peer will release the semaphore after it receives RST */
+	test_sem_take(K_MSEC(100), __LINE__);
+}
+
+static void handle_server_rst_on_closed_port_fin(net_sa_family_t af, struct tcphdr *th)
+{
+	switch (t_state) {
+	case T_FIN:
+		/* Port was closed so expect RST instead of accepting the FIN.
+		 * The incoming FIN carried no ACK, so per RFC 9293 the RST ACK
+		 * field must be SEG.SEQ + SEG.LEN. A FIN occupies one sequence
+		 * number, so the expected ACK is SEG.SEQ + 1 (regression check
+		 * for the missing FIN increment in net_tcp_reply_rst()).
+		 */
+		test_verify_flags(th, RST | ACK);
+		zassert_equal(net_ntohl(th->th_seq), 0, "Invalid SEQ value");
+		zassert_equal(net_ntohl(th->th_ack), seq + 1, "Invalid ACK value");
+		t_state = T_CLOSING;
+		test_sem_give();
+		break;
+	default:
+		return;
+	}
+}
+
+/* Test case scenario
+ *   Send a FIN-only segment (no ACK) to a closed port
+ *   expect RST ACK with ACK == SEG.SEQ + 1 (FIN consumes a sequence number)
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_rst_on_closed_port_fin)
+{
+	t_state = T_FIN;
+	test_case_no = TEST_SERVER_RST_ON_CLOSED_PORT_FIN;
+	seq = 200;
+	ack = 0;
+
+	k_sem_reset(&test_sem);
+
+	/* Trigger the peer to send a FIN-only segment to a closed port */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Peer will release the semaphore after it receives RST */
+	test_sem_take(K_MSEC(100), __LINE__);
+}
+
+static void handle_server_rst_on_listening_port(net_sa_family_t af, struct tcphdr *th)
+{
+	switch (t_state) {
+	case T_DATA_ACK:
+		/* No active connection so expect RST instead of ACK */
+		test_verify_flags(th, RST);
+		zassert_equal(net_ntohl(th->th_seq), ack, "Invalid SEQ value");
+		t_state = T_CLOSING;
+		test_sem_give();
+		break;
+	default:
+		return;
+	}
+}
+
+static void dummy_accept_cb(struct net_context *ctx, struct net_sockaddr *addr,
+			    net_socklen_t addrlen, int status, void *user_data)
+{
+	/* Should not ever be called. */
+	zassert_unreachable("Should not have called dummy accept cb");
+}
+
+/* Test case scenario
+ *   Open listening port
+ *   Send DATA packet to the listening port
+ *   expect RST (no matching connection)
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_rst_on_listening_port_no_active_connection)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_DATA;
+	test_case_no = TEST_SERVER_RST_ON_LISTENING_PORT_NO_ACTIVE_CONNECTION;
+	seq = ack = 200;
+
+	k_sem_reset(&test_sem);
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	if (ret < 0) {
+		zassert_true(false, "Failed to bind net_context");
+	}
+
+	ret = net_context_listen(ctx, 1);
+	if (ret < 0) {
+		zassert_true(false, "Failed to listen on net_context");
+	}
+
+	ret = net_context_accept(ctx, dummy_accept_cb, K_NO_WAIT, NULL);
+	if (ret < 0) {
+		zassert_true(false, "Failed to set accept on net_context");
+	}
+
+	/* Trigger the peer to send data to the listening port w/o active connection */
+	k_work_reschedule(&test_server, K_NO_WAIT);
+
+	/* Peer will release the semaphore after it receives RST */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+}
+
+/* Test case scenario
+ *   Expect SYN
+ *   Send ACK (wrong ACK number),
+ *   expect RST,
+ *   expect SYN (retransmission),
+ *   send SYN ACK,
+ *   expect ACK (handshake success),
+ *   expect FIN,
+ *   send FIN ACK,
+ *   expect ACK.
+ *   any failures cause test case to fail.
+ */
+static void handle_syn_invalid_ack(net_sa_family_t af, struct tcphdr *th)
+{
+	static bool invalid_ack = true;
+	struct net_pkt *reply;
+	int ret;
+
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		if (invalid_ack) {
+			ack = net_ntohl(th->th_seq) + 1000U;
+			reply = prepare_ack_packet(af, net_htons(MY_PORT),
+						   th->th_sport);
+			/* Expect RST now. */
+			t_state = T_RST;
+			invalid_ack = false;
+		} else {
+			ack = net_ntohl(th->th_seq) + 1U;
+			reply = prepare_syn_ack_packet(af, net_htons(MY_PORT),
+						       th->th_sport);
+			/* Proceed with the handshake on second attempt. */
+			t_state = T_SYN_ACK;
+		}
+
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		/* connection is successful */
+		t_state = T_FIN;
+		return;
+	case T_FIN:
+		test_verify_flags(th, FIN | ACK);
+		seq++;
+		ack++;
+		t_state = T_FIN_ACK;
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT),
+					       th->th_sport);
+		break;
+	case T_FIN_ACK:
+		test_verify_flags(th, ACK);
+		test_sem_give();
+		return;
+	case T_RST:
+		test_verify_flags(th, RST);
+		zassert_equal(net_ntohl(th->th_seq), ack, "Invalid SEQ value");
+
+		/* Wait for SYN retransmission. */
+		t_state = T_SYN;
+		return;
+	default:
+		return;
+	}
+
+	ret = net_recv_data(net_iface, reply);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	return;
+fail:
+	zassert_true(false, "%s failed", __func__);
+}
+
+ZTEST(net_tcp, test_client_rst_on_unexpected_ack_on_syn)
+{
+	struct net_context *ctx;
+	int ret;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_RST_ON_UNEXPECTED_ACK_ON_SYN;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	if (ret < 0) {
+		zassert_true(false, "Failed to get net_context");
+	}
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL, K_MSEC(1000), NULL);
+
+	zassert_equal(ret, 0, "Connect failed");
+	zassert_equal(net_context_get_state(ctx), NET_CONTEXT_CONNECTED,
+			  "Context should be connected");
+
+	/* Just wait for the connection teardown. */
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives final ACK */
+	test_sem_take(K_MSEC(100), __LINE__);
+}
+
+#define TEST_FIN_DATA "test_data"
+
+static enum fin_data_variant {
+	FIN_DATA_FIN_ACK,
+	FIN_DATA_FIN_ACK_PSH,
+} test_fin_data_variant;
+
+static struct k_work_delayable test_fin_data_work;
+
+/* In this test we check that FIN packet containing data is handled correctly
+ * by the TCP stack.
+ */
+static void handle_client_fin_ack_with_data_test(net_sa_family_t af, struct tcphdr *th)
+{
+	static uint16_t peer_port;
+	struct net_pkt *reply;
+	uint8_t flags = 0;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		device_initial_seq = net_ntohl(th->th_seq);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		peer_port = th->th_sport;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT), peer_port);
+		seq++;
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		t_state = T_DATA;
+
+		/* FIN packet with DATA needs to be rescheduled for later - if
+		 * we send it here, the net_context_recv() won't have a chance
+		 * to execute, hence no callback will be registered and data
+		 * will be dropped.
+		 */
+		k_work_reschedule(&test_fin_data_work, K_MSEC(1));
+		return;
+	case T_DATA:
+		switch (test_fin_data_variant) {
+		case FIN_DATA_FIN_ACK:
+			flags = FIN | ACK;
+			t_state = T_FIN_ACK;
+			break;
+		case FIN_DATA_FIN_ACK_PSH:
+			flags = FIN | ACK | PSH;
+			t_state = T_FIN_ACK;
+			break;
+		}
+
+		reply = tester_prepare_tcp_pkt(af, net_htons(MY_PORT), peer_port,
+					       flags, TEST_FIN_DATA,
+					       strlen(TEST_FIN_DATA));
+		seq += strlen(TEST_FIN_DATA) + 1;
+
+		break;
+	case T_FIN:
+		test_verify_flags(th, ACK);
+		zassert_equal(get_rel_seq(th), 1, "Unexpected SEQ number in T_FIN, got %d",
+			      get_rel_seq(th));
+		zassert_equal(net_ntohl(th->th_ack), seq, "Unexpected ACK in T_FIN, got %d",
+			      net_ntohl(th->th_ack));
+
+		t_state = T_CLOSING;
+		return;
+	case T_FIN_ACK:
+		test_verify_flags(th, FIN | ACK);
+		zassert_equal(get_rel_seq(th), 1, "Unexpected SEQ number in T_FIN_ACK, got %d",
+			      get_rel_seq(th));
+		zassert_equal(net_ntohl(th->th_ack), seq, "Unexpected ACK in T_FIN_ACK, got %d",
+			      net_ntohl(th->th_ack));
+
+		ack++;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), peer_port);
+		t_state = T_SYN;
+		break;
+
+	case T_CLOSING:
+		test_verify_flags(th, FIN | ACK);
+		zassert_equal(get_rel_seq(th), 1, "Unexpected SEQ number in T_CLOSING, got %d",
+			      get_rel_seq(th));
+
+		ack++;
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), peer_port);
+		t_state = T_SYN;
+		break;
+
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	zassert_ok(net_recv_data(net_iface, reply), "%s failed", __func__);
+}
+
+
+static void test_fin_data_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	handle_client_fin_ack_with_data_test(NET_AF_INET, NULL);
+}
+
+static void test_fin_ack_data_recv_cb(struct net_context *context,
+				      struct net_pkt *pkt,
+				      union net_ip_header *ip_hdr,
+				      union net_proto_header *proto_hdr,
+				      int status,
+				      void *user_data)
+{
+	if (status) {
+		zassert_true(false, "failed to recv the data");
+	}
+
+	if (pkt) {
+		uint8_t buf[sizeof(TEST_FIN_DATA)] = { 0 };
+		int data_len = net_pkt_remaining_data(pkt);
+
+		zassert_equal(data_len, strlen(TEST_FIN_DATA),
+			      "Invalid packet length, %d", data_len);
+		zassert_ok(net_pkt_read(pkt, buf, data_len));
+		zassert_mem_equal(buf, TEST_FIN_DATA, data_len);
+
+		net_pkt_unref(pkt);
+	}
+
+	test_sem_give();
+}
+
+/* Test case scenario IPv4
+ *   expect SYN,
+ *   send SYN ACK,
+ *   expect ACK,
+ *   send FIN/FIN,ACK/FIN,ACK,PSH with Data,
+ *   expect FIN/FIN,ACK/ACK,
+ *   send ACK
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_fin_ack_with_data)
+{
+	struct net_context *ctx;
+
+	test_case_no = TEST_CLIENT_FIN_ACK_WITH_DATA;
+
+	k_work_init_delayable(&test_fin_data_work, test_fin_data_handler);
+
+	for (enum fin_data_variant variant = FIN_DATA_FIN_ACK;
+	     variant <= FIN_DATA_FIN_ACK_PSH; variant++) {
+		test_fin_data_variant = variant;
+		t_state = T_SYN;
+		seq = ack = 0;
+
+		zassert_ok(net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx),
+			   "Failed to get net_context");
+
+		net_context_ref(ctx);
+
+		zassert_ok(net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+					       sizeof(struct net_sockaddr_in), NULL,
+					       K_MSEC(1000), NULL),
+			   "Failed to connect to peer");
+		zassert_ok(net_context_recv(ctx, test_fin_ack_data_recv_cb,
+					    K_NO_WAIT, NULL),
+			   "Failed to recv data from peer");
+
+		/* Take sem twice, one for data packet, second for conn close
+		 * (NULL net_pkt).
+		 */
+		test_sem_take(K_MSEC(100), __LINE__);
+		test_sem_take(K_MSEC(100), __LINE__);
+
+		net_context_put(ctx);
+
+		/* Connection is in TIME_WAIT state, context will be released
+		 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+		 */
+		k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+	}
+}
+
+static struct k_work_delayable test_seq_val_work;
+
+static void handle_client_seq_validation_test(net_sa_family_t af, struct tcphdr *th)
+{
+	static uint16_t peer_port;
+	struct net_pkt *reply = NULL;
+	static uint8_t round;
+	static uint16_t wnd;
+	static int rsterr;
+	const uint8_t *data = lorem_ipsum;
+	size_t len = 500;
+
+	switch (t_state) {
+	case T_SYN:
+		test_verify_flags(th, SYN);
+		device_initial_seq = net_ntohl(th->th_seq);
+		seq = 0U;
+		ack = net_ntohl(th->th_seq) + 1U;
+		peer_port = th->th_sport;
+		reply = prepare_syn_ack_packet(af, net_htons(MY_PORT), peer_port);
+		seq++;
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, ACK);
+		t_state = T_DATA;
+		wnd = net_ntohs(th_win(th));
+		round = 0;
+
+		k_work_reschedule(&test_seq_val_work, K_MSEC(1));
+		return;
+	case T_DATA:
+		/* Test seqnum on case 'recv_win > 0'. Some scenarios
+		 * have been covered by out-of-order test. Here we only
+		 * cover the remaining ones.
+		 */
+
+		switch (round) {
+		case 0: {
+			uint32_t t_seq = seq;
+
+			/* len == 0, with seqnum bigger than the scope. */
+			seq = 66000;
+			reply = prepare_ack_packet(af, net_htons(MY_PORT), peer_port);
+			seq = t_seq;
+			round++;
+
+			/* The ACK with an invalid seqnum would be silently dropped */
+			k_work_reschedule(&test_seq_val_work, K_MSEC(1));
+		}
+		break;
+		case 1: {
+			uint32_t t_seq = seq;
+
+			/* len == 0, with seqnum bigger than the scope. */
+			seq = 66000;
+			reply = prepare_data_packet(af, net_htons(MY_PORT), peer_port, data, 10);
+			seq = t_seq;
+			round++;
+		}
+		break;
+		case 2: {
+			uint32_t t_seq = seq;
+
+			test_verify_flags(th, ACK);
+			zassert_equal(get_rel_seq(th), 1,
+				      "Unexpected SEQ number in T_DATA_ACK round %d, got %d",
+				      round, get_rel_seq(th));
+			zassert_equal(net_ntohl(th->th_ack), seq,
+				      "Unexpected ACK in T_DATA_ACK round %d, got %d",
+				      round, net_ntohl(th->th_ack));
+
+			seq = wnd + 10;
+			reply = prepare_data_packet(af, net_htons(MY_PORT), peer_port, data, 1);
+			seq = t_seq;
+			round++;
+		}
+		break;
+		case 3:
+			test_verify_flags(th, ACK);
+			zassert_equal(get_rel_seq(th), 1,
+				      "Unexpected SEQ number in T_DATA round %d, got %d",
+				      round, get_rel_seq(th));
+			zassert_equal(net_ntohl(th->th_ack), seq,
+				      "Unexpected ACK in T_DATA round %d, got %d",
+				      round, net_ntohl(th->th_ack));
+			zassert_equal(net_ntohs(th_win(th)), wnd,
+				      "Unexpected recv_win in T_DATA round %d, got %d",
+				      round, net_ntohs(th_win(th)));
+
+			len = len > wnd ? wnd : len;
+			reply = prepare_data_packet(af, net_htons(MY_PORT), peer_port, data, len);
+			seq += len;
+			wnd -= len;
+			if (wnd == 0) {
+				t_state = T_DATA_ACK;
+				round++;
+			}
+			break;
+		default:
+			zassert_true(false, "T_DATA, %d round should never happen", round);
+			break;
+		}
+		break;
+	case T_DATA_ACK:
+		if (th) {
+			test_verify_flags(th, ACK);
+			zassert_equal(get_rel_seq(th), 1,
+				      "Unexpected SEQ number in T_DATA_ACK round %d, got %d",
+				      round, get_rel_seq(th));
+			zassert_equal(net_ntohl(th->th_ack), seq,
+				      "Unexpected ACK in T_DATA_ACK round %d, got %d",
+				      round, net_ntohl(th->th_ack));
+			zassert_equal(net_ntohs(th_win(th)), wnd,
+				      "Unexpected recv_win in T_DATA_ACK round %d, got %d",
+				      round, net_ntohs(th_win(th)));
+		}
+
+		switch (round) {
+		case 4:
+			zassert_true(wnd == 0, "Peer's recv_win is not zero");
+			/* test data in 0 window, expect duplicate ACK */
+			reply = prepare_data_packet(af, net_htons(MY_PORT), peer_port, data, 1);
+			round++;
+			break;
+		case 5:
+			/* test RST with different seqnum, expect no reply */
+			seq--;
+			reply = prepare_rst_ack_packet(af, net_htons(MY_PORT), peer_port);
+			seq++;
+			round++;
+
+			rsterr = GET_STAT(net_iface, tcp.rsterr);
+
+			/* reschedule thread due to no reply */
+			k_work_reschedule(&test_seq_val_work, K_MSEC(1));
+			break;
+		case 6: {
+			int rsterr_after = GET_STAT(net_iface, tcp.rsterr);
+
+			zassert_equal(rsterr + 1, rsterr_after,
+				      "RST packet not skipped (before %d, after %d)",
+				      rsterr, rsterr_after);
+
+			/* test RST with correct seqnum, expect ERSET in recv_cb. */
+			reply = prepare_rst_ack_packet(af, net_htons(MY_PORT), peer_port);
+
+		}
+		break;
+		default:
+			zassert_true(false, "T_DATA_ACK, %d round should never happen", round);
+			break;
+		}
+		break;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	zassert_ok(net_recv_data(net_iface, reply), "%s failed", __func__);
+}
+
+static void test_seq_val_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	handle_client_seq_validation_test(NET_AF_INET, NULL);
+}
+
+static void test_seq_val_recv_cb(struct net_context *context,
+				 struct net_pkt *pkt,
+				 union net_ip_header *ip_hdr,
+				 union net_proto_header *proto_hdr,
+				 int status,
+				 void *user_data)
+{
+	if (status) {
+		zassert_equal(status, -ECONNRESET, "failed to recv data");
+		test_sem_give();
+	}
+
+	if (pkt) {
+		static int i;
+
+		net_pkt_unref(pkt);
+
+		if (i == 0) {
+			test_sem_give();
+		}
+		i++;
+	}
+}
+
+/* Test case scenario IPv4
+ *   expect SYN,
+ *   send SYN ACK,
+ *   expect ACK,
+ *   send Data with seq valid,
+ *   expect ACK,
+ *   send Data with seq invalid,
+ *   expect same ACK,
+ *   send Data to make server 0 recv_wnd,
+ *   expect ACK with 0 window,
+ *   send Data, valid RST,
+ *   expect duplicate ACK on Data, check RST stat
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_client_seq_validation)
+{
+	struct net_context *ctx;
+
+	test_case_no = TEST_CLIENT_SEQ_VALIDATION;
+
+	k_work_init_delayable(&test_seq_val_work, test_seq_val_handler);
+
+	t_state = T_SYN;
+	seq = ack = 0;
+
+	zassert_ok(net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx),
+		   "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	zassert_ok(net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				       sizeof(struct net_sockaddr_in), NULL,
+				       K_MSEC(1000), NULL),
+		   "Failed to connect to peer");
+	zassert_ok(net_context_recv(ctx, test_seq_val_recv_cb,
+				    K_NO_WAIT, NULL),
+		   "Failed to recv data from peer");
+
+	/* Take sem twice, one for data packet, second for conn reset. */
+	test_sem_take(K_MSEC(300), __LINE__);
+	test_sem_take(K_MSEC(300), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+struct ack_check_struct {
+	uint32_t s_data_len;
+	uint32_t c_ack;
+	uint32_t c_exp_seq;
+};
+
+/* The Congestion Window is by default enabled to be small (e.g. 67B),
+ * so DONT set the s_data_len bigger than it or the expected_seq will
+ * fail the check.
+ */
+static struct ack_check_struct ack_check_list[] = {
+	{10, 20, 10},
+	{20, 9, 30},
+	{30, -2000, 60},
+	{50, 111, 110},
+};
+
+static int ack_check_index;
+static uint32_t expected_seq;
+static uint32_t svr_seq_base;
+static int ackerr;
+
+static void handle_server_ack_validation_test(struct net_pkt *pkt)
+{
+	struct tcphdr th;
+	struct net_pkt *reply;
+	int ret;
+
+	ret = read_tcp_header(pkt, &th);
+	if (ret < 0) {
+		goto fail;
+	}
+
+	if (FL(&th.th_flags, &, PSH)) {
+		/* If server data packet, then return with c_ack in the ack_check_list[] */
+		uint32_t old_ack = ack;
+
+		ack = svr_seq_base + ack_check_list[ack_check_index].c_ack;
+		reply = prepare_ack_packet(net_pkt_family(pkt), net_htons(MY_PORT),
+					   net_htons(PEER_PORT));
+		zassert_not_null(reply, "Cannot create pkt");
+		ack = old_ack;
+
+		expected_seq = svr_seq_base + ack_check_list[ack_check_index].c_exp_seq;
+		ackerr = GET_STAT(net_iface, tcp.ackerr);
+
+		ret = net_recv_data(net_iface, reply);
+		zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+		/* Let the IP stack to process the packet properly */
+		k_yield();
+	} else {
+		int ackerr_after;
+
+		/* For all non-data packets, we assume it is ACK-only because we use RST to
+		 * close the TCP connection later.
+		 */
+		test_verify_flags(&th, ACK);
+		/* Verify that we received the ACK-only packet with the expected seqnum */
+		zassert_equal(expected_seq, net_ntohl(th.th_seq),
+			      "Wrong seqnum received from server. "
+			      "Expected SEQ %u but got %u",
+			      expected_seq, net_ntohl(th.th_seq));
+
+		ackerr_after = GET_STAT(net_iface, tcp.ackerr);
+		zassert_equal(ackerr + 1, ackerr_after,
+			      "Wrong ACK number not detected (before %d, after %d)", ackerr,
+			      ackerr_after);
+
+		/* send valid ACK to server to avoid retransmission */
+		ack += ack_check_list[ack_check_index].s_data_len;
+		reply = prepare_ack_packet(net_pkt_family(pkt), net_htons(MY_PORT),
+					   net_htons(PEER_PORT));
+		zassert_not_null(reply, "Cannot create pkt");
+
+		ret = net_recv_data(net_iface, reply);
+		zassert_true(ret == 0, "recv data failed (%d)", ret);
+		k_yield();
+
+		test_sem_give();
+	}
+
+	return;
+
+fail:
+	zassert_true(false, "%s failed", __func__);
+	net_pkt_unref(pkt);
+}
+
+static void checklist_based_ack_val_test(struct ack_check_struct *list, int num)
+{
+	const uint8_t *data = lorem_ipsum + 10;
+	int ret;
+	struct ack_check_struct *ptr;
+
+	/* Server sends data and client ACKs data */
+	for (ack_check_index = 0; ack_check_index < num; ack_check_index++) {
+		ptr = &list[ack_check_index];
+		ret = net_context_send(accepted_ctx, data, ptr->s_data_len, NULL, K_NO_WAIT, NULL);
+		if (ret < 0) {
+			zassert_true(false, "Failed to send data to peer %d", ret);
+		}
+
+		/* Peer will release the semaphore after the valid ACK for data */
+		test_sem_take(K_MSEC(2000), __LINE__);
+	}
+}
+
+ZTEST(net_tcp, test_server_ack_validation)
+{
+	struct net_pkt *rst;
+	struct net_context *ctx;
+	int ret;
+
+	k_sem_reset(&test_sem);
+
+	ctx = create_server_socket(0, 0);
+	svr_seq_base = ack;
+
+	/* This will force the packet to be routed to our checker func
+	 * handle_server_ack_validation_test()
+	 */
+	test_case_no = TEST_SERVER_ACK_VALIDATION;
+
+	/* Run over the checklist to complete the test */
+	checklist_based_ack_val_test(ack_check_list, ARRAY_SIZE(ack_check_list));
+
+	/* Just send a RST packet to abort the underlying connection, so that
+	 * the testcase does not need to implement full TCP closing handshake.
+	 */
+	rst = tester_prepare_tcp_pkt(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT),
+				     RST, NULL, 0);
+	zassert_not_null(rst, "Cannot create pkt");
+
+	ret = net_recv_data(net_iface, rst);
+	zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+}
+
+static int edge_ack_replies;
+static struct net_context *edge_ctx;
+
+static void handle_server_ack_at_window_edge_test(struct tcphdr *th)
+{
+	/* Count the ACKs the server sends back. Its data segments,
+	 * including retransmissions, carry PSH.
+	 */
+	if (!FL(&th->th_flags, &, PSH)) {
+		edge_ack_replies++;
+	}
+}
+
+static void send_at_window_edge(struct tcp *conn, uint8_t flags)
+{
+	struct net_pkt *pkt;
+	uint32_t t_seq = seq;
+	int ret;
+
+	seq = conn->ack + conn->recv_win;
+	pkt = tester_prepare_tcp_pkt(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT), flags,
+				     NULL, 0);
+	seq = t_seq;
+	zassert_not_null(pkt, "Cannot create pkt");
+
+	ret = net_recv_data(net_iface, pkt);
+	zassert_true(ret == 0, "recv data failed (%d)", ret);
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+}
+
+static void send_edge_test_byte(struct tcp *conn)
+{
+	int ret;
+
+	ret = net_context_send(accepted_ctx, lorem_ipsum, 1, NULL, K_NO_WAIT, NULL);
+	zassert_true(ret >= 0, "Failed to send data to peer %d", ret);
+
+	k_msleep(50);
+	zassert_equal(conn->unacked_len, 1, "Sent data is not outstanding");
+
+	/* The segments sent next acknowledge the outstanding byte */
+	ack++;
+}
+
+/* Called from the suite teardown, so that a failed assertion does not
+ * leave the connection open for the following tests.
+ */
+static void ack_at_window_edge_cleanup(void)
+{
+	struct net_pkt *rst;
+
+	if (edge_ctx == NULL) {
+		return;
+	}
+
+	/* Abort the connection, no need for the closing handshake */
+	rst = prepare_rst_packet(NET_AF_INET6, net_htons(MY_PORT), net_htons(PEER_PORT));
+	if (rst != NULL && net_recv_data(net_iface, rst) < 0) {
+		net_pkt_unref(rst);
+	}
+
+	/* Let the receiving thread run */
+	k_msleep(50);
+
+	net_context_put(edge_ctx);
+	net_context_put(accepted_ctx);
+	edge_ctx = NULL;
+}
+
+/* A peer that has sent the whole receive window sends its ACKs with
+ * SEG.SEQ == RCV.NXT + RCV.WND. A segment there without data must be
+ * processed if it is an ACK without SYN, FIN or RST, whatever other
+ * flags it has, and rejected otherwise.
+ */
+ZTEST(net_tcp, test_server_ack_at_window_edge)
+{
+	static const uint8_t rejected[] = {RST | ACK, SYN | ACK, FIN | ACK};
+	static const uint8_t accepted[] = {ACK, PSH | ACK, ECN | ACK};
+	struct tcp *conn;
+	int rsterr, replies;
+
+	k_sem_reset(&test_sem);
+
+	edge_ctx = create_server_socket(0, 0);
+	conn = accepted_ctx->tcp;
+
+	test_case_no = TEST_SERVER_ACK_AT_WINDOW_EDGE;
+	edge_ack_replies = 0;
+
+	send_edge_test_byte(conn);
+
+	ARRAY_FOR_EACH(rejected, i) {
+		rsterr = GET_STAT(net_iface, tcp.rsterr);
+		replies = edge_ack_replies;
+
+		send_at_window_edge(conn, rejected[i]);
+
+		zassert_equal(conn->state, TCP_ESTABLISHED,
+			      "Flags 0x%02x at the window edge changed the state", rejected[i]);
+		zassert_equal(conn->unacked_len, 1, "Flags 0x%02x at the window edge were accepted",
+			      rejected[i]);
+
+		if (rejected[i] & RST) {
+			zassert_equal(GET_STAT(net_iface, tcp.rsterr), rsterr + 1,
+				      "RST at the window edge was not dropped");
+		} else {
+			zassert_equal(edge_ack_replies, replies + 1,
+				      "Flags 0x%02x at the window edge got no ACK", rejected[i]);
+		}
+	}
+
+	ARRAY_FOR_EACH(accepted, i) {
+		if (i > 0) {
+			send_edge_test_byte(conn);
+		}
+
+		replies = edge_ack_replies;
+
+		send_at_window_edge(conn, accepted[i]);
+
+		zassert_equal(conn->unacked_len, 0,
+			      "Flags 0x%02x at the window edge did not acknowledge the data",
+			      accepted[i]);
+		zassert_equal(edge_ack_replies, replies,
+			      "Flags 0x%02x at the window edge were answered as unacceptable",
+			      accepted[i]);
+	}
+}
+
+#define TEST_FIN_ACK_AFTER_DATA_REQ "request"
+#define TEST_FIN_ACK_AFTER_DATA_RSP "test data response"
+
+/* In this test we check that FIN,ACK packet acknowledging latest data is
+ * handled correctly by the TCP stack.
+ */
+static void handle_server_fin_ack_after_data_test(net_sa_family_t af, struct tcphdr *th)
+{
+	struct net_pkt *reply = NULL;
+
+	zassert_false(th == NULL && t_state != T_SYN,
+		     "NULL pkt only expected in T_SYN state");
+
+	switch (t_state) {
+	case T_SYN:
+		reply = prepare_syn_packet(af, net_htons(MY_PORT), net_htons(PEER_PORT));
+		seq++;
+		t_state = T_SYN_ACK;
+		break;
+	case T_SYN_ACK:
+		test_verify_flags(th, SYN | ACK);
+		zassert_equal(net_ntohl(th->th_ack), seq,
+			      "Unexpected ACK in T_SYN_ACK, got %d, expected %d",
+			      net_ntohl(th->th_ack), seq);
+		device_initial_seq = net_ntohl(th->th_seq);
+		ack = net_ntohl(th->th_seq) + 1U;
+		t_state = T_DATA_ACK;
+
+		/* Dummy "request" packet */
+		reply = prepare_data_packet(af, net_htons(MY_PORT), net_htons(PEER_PORT),
+					    TEST_FIN_ACK_AFTER_DATA_REQ,
+					    sizeof(TEST_FIN_ACK_AFTER_DATA_REQ) - 1);
+		seq += sizeof(TEST_FIN_ACK_AFTER_DATA_REQ) - 1;
+		break;
+	case T_DATA_ACK:
+		test_verify_flags(th, ACK);
+		t_state = T_DATA;
+		zassert_equal(net_ntohl(th->th_seq), ack,
+			      "Unexpected SEQ in T_DATA_ACK, got %d, expected %d",
+			      get_rel_seq(th), ack);
+		zassert_equal(net_ntohl(th->th_ack), seq,
+			      "Unexpected ACK in T_DATA_ACK, got %d, expected %d",
+			      net_ntohl(th->th_ack), seq);
+		break;
+	case T_DATA:
+		test_verify_flags(th, PSH | ACK);
+		zassert_equal(net_ntohl(th->th_seq), ack,
+			      "Unexpected SEQ in T_DATA, got %d, expected %d",
+			      get_rel_seq(th), ack);
+		zassert_equal(net_ntohl(th->th_ack), seq,
+			      "Unexpected ACK in T_DATA, got %d, expected %d",
+			      net_ntohl(th->th_ack), seq);
+		ack += sizeof(TEST_FIN_ACK_AFTER_DATA_RSP) - 1;
+		t_state = T_FIN_ACK;
+
+		reply = prepare_fin_ack_packet(af, net_htons(MY_PORT), net_htons(PEER_PORT));
+		seq++;
+		break;
+	case T_FIN_ACK:
+		test_verify_flags(th, FIN | ACK);
+		zassert_equal(net_ntohl(th->th_seq), ack,
+			      "Unexpected SEQ in T_FIN_ACK, got %d, expected %d",
+			      get_rel_seq(th), ack);
+		zassert_equal(net_ntohl(th->th_ack), seq,
+			      "Unexpected ACK in T_FIN_ACK, got %d, expected %d",
+			      net_ntohl(th->th_ack), seq);
+
+		ack++;
+		t_state = T_CLOSING;
+
+		reply = prepare_ack_packet(af, net_htons(MY_PORT), net_htons(PEER_PORT));
+		seq++;
+		break;
+	case T_CLOSING:
+		zassert_true(false, "Should not receive anything after final ACK");
+		break;
+	default:
+		zassert_true(false, "%s unexpected state", __func__);
+		return;
+	}
+
+	if (reply != NULL) {
+		zassert_ok(net_recv_data(net_iface, reply), "%s failed", __func__);
+	}
+}
+
+/* Receive callback to be installed in the accept handler */
+static void test_fin_ack_after_data_recv_cb(struct net_context *context,
+					    struct net_pkt *pkt,
+					    union net_ip_header *ip_hdr,
+					    union net_proto_header *proto_hdr,
+					    int status,
+					    void *user_data)
+{
+	zassert_ok(status, "failed to recv the data");
+
+	if (pkt != NULL) {
+		uint8_t buf[sizeof(TEST_FIN_ACK_AFTER_DATA_REQ)] = { 0 };
+		int data_len = net_pkt_remaining_data(pkt);
+
+		zassert_equal(data_len, sizeof(TEST_FIN_ACK_AFTER_DATA_REQ) - 1,
+			      "Invalid packet length, %d", data_len);
+		zassert_ok(net_pkt_read(pkt, buf, data_len));
+		zassert_mem_equal(buf, TEST_FIN_ACK_AFTER_DATA_REQ, data_len);
+
+		net_pkt_unref(pkt);
+	}
+
+	test_sem_give();
+}
+
+static void test_fin_ack_after_data_accept_cb(struct net_context *ctx,
+					      struct net_sockaddr *addr,
+					      net_socklen_t addrlen,
+					      int status,
+					      void *user_data)
+{
+	int ret;
+
+	zassert_ok(status, "failed to accept the conn");
+
+	/* set callback on newly created context */
+	accepted_ctx = ctx;
+	ret = net_context_recv(ctx, test_fin_ack_after_data_recv_cb,
+			       K_NO_WAIT, NULL);
+	zassert_ok(ret, "Failed to recv data from peer");
+
+	/* Ref the context on the app behalf. */
+	net_context_ref(ctx);
+}
+
+/* Verify that the TCP stack replies with a valid FIN,ACK after the peer
+ * acknowledges the latest data in the FIN packet.
+ * Test case scenario IPv4
+ *   send SYN,
+ *   expect SYN ACK,
+ *   send ACK with Data,
+ *   expect ACK,
+ *   expect Data,
+ *   send FIN,ACK
+ *   expect FIN,ACK
+ *   send ACK
+ *   any failures cause test case to fail.
+ */
+ZTEST(net_tcp, test_server_fin_ack_after_data)
+{
+	struct net_context *ctx;
+	int ret;
+
+	test_case_no = TEST_SERVER_FIN_ACK_AFTER_DATA;
+
+	t_state = T_SYN;
+	seq = ack = 0;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_ok(ret, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	ret = net_context_bind(ctx, (struct net_sockaddr *)&my_addr_s,
+			       sizeof(struct net_sockaddr_in));
+	zassert_ok(ret, "Failed to bind net_context");
+
+	/* Put context into listening mode and install accept cb */
+	ret = net_context_listen(ctx, 1);
+	zassert_ok(ret, "Failed to listen on net_context");
+
+	ret = net_context_accept(ctx, test_fin_ack_after_data_accept_cb,
+				 K_NO_WAIT, NULL);
+	zassert_ok(ret, "Failed to set accept on net_context");
+
+	/* Trigger the peer to send SYN */
+	handle_server_fin_ack_after_data_test(NET_AF_INET, NULL);
+
+	/* test_fin_ack_after_data_recv_cb will release the semaphore after
+	 * dummy request is read.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	/* Send dummy "response" */
+	ret = net_context_send(accepted_ctx, TEST_FIN_ACK_AFTER_DATA_RSP,
+			       sizeof(TEST_FIN_ACK_AFTER_DATA_RSP) - 1, NULL,
+			       K_NO_WAIT, NULL);
+	zassert_equal(ret, sizeof(TEST_FIN_ACK_AFTER_DATA_RSP) - 1,
+		      "Failed to send data to peer %d", ret);
+
+	/* test_fin_ack_after_data_recv_cb will release the semaphore after
+	 * the connection is marked closed.
+	 */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+	net_context_put(accepted_ctx);
+
+	/* Connection is in TIME_WAIT state, context will be released
+	 * after K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY), so wait for it.
+	 */
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+}
+
+/* Verify how outgoing TCP data segments are assembled by intercepting them
+ * with the tcp_send_cb hook: a small data segment must consist of a single
+ * net_buf fragment carrying exactly the sent bytes right after the TCP
+ * header. This also verifies that tcp_out_ext() hands the packet off to the
+ * hook cleanly, as the hook takes ownership of the outgoing packet.
+ */
+ZTEST(net_tcp, test_contiguous_tx)
+{
+	struct net_context *ctx;
+	uint8_t data = 0x41;
+	int data_frags;
+	size_t data_payload_len;
+	int data_calls;
+	int total_calls;
+	int ret;
+
+	send_cb_total_calls = 0;
+	send_cb_data_calls = 0;
+	send_cb_data_frags = 0;
+	send_cb_data_payload_len = 0;
+
+	t_state = T_SYN;
+	test_case_no = TEST_CLIENT_IPV4;
+	seq = ack = 0;
+
+	/* Install the TX intercept hook. The net_tcp_after() teardown clears it
+	 * again so it never leaks into another test, even if an assertion below
+	 * aborts this one.
+	 */
+	tcp_send_cb = test_tcp_send_cb;
+
+	ret = net_context_get(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP, &ctx);
+	zassert_ok(ret, "Failed to get net_context");
+
+	net_context_ref(ctx);
+
+	ret = net_context_connect(ctx, (struct net_sockaddr *)&peer_addr_s,
+				  sizeof(struct net_sockaddr_in),
+				  NULL, K_MSEC(100), NULL);
+	zassert_ok(ret, "Failed to connect to peer");
+
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	ret = net_context_send(ctx, &data, 1, NULL, K_NO_WAIT, NULL);
+	zassert_true(ret >= 0, "Failed to send data to peer (%d)", ret);
+
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	net_context_put(ctx);
+
+	/* Peer will release the semaphore after it receives ACK to FIN | ACK */
+	test_sem_take(K_MSEC(100), __LINE__);
+
+	k_sleep(K_MSEC(CONFIG_NET_TCP_TIME_WAIT_DELAY));
+
+	/* Snapshot the captured state and uninstall the hook before asserting,
+	 * so a failed assertion cannot leave the hook installed.
+	 */
+	total_calls = send_cb_total_calls;
+	data_calls = send_cb_data_calls;
+	data_frags = send_cb_data_frags;
+	data_payload_len = send_cb_data_payload_len;
+	tcp_send_cb = NULL;
+
+	zassert_true(total_calls > 0, "TX intercept hook was never invoked");
+	zassert_equal(data_calls, 1, "Expected exactly one data segment, got %d", data_calls);
+
+	zassert_equal(data_frags, 1, "Expected single net_buf fragment, got %d", data_frags);
+
+	zassert_equal(data_payload_len, 1,
+		      "Unexpected data segment payload length %zu (expected 1)", data_payload_len);
+}
+
+/*
+ * Reproduce tcp_pkt_linearize() frag-chain UAF/double-free:
+ * TCP header split across net_buf fragments with leftover payload frags.
+ *
+ * Layout after rebuild:
+ *   b0: [IPv4 20][TCP first 8]
+ *   b1: [TCP last 12]          <- emptied then unref'd (bug frees b2 too)
+ *   b2: [payload]
+ *
+ * Path: net_recv_data -> net_tcp_input (stack copy OK) -> no listener ->
+ *        net_tcp_reply_rst -> th_get -> tcp_pkt_linearize.
+ */
+
+static void tcp_pkt_rebuild_split_tcp_header(struct net_pkt *pkt)
+{
+	uint8_t copy[NET_IPV4H_LEN + NET_TCPH_LEN + LINEARIZE_PAYLOAD];
+	struct net_buf *frag;
+	struct net_buf *b0;
+	struct net_buf *b1;
+	struct net_buf *b2;
+	size_t len;
+
+	len = net_pkt_get_len(pkt);
+	zassert_equal(len, sizeof(copy), "unexpected pkt len %zu", len);
+
+	net_pkt_cursor_init(pkt);
+	zassert_ok(net_pkt_read(pkt, copy, len));
+
+	while (pkt->buffer) {
+		frag = pkt->buffer;
+		pkt->buffer = frag->frags;
+		frag->frags = NULL;
+		net_buf_unref(frag);
+	}
+
+	b0 = net_pkt_get_frag(pkt, NET_IPV4H_LEN + LINEARIZE_TCP_FIRST, K_NO_WAIT);
+	zassert_not_null(b0);
+	net_buf_add_mem(b0, copy, NET_IPV4H_LEN + LINEARIZE_TCP_FIRST);
+	net_pkt_frag_add(pkt, b0);
+
+	b1 = net_pkt_get_frag(pkt, LINEARIZE_TCP_REST, K_NO_WAIT);
+	zassert_not_null(b1);
+	net_buf_add_mem(b1, copy + NET_IPV4H_LEN + LINEARIZE_TCP_FIRST, LINEARIZE_TCP_REST);
+	net_pkt_frag_add(pkt, b1);
+
+	b2 = net_pkt_get_frag(pkt, LINEARIZE_PAYLOAD, K_NO_WAIT);
+	zassert_not_null(b2);
+	net_buf_add_mem(b2, copy + NET_IPV4H_LEN + NET_TCPH_LEN, LINEARIZE_PAYLOAD);
+	net_pkt_frag_add(pkt, b2);
+
+	net_pkt_set_overwrite(pkt, true);
+	net_pkt_set_ip_hdr_len(pkt, NET_IPV4H_LEN);
+	net_pkt_set_ipv4_opts_len(pkt, 0);
+	net_pkt_cursor_init(pkt);
+	zassert_ok(net_pkt_skip(pkt, NET_IPV4H_LEN));
+	zassert_false(net_pkt_is_contiguous(pkt, NET_TCPH_LEN),
+		      "TCP header unexpectedly contiguous");
+	net_pkt_cursor_init(pkt);
+}
+
+ZTEST(net_tcp, test_tcp_pkt_linearize_frag_chain)
+{
+	struct net_pkt *pkt;
+	uint8_t payload[LINEARIZE_PAYLOAD];
+	int ret;
+	int i;
+
+	test_case_no = TEST_TCP_PKT_LINEARIZE_FRAG_CHAIN;
+	seq = 1U;
+	ack = 0U;
+
+	for (i = 0; i < LINEARIZE_PAYLOAD; i++) {
+		payload[i] = (uint8_t)i;
+	}
+
+	/* Unbound dst port -> RST path calls th_get()/tcp_pkt_linearize(). */
+	pkt = tester_prepare_tcp_pkt(NET_AF_INET, net_htons(PEER_PORT),
+				     net_htons(9999), SYN, payload,
+				     sizeof(payload));
+	zassert_not_null(pkt, "failed to allocate TCP pkt");
+
+	tcp_pkt_rebuild_split_tcp_header(pkt);
+
+	ret = net_recv_data(net_iface, pkt);
+	zassert_equal(ret, 0, "net_recv_data failed (%d)", ret);
+
+	/* Allow RX/TCP work to finish (RST reply, pkt teardown).
+	 * On the buggy code path this panics with a net_buf double-free.
+	 */
+	k_msleep(50);
+}
+
+#if defined(CONFIG_NET_TCP_ISN_RFC6528)
+int tcp_isn_hash_addr(struct net_sockaddr *saddr, struct net_sockaddr *daddr, uint32_t *isn);
+extern uint8_t unique_key[16];
+
+static void isn_hash_check(struct net_sockaddr *src, struct net_sockaddr *dst, uint16_t *dst_port)
+{
+	uint32_t isn_a, isn_b, isn_c, isn_d;
+	int ret;
+
+	ret = tcp_isn_hash_addr(src, dst, &isn_a);
+	zassert_equal(ret, 0, "ISN hash failed (%d)", ret);
+
+	ret = tcp_isn_hash_addr(src, dst, &isn_b);
+	zassert_equal(ret, 0, "ISN hash failed (%d)", ret);
+	zassert_equal(isn_a, isn_b, "ISN hash differs for the same four-tuple");
+
+	*dst_port = net_htons(net_ntohs(*dst_port) + 1);
+
+	ret = tcp_isn_hash_addr(src, dst, &isn_c);
+	zassert_equal(ret, 0, "ISN hash failed (%d)", ret);
+	zassert_not_equal(isn_a, isn_c, "ISN hash does not depend on the four-tuple");
+
+	/* The key is initialized by the first hash above. */
+	unique_key[0] ^= 0x01;
+
+	ret = tcp_isn_hash_addr(src, dst, &isn_d);
+	unique_key[0] ^= 0x01;
+	zassert_equal(ret, 0, "ISN hash failed (%d)", ret);
+	zassert_not_equal(isn_c, isn_d, "ISN hash does not depend on the secret key");
+}
+#endif
+
+/* The RFC 6528 ISN hash must succeed, be stable for a four-tuple and change
+ * with it. A failed or ignored hash leaves the ISN predictable.
+ */
+ZTEST(net_tcp, test_isn_rfc6528)
+{
+#if defined(CONFIG_NET_TCP_ISN_RFC6528)
+	struct net_sockaddr_in src4 = my_addr_s;
+	struct net_sockaddr_in dst4 = peer_addr_s;
+	struct net_sockaddr_in6 src6 = my_addr_v6_s;
+	struct net_sockaddr_in6 dst6 = peer_addr_v6_s;
+
+	isn_hash_check((struct net_sockaddr *)&src4, (struct net_sockaddr *)&dst4, &dst4.sin_port);
+	isn_hash_check((struct net_sockaddr *)&src6, (struct net_sockaddr *)&dst6, &dst6.sin6_port);
+#else
+	ztest_test_skip();
+#endif
+}
+
+/* Always clear the TX intercept hook after every test so a test that installs
+ * it (and possibly aborts) cannot affect the following tests.
+ */
+static void net_tcp_after(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	tcp_send_cb = NULL;
+	ack_at_window_edge_cleanup();
+}
+
+ZTEST_SUITE(net_tcp, NULL, presetup, NULL, net_tcp_after, NULL);

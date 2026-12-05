@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(net_gptp, CONFIG_NET_GPTP_LOG_LEVEL);
 
-#include <net/net_if.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/net_log.h>
 
 #include "gptp_messages.h"
 #include "gptp_data_set.h"
@@ -16,19 +17,20 @@ LOG_MODULE_DECLARE(net_gptp, CONFIG_NET_GPTP_LOG_LEVEL);
 
 #define NET_BUF_TIMEOUT K_MSEC(100)
 
-static struct net_if_timestamp_cb sync_timestamp_cb;
-static struct net_if_timestamp_cb pdelay_response_timestamp_cb;
-static bool sync_cb_registered;
-static bool ts_cb_registered;
+static struct net_if_timestamp_cb sync_timestamp_cb[CONFIG_NET_GPTP_NUM_PORTS];
+static struct net_if_timestamp_cb pdelay_response_timestamp_cb[CONFIG_NET_GPTP_NUM_PORTS];
+static bool sync_cb_registered[CONFIG_NET_GPTP_NUM_PORTS];
+static bool ts_cb_registered[CONFIG_NET_GPTP_NUM_PORTS];
 
-static const struct net_eth_addr gptp_multicast_eth_addr = {
+const struct net_eth_addr gptp_multicast_eth_addr = {
 	{ 0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e } };
+static uint8_t ieee8021_oui[3] = { OUI_IEEE_802_1_COMMITTEE };
 
 #define NET_GPTP_INFO(msg, pkt)						\
 	if (CONFIG_NET_GPTP_LOG_LEVEL >= LOG_LEVEL_DBG) {		\
-		struct gptp_hdr *hdr = GPTP_HDR(pkt);			\
+		struct gptp_hdr *one_hdr = GPTP_HDR(pkt);		\
 									\
-		if (hdr->message_type == GPTP_ANNOUNCE_MESSAGE) {	\
+		if (one_hdr->message_type == GPTP_ANNOUNCE_MESSAGE) {	\
 			struct gptp_announce *ann = GPTP_ANNOUNCE(pkt);	\
 			char output[sizeof("xx:xx:xx:xx:xx:xx:xx:xx")];	\
 									\
@@ -39,18 +41,18 @@ static const struct net_eth_addr gptp_multicast_eth_addr = {
 									\
 			NET_DBG("Sending %s seq %d pkt %p",		\
 				msg,					\
-				ntohs(hdr->sequence_id), pkt);		\
+				net_ntohs(one_hdr->sequence_id), pkt);	\
 									\
 			NET_DBG("  GM %d/%d/0x%x/%d/%s",\
 				ann->root_system_id.grand_master_prio1, \
 				ann->root_system_id.clk_quality.clock_class, \
 				ann->root_system_id.clk_quality.clock_accuracy,\
 				ann->root_system_id.grand_master_prio2,	\
-				log_strdup(output));			\
+				output);			\
 		} else {						\
 			NET_DBG("Sending %s seq %d pkt %p",		\
 				msg,					\
-				ntohs(hdr->sequence_id), pkt);		\
+				net_ntohs(one_hdr->sequence_id), pkt);	\
 		}							\
 	}
 
@@ -98,11 +100,8 @@ static void gptp_sync_timestamp_callback(struct net_pkt *pkt)
 	if (hdr->message_type == GPTP_SYNC_MESSAGE) {
 		state->md_sync_timestamp_avail = true;
 
-		net_if_unregister_timestamp_cb(&sync_timestamp_cb);
-		sync_cb_registered = false;
-
-		/* The pkt was ref'ed in gptp_send_sync() */
-		net_pkt_unref(pkt);
+		net_if_unregister_timestamp_cb(&sync_timestamp_cb[port - 1]);
+		sync_cb_registered[port - 1] = false;
 	}
 }
 
@@ -115,7 +114,7 @@ static void gptp_pdelay_response_timestamp_callback(struct net_pkt *pkt)
 	port = gptp_get_port_number(net_pkt_iface(pkt));
 	if (port == -ENODEV) {
 		NET_DBG("No port found for ptp buffer");
-		goto out;
+		return;
 	}
 
 	hdr = GPTP_HDR(pkt);
@@ -126,18 +125,14 @@ static void gptp_pdelay_response_timestamp_callback(struct net_pkt *pkt)
 		if (!follow_up) {
 			/* Cannot handle the follow up, abort */
 			NET_ERR("Could not get buffer");
-			goto out;
+			return;
 		}
 
-		net_if_unregister_timestamp_cb(&pdelay_response_timestamp_cb);
-		ts_cb_registered = false;
+		net_if_unregister_timestamp_cb(&pdelay_response_timestamp_cb[port - 1]);
+		ts_cb_registered[port - 1] = false;
 
 		gptp_send_pdelay_follow_up(port, follow_up,
 					   net_pkt_timestamp(pkt));
-
-out:
-		/* The pkt was ref'ed in gptp_handle_pdelay_req() */
-		net_pkt_unref(pkt);
 	}
 }
 
@@ -157,11 +152,11 @@ static struct net_pkt *setup_gptp_frame(struct net_if *iface,
 
 #if defined(CONFIG_NET_DEBUG_NET_PKT_ALLOC)
 	pkt = net_pkt_alloc_with_buffer_debug(iface, sizeof(struct gptp_hdr) +
-					      extra_header, AF_UNSPEC, 0,
+					      extra_header, NET_AF_UNSPEC, 0,
 					      NET_BUF_TIMEOUT, caller, line);
 #else
 	pkt = net_pkt_alloc_with_buffer(iface, sizeof(struct gptp_hdr) +
-					extra_header, AF_UNSPEC, 0,
+					extra_header, NET_AF_UNSPEC, 0,
 					NET_BUF_TIMEOUT);
 #endif
 	if (!pkt) {
@@ -169,13 +164,14 @@ static struct net_pkt *setup_gptp_frame(struct net_if *iface,
 	}
 
 	net_buf_add(pkt->buffer, sizeof(struct gptp_hdr) + extra_header);
-	net_pkt_set_gptp(pkt, true);
+	net_pkt_set_ll_proto_type(pkt, NET_ETH_PTYPE_PTP);
 
-	net_pkt_lladdr_src(pkt)->addr = net_if_get_link_addr(iface)->addr;
-	net_pkt_lladdr_src(pkt)->len = net_if_get_link_addr(iface)->len;
+	(void)net_linkaddr_copy(net_pkt_lladdr_src(pkt),
+				net_if_get_link_addr(iface));
 
-	net_pkt_lladdr_dst(pkt)->addr = (u8_t *)&gptp_multicast_eth_addr;
-	net_pkt_lladdr_dst(pkt)->len = sizeof(struct net_eth_addr);
+	(void)net_linkaddr_set(net_pkt_lladdr_dst(pkt),
+			       (uint8_t *)&gptp_multicast_eth_addr,
+			       sizeof(struct net_eth_addr));
 
 	return pkt;
 }
@@ -198,7 +194,8 @@ struct net_pkt *gptp_prepare_sync(int port)
 		return NULL;
 	}
 
-	net_pkt_set_priority(pkt, NET_PRIORITY_CA);
+	net_pkt_set_priority(pkt, NET_PRIORITY_IC);
+	net_pkt_set_tx_timestamping(pkt, true);
 
 	port_ds = GPTP_PORT_DS(port);
 	sync = GPTP_SYNC(pkt);
@@ -212,12 +209,12 @@ struct net_pkt *gptp_prepare_sync(int port)
 	hdr->transport_specific = GPTP_TRANSPORT_802_1_AS;
 	hdr->message_type = GPTP_SYNC_MESSAGE;
 	hdr->ptp_version = GPTP_VERSION;
-	hdr->sequence_id = htons(port_ds->sync_seq_id);
+	hdr->sequence_id = net_htons(port_ds->sync_seq_id);
 	hdr->domain_number = 0U;
 	hdr->correction_field = 0;
 	hdr->flags.octets[0] = GPTP_FLAG_TWO_STEP;
 	hdr->flags.octets[1] = GPTP_FLAG_PTP_TIMESCALE;
-	hdr->message_length = htons(sizeof(struct gptp_hdr) +
+	hdr->message_length = net_htons(sizeof(struct gptp_hdr) +
 				    sizeof(struct gptp_sync));
 	hdr->control = GPTP_SYNC_CONTROL_VALUE;
 
@@ -238,7 +235,7 @@ struct net_pkt *gptp_prepare_sync(int port)
 struct net_pkt *gptp_prepare_follow_up(int port, struct net_pkt *sync)
 {
 	struct gptp_hdr *hdr, *sync_hdr;
-	struct gptp_port_ds *port_ds;
+	struct gptp_follow_up *fup;
 	struct net_if *iface;
 	struct net_pkt *pkt;
 
@@ -253,10 +250,10 @@ struct net_pkt *gptp_prepare_follow_up(int port, struct net_pkt *sync)
 		return NULL;
 	}
 
-	net_pkt_set_priority(pkt, NET_PRIORITY_IC);
+	net_pkt_set_priority(pkt, NET_PRIORITY_CA);
 
-	port_ds = GPTP_PORT_DS(port);
 	hdr = GPTP_HDR(pkt);
+	fup = GPTP_FOLLOW_UP(pkt);
 	sync_hdr = GPTP_HDR(sync);
 
 	/*
@@ -269,11 +266,9 @@ struct net_pkt *gptp_prepare_follow_up(int port, struct net_pkt *sync)
 	hdr->ptp_version = GPTP_VERSION;
 	hdr->sequence_id = sync_hdr->sequence_id;
 	hdr->domain_number = 0U;
-	/* Store timestamp value in correction field. */
-	hdr->correction_field = gptp_timestamp_to_nsec(&sync->timestamp);
 	hdr->flags.octets[0] = 0U;
 	hdr->flags.octets[1] = GPTP_FLAG_PTP_TIMESCALE;
-	hdr->message_length = htons(sizeof(struct gptp_hdr) +
+	hdr->message_length = net_htons(sizeof(struct gptp_hdr) +
 				    sizeof(struct gptp_follow_up));
 	hdr->control = GPTP_FUP_CONTROL_VALUE;
 
@@ -305,7 +300,8 @@ struct net_pkt *gptp_prepare_pdelay_req(int port)
 		return NULL;
 	}
 
-	net_pkt_set_priority(pkt, NET_PRIORITY_CA);
+	net_pkt_set_priority(pkt, NET_PRIORITY_IC);
+	net_pkt_set_tx_timestamping(pkt, true);
 
 	port_ds = GPTP_PORT_DS(port);
 	req = GPTP_PDELAY_REQ(pkt);
@@ -315,15 +311,15 @@ struct net_pkt *gptp_prepare_pdelay_req(int port)
 	hdr->transport_specific = GPTP_TRANSPORT_802_1_AS;
 	hdr->message_type = GPTP_PATH_DELAY_REQ_MESSAGE;
 	hdr->ptp_version = GPTP_VERSION;
-	hdr->sequence_id = htons(port_ds->pdelay_req_seq_id);
+	hdr->sequence_id = net_htons(port_ds->pdelay_req_seq_id);
 	hdr->domain_number = 0U;
 	hdr->correction_field = 0;
 	hdr->flags.octets[0] = 0U;
 	hdr->flags.octets[1] = GPTP_FLAG_PTP_TIMESCALE;
 
-	hdr->message_length = htons(sizeof(struct gptp_hdr) +
+	hdr->message_length = net_htons(sizeof(struct gptp_hdr) +
 				    sizeof(struct gptp_pdelay_req));
-	hdr->port_id.port_number = htons(port_ds->port_id.port_number);
+	hdr->port_id.port_number = net_htons(port_ds->port_id.port_number);
 	hdr->control = GPTP_OTHER_CONTROL_VALUE;
 	hdr->log_msg_interval = port_ds->cur_log_pdelay_req_itv;
 
@@ -350,7 +346,6 @@ struct net_pkt *gptp_prepare_pdelay_resp(int port,
 {
 	struct net_if *iface = net_pkt_iface(req);
 	struct gptp_pdelay_resp *pdelay_resp;
-	struct gptp_pdelay_req *pdelay_req;
 	struct gptp_hdr *hdr, *query;
 	struct gptp_port_ds *port_ds;
 	struct net_pkt *pkt;
@@ -361,14 +356,14 @@ struct net_pkt *gptp_prepare_pdelay_resp(int port,
 		return NULL;
 	}
 
-	net_pkt_set_priority(pkt, NET_PRIORITY_CA);
+	net_pkt_set_priority(pkt, NET_PRIORITY_IC);
+	net_pkt_set_tx_timestamping(pkt, true);
 
 	port_ds = GPTP_PORT_DS(port);
 
 	pdelay_resp = GPTP_PDELAY_RESP(pkt);
 	hdr = GPTP_HDR(pkt);
 
-	pdelay_req = GPTP_PDELAY_REQ(req);
 	query = GPTP_HDR(req);
 
 	/* Header configuration. */
@@ -381,9 +376,9 @@ struct net_pkt *gptp_prepare_pdelay_resp(int port,
 	hdr->flags.octets[0] = GPTP_FLAG_TWO_STEP;
 	hdr->flags.octets[1] = GPTP_FLAG_PTP_TIMESCALE;
 
-	hdr->message_length = htons(sizeof(struct gptp_hdr) +
+	hdr->message_length = net_htons(sizeof(struct gptp_hdr) +
 				    sizeof(struct gptp_pdelay_resp));
-	hdr->port_id.port_number = htons(port_ds->port_id.port_number);
+	hdr->port_id.port_number = net_htons(port_ds->port_id.port_number);
 	hdr->control = GPTP_OTHER_CONTROL_VALUE;
 	hdr->log_msg_interval = GPTP_RESP_LOG_MSG_ITV;
 
@@ -423,7 +418,7 @@ struct net_pkt *gptp_prepare_pdelay_follow_up(int port,
 		return NULL;
 	}
 
-	net_pkt_set_priority(pkt, NET_PRIORITY_IC);
+	net_pkt_set_priority(pkt, NET_PRIORITY_CA);
 
 	port_ds = GPTP_PORT_DS(port);
 
@@ -440,9 +435,9 @@ struct net_pkt *gptp_prepare_pdelay_follow_up(int port,
 	hdr->sequence_id = resp_hdr->sequence_id;
 	hdr->domain_number = resp_hdr->domain_number;
 	hdr->correction_field = 0;
-	hdr->message_length = htons(sizeof(struct gptp_hdr) +
+	hdr->message_length = net_htons(sizeof(struct gptp_hdr) +
 				    sizeof(struct gptp_pdelay_resp_follow_up));
-	hdr->port_id.port_number = htons(port_ds->port_id.port_number);
+	hdr->port_id.port_number = net_htons(port_ds->port_id.port_number);
 	hdr->control = GPTP_OTHER_CONTROL_VALUE;
 	hdr->log_msg_interval = GPTP_RESP_LOG_MSG_ITV;
 
@@ -478,6 +473,7 @@ struct net_pkt *gptp_prepare_announce(int port)
 	struct net_if *iface;
 	struct net_pkt *pkt;
 	struct gptp_hdr *hdr;
+	struct gptp_priority_vector *gm_prio;
 
 	NET_ASSERT((port >= GPTP_PORT_START) && (port <= GPTP_PORT_END));
 	global_ds = GPTP_GLOBAL_DS();
@@ -486,13 +482,13 @@ struct net_pkt *gptp_prepare_announce(int port)
 	NET_ASSERT(iface);
 
 	pkt = setup_gptp_frame(iface, sizeof(struct gptp_announce) - 8 +
-			       ntohs(global_ds->path_trace.len));
+			       net_ntohs(global_ds->path_trace.len));
 	if (!pkt) {
 		NET_DBG("Cannot get gPTP frame");
 		return NULL;
 	}
 
-	net_pkt_set_priority(pkt, NET_PRIORITY_IC);
+	net_pkt_set_priority(pkt, NET_PRIORITY_CA);
 
 	hdr = GPTP_HDR(pkt);
 	ann = GPTP_ANNOUNCE(pkt);
@@ -515,7 +511,7 @@ struct net_pkt *gptp_prepare_announce(int port)
 	memcpy(hdr->port_id.clk_id, GPTP_DEFAULT_DS()->clk_id,
 	       GPTP_CLOCK_ID_LEN);
 
-	hdr->port_id.port_number = htons(port);
+	hdr->port_id.port_number = net_htons(port);
 	hdr->control = GPTP_OTHER_CONTROL_VALUE;
 	hdr->log_msg_interval = port_ds->cur_log_announce_itv;
 
@@ -524,26 +520,15 @@ struct net_pkt *gptp_prepare_announce(int port)
 	hdr->reserved1 = 0U;
 	hdr->reserved2 = 0U;
 
-	ann->cur_utc_offset = global_ds->current_utc_offset;
+	ann->cur_utc_offset = net_htons(global_ds->current_utc_offset);
 	ann->time_source = global_ds->time_source;
 
+	gm_prio = &global_ds->gm_priority;
 	switch (GPTP_PORT_BMCA_DATA(port)->info_is) {
 	case GPTP_INFO_IS_MINE:
-		ann->root_system_id.grand_master_prio1 = default_ds->priority1;
-		ann->root_system_id.grand_master_prio2 = default_ds->priority2;
-
-		memcpy(&ann->root_system_id.clk_quality,
-		       &default_ds->clk_quality,
-		       sizeof(struct gptp_clock_quality));
-
-		memcpy(&ann->root_system_id.grand_master_id,
-		       default_ds->clk_id,
-		       GPTP_CLOCK_ID_LEN);
-		break;
 	case GPTP_INFO_IS_RECEIVED:
 		memcpy(&ann->root_system_id,
-		       &GPTP_PORT_BMCA_DATA(port)->
-				master_priority.root_system_id,
+		       &gm_prio->root_system_id,
 		       sizeof(struct gptp_root_system_identity));
 		break;
 	default:
@@ -551,7 +536,7 @@ struct net_pkt *gptp_prepare_announce(int port)
 	}
 
 	ann->steps_removed = global_ds->master_steps_removed;
-	hdr->sequence_id = htons(port_ds->announce_seq_id);
+	hdr->sequence_id = net_htons(port_ds->announce_seq_id);
 	port_ds->announce_seq_id++;
 
 	ann->tlv.type = GPTP_ANNOUNCE_MSG_PATH_SEQ_TYPE;
@@ -560,9 +545,9 @@ struct net_pkt *gptp_prepare_announce(int port)
 	(void)memset(ann->reserved1, 0, sizeof(ann->reserved1));
 	ann->reserved2 = 0U;
 
-	hdr->message_length = htons(sizeof(struct gptp_hdr) +
+	hdr->message_length = net_htons(sizeof(struct gptp_hdr) +
 				    sizeof(struct gptp_announce) - 8 +
-				    ntohs(global_ds->path_trace.len));
+				    net_ntohs(global_ds->path_trace.len));
 
 	ann->tlv.len = global_ds->path_trace.len;
 
@@ -576,7 +561,7 @@ struct net_pkt *gptp_prepare_announce(int port)
 	if (net_pkt_skip(pkt, sizeof(struct gptp_hdr) +
 			 sizeof(struct gptp_announce) - 8) ||
 	    net_pkt_write(pkt, &global_ds->path_trace.path_sequence[0][0],
-			  ntohs(global_ds->path_trace.len))) {
+			  net_ntohs(global_ds->path_trace.len))) {
 		goto fail;
 	}
 
@@ -593,40 +578,37 @@ fail:
 void gptp_handle_sync(int port, struct net_pkt *pkt)
 {
 	struct gptp_sync_rcv_state *state;
-	struct gptp_port_ds *port_ds;
 	struct gptp_hdr *hdr;
-	u64_t upstream_sync_itv;
-	s32_t duration;
+	uint64_t upstream_sync_itv;
+	k_timeout_t duration;
 
 	state = &GPTP_PORT_STATE(port)->sync_rcv;
-	port_ds = GPTP_PORT_DS(port);
 	hdr = GPTP_HDR(state->rcvd_sync_ptr);
 
 	upstream_sync_itv = NSEC_PER_SEC * GPTP_POW2(hdr->log_msg_interval);
 
 	/* Convert ns to ms. */
-	duration = (upstream_sync_itv / 1000000U);
+	duration = K_MSEC((upstream_sync_itv / 1000000U));
 
 	/* Start timeout timer. */
-	k_timer_start(&state->follow_up_discard_timer, duration, 0);
+	k_timer_start(&state->follow_up_discard_timer, duration, K_NO_WAIT);
 }
 
 int gptp_handle_follow_up(int port, struct net_pkt *pkt)
 {
 	struct gptp_sync_rcv_state *state;
 	struct gptp_hdr *sync_hdr, *hdr;
-	struct gptp_port_ds *port_ds;
 
 	state = &GPTP_PORT_STATE(port)->sync_rcv;
-	port_ds = GPTP_PORT_DS(port);
 
 	sync_hdr = GPTP_HDR(state->rcvd_sync_ptr);
 	hdr = GPTP_HDR(pkt);
 
 	if (sync_hdr->sequence_id != hdr->sequence_id) {
-		NET_WARN("%s sequence id %d does not match %s %d",
-			 "FOLLOWUP", ntohs(hdr->sequence_id),
-			 "SYNC", ntohs(sync_hdr->sequence_id));
+		NET_WARN("%s sequence id %d %s %s %d",
+			 "FOLLOWUP", net_ntohs(hdr->sequence_id),
+			 "does not match",
+			 "SYNC", net_ntohs(sync_hdr->sequence_id));
 		return -EINVAL;
 	}
 
@@ -641,13 +623,13 @@ void gptp_handle_pdelay_req(int port, struct net_pkt *pkt)
 
 	GPTP_STATS_INC(port, rx_pdelay_req_count);
 
-	if (ts_cb_registered == true) {
+	if (ts_cb_registered[port - 1] == true) {
 		NET_WARN("Multiple pdelay requests");
 
-		net_if_unregister_timestamp_cb(&pdelay_response_timestamp_cb);
-		net_pkt_unref(pdelay_response_timestamp_cb.pkt);
+		net_if_unregister_timestamp_cb(&pdelay_response_timestamp_cb[port - 1]);
+		net_pkt_unref(pdelay_response_timestamp_cb[port - 1].pkt);
 
-		ts_cb_registered = false;
+		ts_cb_registered[port - 1] = false;
 	}
 
 	/* Prepare response and send */
@@ -656,18 +638,12 @@ void gptp_handle_pdelay_req(int port, struct net_pkt *pkt)
 		return;
 	}
 
-	net_if_register_timestamp_cb(&pdelay_response_timestamp_cb,
+	net_if_register_timestamp_cb(&pdelay_response_timestamp_cb[port - 1],
 				     reply,
 				     net_pkt_iface(pkt),
 				     gptp_pdelay_response_timestamp_callback);
 
-	/* TS thread will send this back to us so increment ref count so that
-	 * the packet is not removed when sending it. This will be unref'ed by
-	 * timestamp callback in gptp_pdelay_response_timestamp_callback()
-	 */
-	net_pkt_ref(reply);
-
-	ts_cb_registered = true;
+	ts_cb_registered[port - 1] = true;
 
 	gptp_send_pdelay_resp(port, reply, net_pkt_timestamp(pkt));
 }
@@ -677,15 +653,11 @@ int gptp_handle_pdelay_resp(int port, struct net_pkt *pkt)
 	struct gptp_pdelay_req_state *state;
 	struct gptp_default_ds *default_ds;
 	struct gptp_pdelay_resp *resp;
-	struct gptp_port_ds *port_ds;
-	struct net_eth_hdr *eth;
 	struct gptp_hdr *hdr, *req_hdr;
 
-	eth = NET_ETH_HDR(pkt);
 	hdr = GPTP_HDR(pkt);
 	resp = GPTP_PDELAY_RESP(pkt);
 	state = &GPTP_PORT_STATE(port)->pdelay_req;
-	port_ds = GPTP_PORT_DS(port);
 	default_ds = GPTP_DEFAULT_DS();
 
 	if (!state->tx_pdelay_req_ptr) {
@@ -697,7 +669,7 @@ int gptp_handle_pdelay_resp(int port, struct net_pkt *pkt)
 	/* Check clock identity. */
 	if (memcmp(default_ds->clk_id, resp->requesting_port_id.clk_id,
 		   GPTP_CLOCK_ID_LEN)) {
-		NET_WARN("Requesting Clock Identity does not match");
+		NET_WARN("Requesting Clock Identity %s", "does not match");
 		goto reset;
 	}
 	if (memcmp(default_ds->clk_id, hdr->port_id.clk_id,
@@ -707,15 +679,17 @@ int gptp_handle_pdelay_resp(int port, struct net_pkt *pkt)
 	}
 
 	/* Check port number. */
-	if (resp->requesting_port_id.port_number != htons(port)) {
-		NET_WARN("Requesting Port Number does not match");
+	if (resp->requesting_port_id.port_number != net_htons(port)) {
+		NET_WARN("Requesting Port Number %s", "does not match");
 		goto reset;
 	}
 
 	/* Check sequence id. */
 	if (hdr->sequence_id != req_hdr->sequence_id) {
-		NET_WARN("Sequence Id %d does not match %d",
-			 ntohs(hdr->sequence_id), ntohs(req_hdr->sequence_id));
+		NET_WARN("Sequence Id %d %s %d",
+			 net_ntohs(hdr->sequence_id),
+			 "does not match",
+			 net_ntohs(req_hdr->sequence_id));
 		goto reset;
 	}
 
@@ -733,14 +707,10 @@ int gptp_handle_pdelay_follow_up(int port, struct net_pkt *pkt)
 	struct gptp_hdr *hdr, *req_hdr, *resp_hdr;
 	struct gptp_pdelay_req_state *state;
 	struct gptp_default_ds *default_ds;
-	struct gptp_port_ds *port_ds;
-	struct net_eth_hdr *eth;
 
-	eth = NET_ETH_HDR(pkt);
 	hdr = GPTP_HDR(pkt);
 	follow_up = GPTP_PDELAY_RESP_FOLLOWUP(pkt);
 	state = &GPTP_PORT_STATE(port)->pdelay_req;
-	port_ds = GPTP_PORT_DS(port);
 	default_ds = GPTP_DEFAULT_DS();
 
 	if (!state->tx_pdelay_req_ptr) {
@@ -758,7 +728,7 @@ int gptp_handle_pdelay_follow_up(int port, struct net_pkt *pkt)
 	/* Check clock identity. */
 	if (memcmp(default_ds->clk_id, follow_up->requesting_port_id.clk_id,
 		   GPTP_CLOCK_ID_LEN)) {
-		NET_WARN("Requesting Clock Identity does not match");
+		NET_WARN("Requesting Clock Identity %s", "does not match");
 		goto reset;
 	}
 
@@ -769,22 +739,25 @@ int gptp_handle_pdelay_follow_up(int port, struct net_pkt *pkt)
 	}
 
 	/* Check port number. */
-	if (follow_up->requesting_port_id.port_number != htons(port)) {
-		NET_WARN("Requesting Port Number does not match");
+	if (follow_up->requesting_port_id.port_number != net_htons(port)) {
+		NET_WARN("Requesting Port Number %s", "does not match");
 		goto reset;
 	}
 
 	/* Check sequence id. */
 	if (hdr->sequence_id != req_hdr->sequence_id) {
-		NET_WARN("Sequence Id %d does not match %d",
-			 ntohs(hdr->sequence_id), ntohs(req_hdr->sequence_id));
+		NET_WARN("Sequence Id %d %s %d",
+			 net_ntohs(hdr->sequence_id),
+			 "does not match",
+			 net_ntohs(req_hdr->sequence_id));
 		goto reset;
 	}
 
 	/* Check source port. */
 	if (memcmp(&hdr->port_id, &resp_hdr->port_id,
 		   sizeof(hdr->port_id)) != 0) {
-		NET_WARN("pDelay response and follow up port IDs do not match");
+		NET_WARN("pDelay response and follow up port IDs %s",
+			"does not match");
 		goto reset;
 	}
 
@@ -809,6 +782,14 @@ void gptp_handle_signaling(int port, struct net_pkt *pkt)
 		return;
 	}
 
+	/* Check if this is interval request. */
+	if (net_ntohs(sig->tlv.type) != GPTP_TLV_ORGANIZATION_EXT ||
+	    memcmp(sig->tlv.org_id, ieee8021_oui, sizeof(ieee8021_oui)) != 0 ||
+	    sig->tlv.org_sub_type[0] != 0 || sig->tlv.org_sub_type[1] != 0 ||
+	    sig->tlv.org_sub_type[2] != 2) {
+		return;
+	}
+
 	/* pDelay interval. */
 	gptp_update_pdelay_req_interval(port, sig->tlv.link_delay_itv);
 
@@ -826,26 +807,29 @@ void gptp_handle_signaling(int port, struct net_pkt *pkt)
 
 void gptp_send_sync(int port, struct net_pkt *pkt)
 {
-	if (!sync_cb_registered) {
-		net_if_register_timestamp_cb(&sync_timestamp_cb,
+	if (!sync_cb_registered[port - 1]) {
+		net_if_register_timestamp_cb(&sync_timestamp_cb[port - 1],
 					     pkt,
 					     net_pkt_iface(pkt),
 					     gptp_sync_timestamp_callback);
-		sync_cb_registered = true;
+		sync_cb_registered[port - 1] = true;
 	}
 
 	GPTP_STATS_INC(port, tx_sync_count);
 
-	/* TS thread will send this back to us so increment ref count
-	 * so that the packet is not removed when sending it.
-	 * This will be unref'ed by timestamp callback in
-	 * gptp_sync_timestamp_callback()
-	 */
-	net_pkt_ref(pkt);
-
 	NET_GPTP_INFO("SYNC", pkt);
 
 	net_if_queue_tx(net_pkt_iface(pkt), pkt);
+}
+
+void gptp_sync_timestamp_cb_unregister(int port)
+{
+	if (!sync_cb_registered[port - 1]) {
+		return;
+	}
+
+	net_if_unregister_timestamp_cb(&sync_timestamp_cb[port - 1]);
+	sync_cb_registered[port - 1] = false;
 }
 
 void gptp_send_follow_up(int port, struct net_pkt *pkt)
@@ -869,12 +853,10 @@ void gptp_send_announce(int port, struct net_pkt *pkt)
 void gptp_send_pdelay_req(int port)
 {
 	struct gptp_pdelay_req_state *state;
-	struct gptp_port_ds *port_ds;
 	struct net_pkt *pkt;
 
 	NET_ASSERT((port >= GPTP_PORT_START) && (port <= GPTP_PORT_END));
 	state = &GPTP_PORT_STATE(port)->pdelay_req;
-	port_ds = GPTP_PORT_DS(port);
 
 	pkt = gptp_prepare_pdelay_req(port);
 	if (pkt) {
@@ -902,17 +884,11 @@ void gptp_send_pdelay_resp(int port, struct net_pkt *pkt,
 			   struct net_ptp_time *treq)
 {
 	struct gptp_pdelay_resp *resp;
-	struct gptp_hdr *hdr;
-
-	hdr = GPTP_HDR(pkt);
-
-	/* No Fractional nsec .*/
-	hdr->correction_field = 0;
 
 	resp = GPTP_PDELAY_RESP(pkt);
-	resp->req_receipt_ts_secs_high = htons(treq->_sec.high);
-	resp->req_receipt_ts_secs_low = htonl(treq->_sec.low);
-	resp->req_receipt_ts_nsecs = htonl(treq->nanosecond);
+	resp->req_receipt_ts_secs_high = net_htons(treq->_sec.high);
+	resp->req_receipt_ts_secs_low = net_htonl(treq->_sec.low);
+	resp->req_receipt_ts_nsecs = net_htonl(treq->nanosecond);
 
 	GPTP_STATS_INC(port, tx_pdelay_resp_count);
 
@@ -925,17 +901,11 @@ void gptp_send_pdelay_follow_up(int port, struct net_pkt *pkt,
 				struct net_ptp_time *tresp)
 {
 	struct gptp_pdelay_resp_follow_up *follow_up;
-	struct gptp_hdr *hdr;
-
-	hdr = GPTP_HDR(pkt);
-
-	/* No Fractional nsec .*/
-	hdr->correction_field = 0;
 
 	follow_up = GPTP_PDELAY_RESP_FOLLOWUP(pkt);
-	follow_up->resp_orig_ts_secs_high = htons(tresp->_sec.high);
-	follow_up->resp_orig_ts_secs_low = htonl(tresp->_sec.low);
-	follow_up->resp_orig_ts_nsecs = htonl(tresp->nanosecond);
+	follow_up->resp_orig_ts_secs_high = net_htons(tresp->_sec.high);
+	follow_up->resp_orig_ts_secs_low = net_htonl(tresp->_sec.low);
+	follow_up->resp_orig_ts_nsecs = net_htonl(tresp->nanosecond);
 
 	GPTP_STATS_INC(port, tx_pdelay_resp_fup_count);
 

@@ -4,188 +4,113 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <kernel.h>
-#include <ksched.h>
-#include <wait_q.h>
-#include <init.h>
+#include <zephyr/kernel.h>
 #include <string.h>
-#include <misc/__assert.h>
-#include <stdbool.h>
+#include <zephyr/sys/math_extras.h>
+#include <zephyr/sys/util.h>
 
-/* Linker-defined symbols bound the static pool structs */
-extern struct k_mem_pool _k_mem_pool_list_start[];
-extern struct k_mem_pool _k_mem_pool_list_end[];
+typedef void * (sys_heap_allocator_t)(struct sys_heap *heap, size_t align, size_t bytes);
 
-static struct k_spinlock lock;
-
-static struct k_mem_pool *get_pool(int id)
+static void *z_alloc_helper(struct k_heap *heap, size_t align, size_t size,
+			    sys_heap_allocator_t sys_heap_allocator)
 {
-	return &_k_mem_pool_list_start[id];
-}
+	void *mem;
+	struct k_heap **heap_ref;
+	size_t __align;
+	k_spinlock_key_t key;
 
-static int pool_id(struct k_mem_pool *pool)
-{
-	return pool - &_k_mem_pool_list_start[0];
-}
-
-static void k_mem_pool_init(struct k_mem_pool *p)
-{
-	z_waitq_init(&p->wait_q);
-	z_sys_mem_pool_base_init(&p->base);
-}
-
-int init_static_pools(struct device *unused)
-{
-	ARG_UNUSED(unused);
-	struct k_mem_pool *p;
-
-	for (p = _k_mem_pool_list_start; p < _k_mem_pool_list_end; p++) {
-		k_mem_pool_init(p);
-	}
-
-	return 0;
-}
-
-SYS_INIT(init_static_pools, PRE_KERNEL_1, CONFIG_KERNEL_INIT_PRIORITY_OBJECTS);
-
-int k_mem_pool_alloc(struct k_mem_pool *p, struct k_mem_block *block,
-		     size_t size, s32_t timeout)
-{
-	int ret;
-	s64_t end = 0;
-
-	__ASSERT(!(z_is_in_isr() && timeout != K_NO_WAIT), "");
-
-	if (timeout > 0) {
-		end = z_tick_get() + z_ms_to_ticks(timeout);
-	}
-
-	while (true) {
-		u32_t level_num, block_num;
-
-		/* There is a "managed race" in alloc that can fail
-		 * (albeit in a well-defined way, see comments there)
-		 * with -EAGAIN when simultaneous allocations happen.
-		 * Retry exactly once before sleeping to resolve it.
-		 * If we're so contended that it fails twice, then we
-		 * clearly want to block.
-		 */
-		for (int i = 0; i < 2; i++) {
-			ret = z_sys_mem_pool_block_alloc(&p->base, size,
-							&level_num, &block_num,
-							&block->data);
-			if (ret != -EAGAIN) {
-				break;
-			}
-		}
-
-		if (ret == -EAGAIN) {
-			ret = -ENOMEM;
-		}
-
-		block->id.pool = pool_id(p);
-		block->id.level = level_num;
-		block->id.block = block_num;
-
-		if (ret == 0 || timeout == K_NO_WAIT ||
-		    ret != -ENOMEM) {
-			return ret;
-		}
-
-		z_pend_curr_unlocked(&p->wait_q, timeout);
-
-		if (timeout != K_FOREVER) {
-			timeout = end - z_tick_get();
-
-			if (timeout < 0) {
-				break;
-			}
-		}
-	}
-
-	return -EAGAIN;
-}
-
-void k_mem_pool_free_id(struct k_mem_block_id *id)
-{
-	int need_sched = 0;
-	struct k_mem_pool *p = get_pool(id->pool);
-
-	z_sys_mem_pool_block_free(&p->base, id->level, id->block);
-
-	/* Wake up anyone blocked on this pool and let them repeat
-	 * their allocation attempts
-	 *
-	 * (Note that this spinlock only exists because z_unpend_all()
-	 * is unsynchronized.  Maybe we want to put the lock into the
-	 * wait_q instead and make the API safe?)
-	 */
-	k_spinlock_key_t key = k_spin_lock(&lock);
-
-	need_sched = z_unpend_all(&p->wait_q);
-
-	if (need_sched != 0) {
-		z_reschedule(&lock, key);
-	} else {
-		k_spin_unlock(&lock, key);
-	}
-}
-
-void k_mem_pool_free(struct k_mem_block *block)
-{
-	k_mem_pool_free_id(&block->id);
-}
-
-void *k_mem_pool_malloc(struct k_mem_pool *pool, size_t size)
-{
-	struct k_mem_block block;
+	/* A power of 2 as well as 0 is OK */
+	__ASSERT((align & (align - 1)) == 0,
+		"align must be a power of 2");
 
 	/*
-	 * get a block large enough to hold an initial (hidden) block
-	 * descriptor, as well as the space the caller requested
+	 * Adjust the size to make room for our heap reference.
+	 * Merge a rewind bit with align value (see sys_heap_aligned_alloc()).
+	 * This allows for storing the heap pointer right below the aligned
+	 * boundary without wasting any memory.
 	 */
-	if (__builtin_add_overflow(size, sizeof(struct k_mem_block_id),
-				   &size)) {
+	if (size_add_overflow(size, sizeof(heap_ref), &size)) {
 		return NULL;
 	}
-	if (k_mem_pool_alloc(pool, &block, size, K_NO_WAIT) != 0) {
+	__align = align | sizeof(heap_ref);
+
+	/*
+	 * No point calling k_heap_malloc/k_heap_aligned_alloc with K_NO_WAIT.
+	 * Better bypass them and go directly to sys_heap_*() instead.
+	 */
+	key = k_spin_lock(&heap->lock);
+	mem = sys_heap_allocator(&heap->heap, __align, size);
+	k_spin_unlock(&heap->lock, key);
+
+	if (mem == NULL) {
 		return NULL;
 	}
 
-	/* save the block descriptor info at the start of the actual block */
-	(void)memcpy(block.data, &block.id, sizeof(struct k_mem_block_id));
+	heap_ref = mem;
+	*heap_ref = heap;
+	mem = ++heap_ref;
+	__ASSERT(align == 0 || ((uintptr_t)mem & (align - 1)) == 0,
+		 "misaligned memory at %p (align = %zu)", mem, align);
 
-	/* return address of the user area part of the block to the caller */
-	return (char *)block.data + sizeof(struct k_mem_block_id);
+	return mem;
 }
 
 void k_free(void *ptr)
 {
-	if (ptr != NULL) {
-		/* point to hidden block descriptor at start of block */
-		ptr = (char *)ptr - sizeof(struct k_mem_block_id);
+	struct k_heap **heap_ref;
 
-		/* return block to the heap memory pool */
-		k_mem_pool_free_id(ptr);
+	if (ptr != NULL) {
+		heap_ref = ptr;
+		--heap_ref;
+		ptr = heap_ref;
+
+		SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_heap_sys, k_free, *heap_ref, heap_ref);
+
+		/*
+		 * Bypass k_heap_free() as z_unpend_all() and its scheduler
+		 * locking is unnecessary here, similar to z_alloc_helper()
+		 * bypassing k_heap_alloc() to go directly to sys_heap_*().
+		 */
+		struct k_heap *heap = *heap_ref;
+		k_spinlock_key_t key = k_spin_lock(&heap->lock);
+
+		sys_heap_free(&heap->heap, ptr);
+		k_spin_unlock(&heap->lock, key);
+
+		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_free, heap, ptr);
 	}
 }
 
-#if (CONFIG_HEAP_MEM_POOL_SIZE > 0)
+#if (K_HEAP_MEM_POOL_SIZE > 0)
 
-/*
- * Heap is defined using HEAP_MEM_POOL_SIZE configuration option.
- *
- * This module defines the heap memory pool and the _HEAP_MEM_POOL symbol
- * that has the address of the associated memory pool struct.
- */
+K_HEAP_DEFINE(_system_heap, Z_HEAP_MIN_SIZE_FOR(K_HEAP_MEM_POOL_SIZE));
+#define _SYSTEM_HEAP (&_system_heap)
 
-K_MEM_POOL_DEFINE(_heap_mem_pool, CONFIG_HEAP_MEM_POOL_MIN_SIZE,
-		  CONFIG_HEAP_MEM_POOL_SIZE, 1, 4);
-#define _HEAP_MEM_POOL (&_heap_mem_pool)
+#if defined(CONFIG_SYS_HEAP_KASAN_SYSTEM)
+#include <zephyr/sys/heap_kasan.h>
+K_HEAP_KASAN_ENABLE(_system_heap, Z_HEAP_MIN_SIZE_FOR(K_HEAP_MEM_POOL_SIZE));
+#endif
+
+void *k_aligned_alloc(size_t align, size_t size)
+{
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_heap_sys, k_aligned_alloc, _SYSTEM_HEAP);
+
+	void *ret = z_alloc_helper(_SYSTEM_HEAP, align, size, sys_heap_aligned_alloc);
+
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_aligned_alloc, _SYSTEM_HEAP, ret);
+
+	return ret;
+}
 
 void *k_malloc(size_t size)
 {
-	return k_mem_pool_malloc(_HEAP_MEM_POOL, size);
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_heap_sys, k_malloc, _SYSTEM_HEAP);
+
+	void *ret = z_alloc_helper(_SYSTEM_HEAP, 0, size, sys_heap_noalign_alloc);
+
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_malloc, _SYSTEM_HEAP, ret);
+
+	return ret;
 }
 
 void *k_calloc(size_t nmemb, size_t size)
@@ -193,7 +118,11 @@ void *k_calloc(size_t nmemb, size_t size)
 	void *ret;
 	size_t bounds;
 
-	if (__builtin_mul_overflow(nmemb, size, &bounds)) {
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_heap_sys, k_calloc, _SYSTEM_HEAP);
+
+	if (size_mul_overflow(nmemb, size, &bounds)) {
+		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_calloc, _SYSTEM_HEAP, NULL);
+
 		return NULL;
 	}
 
@@ -201,24 +130,97 @@ void *k_calloc(size_t nmemb, size_t size)
 	if (ret != NULL) {
 		(void)memset(ret, 0, bounds);
 	}
+
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_calloc, _SYSTEM_HEAP, ret);
+
+	return ret;
+}
+
+void *k_realloc(void *ptr, size_t size)
+{
+	struct k_heap *heap, **heap_ref;
+	k_spinlock_key_t key;
+	void *ret;
+
+	if (size == 0) {
+		k_free(ptr);
+		return NULL;
+	}
+	if (ptr == NULL) {
+		return k_malloc(size);
+	}
+	heap_ref = ptr;
+	ptr = --heap_ref;
+	heap = *heap_ref;
+
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_heap_sys, k_realloc, heap, ptr);
+
+	if (size_add_overflow(size, sizeof(heap_ref), &size)) {
+		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_realloc, heap, ptr, NULL);
+		return NULL;
+	}
+
+	/*
+	 * No point calling k_heap_realloc() with K_NO_WAIT here.
+	 * Better bypass it and go directly to sys_heap_realloc() instead.
+	 */
+	key = k_spin_lock(&heap->lock);
+	ret = sys_heap_realloc(&heap->heap, ptr, size);
+	k_spin_unlock(&heap->lock, key);
+
+	if (ret != NULL) {
+		heap_ref = ret;
+		ret = ++heap_ref;
+	}
+
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_heap_sys, k_realloc, heap, ptr, ret);
+
 	return ret;
 }
 
 void k_thread_system_pool_assign(struct k_thread *thread)
 {
-	thread->resource_pool = _HEAP_MEM_POOL;
+	thread->resource_pool = _SYSTEM_HEAP;
 }
-#endif
+#else
+#define _SYSTEM_HEAP	NULL
+#endif /* K_HEAP_MEM_POOL_SIZE */
 
-void *z_thread_malloc(size_t size)
+static void *z_thread_alloc_helper(size_t align, size_t size,
+				   sys_heap_allocator_t sys_heap_allocator)
 {
 	void *ret;
+	struct k_heap *heap;
 
-	if (_current->resource_pool != NULL) {
-		ret = k_mem_pool_malloc(_current->resource_pool, size);
+	if (k_is_in_isr()) {
+		heap = _SYSTEM_HEAP;
+	} else {
+		heap = _current->resource_pool;
+	}
+
+	if (heap != NULL) {
+		ret = z_alloc_helper(heap, align, size, sys_heap_allocator);
 	} else {
 		ret = NULL;
 	}
 
 	return ret;
 }
+
+void *z_thread_aligned_alloc(size_t align, size_t size)
+{
+	return z_thread_alloc_helper(align, size, sys_heap_aligned_alloc);
+}
+
+void *z_thread_malloc(size_t size)
+{
+	return z_thread_alloc_helper(0, size, sys_heap_noalign_alloc);
+}
+
+/*
+ * There is no guarantee that functions in kheap.c are being used,
+ * meaning the linker may not pull it in at all. Yet we need the
+ * static heaps to be initialized and that is done in that file.
+ * Make sure it is pulled in at least for that; the rest will be GC'd.
+ */
+static void *const __used kheap_ref = k_heap_init;

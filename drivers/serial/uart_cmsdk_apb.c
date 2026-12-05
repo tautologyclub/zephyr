@@ -1,8 +1,11 @@
 /*
- * Copyright (c) 2016 Linaro Limited
+ * Copyright (c) 2021, Linaro Limited.
+ * Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+
+#define DT_DRV_COMPAT arm_cmsdk_uart
 
 /**
  * @brief Driver for UART on ARM CMSDK APB UART.
@@ -10,57 +13,68 @@
  * UART has two wires for RX and TX, and does not provide CTS or RTS.
  */
 
-#include <kernel.h>
-#include <arch/cpu.h>
-#include <clock_control/arm_clock_control.h>
-#include <misc/__assert.h>
-#include <init.h>
-#include <uart.h>
-#include <linker/sections.h>
+#include <zephyr/kernel.h>
+#include <zephyr/arch/cpu.h>
+#include <zephyr/drivers/clock_control/arm_clock_control.h>
+#include <zephyr/drivers/pinctrl.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/init.h>
+#include <zephyr/drivers/uart.h>
+#include <zephyr/linker/sections.h>
+#include <zephyr/irq.h>
 
 /* UART registers struct */
 struct uart_cmsdk_apb {
 	/* offset: 0x000 (r/w) data register    */
-	volatile u32_t  data;
+	volatile uint32_t data;
 	/* offset: 0x004 (r/w) status register  */
-	volatile u32_t  state;
+	volatile uint32_t state;
 	/* offset: 0x008 (r/w) control register */
-	volatile u32_t  ctrl;
+	volatile uint32_t ctrl;
 	union {
 		/* offset: 0x00c (r/ ) interrupt status register */
-		volatile u32_t  intstatus;
+		volatile uint32_t intstatus;
 		/* offset: 0x00c ( /w) interrupt clear register  */
-		volatile u32_t  intclear;
+		volatile uint32_t intclear;
 	};
 	/* offset: 0x010 (r/w) baudrate divider register */
-	volatile u32_t  bauddiv;
+	volatile uint32_t bauddiv;
 };
 
 /* UART Bits */
 /* CTRL Register */
-#define UART_TX_EN	(1 << 0)
-#define UART_RX_EN	(1 << 1)
-#define UART_TX_IN_EN	(1 << 2)
-#define UART_RX_IN_EN	(1 << 3)
-#define UART_TX_OV_EN	(1 << 4)
-#define UART_RX_OV_EN	(1 << 5)
-#define UART_HS_TM_TX	(1 << 6)
+#define UART_TX_EN    (1 << 0)
+#define UART_RX_EN    (1 << 1)
+#define UART_TX_IN_EN (1 << 2)
+#define UART_RX_IN_EN (1 << 3)
+#define UART_TX_OV_EN (1 << 4)
+#define UART_RX_OV_EN (1 << 5)
+#define UART_HS_TM_TX (1 << 6)
 
 /* STATE Register */
-#define UART_TX_BF	(1 << 0)
-#define UART_RX_BF	(1 << 1)
-#define UART_TX_B_OV	(1 << 2)
-#define UART_RX_B_OV	(1 << 3)
+#define UART_TX_BF   (1 << 0)
+#define UART_RX_BF   (1 << 1)
+#define UART_TX_B_OV (1 << 2)
+#define UART_RX_B_OV (1 << 3)
 
 /* INTSTATUS Register */
-#define UART_TX_IN	(1 << 0)
-#define UART_RX_IN	(1 << 1)
-#define UART_TX_OV_IN	(1 << 2)
-#define UART_RX_OV_IN	(1 << 3)
+#define UART_TX_IN    (1 << 0)
+#define UART_RX_IN    (1 << 1)
+#define UART_TX_OV_IN (1 << 2)
+#define UART_RX_OV_IN (1 << 3)
+
+struct uart_cmsdk_apb_config {
+	volatile struct uart_cmsdk_apb *uart;
+	uint32_t sys_clk_freq;
+	const struct pinctrl_dev_config *pctrl;
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+	uart_irq_config_func_t irq_config_func;
+#endif
+};
 
 /* Device data structure */
 struct uart_cmsdk_apb_dev_data {
-	u32_t baud_rate;	/* Baud rate */
+	uint32_t baud_rate; /* Baud rate */
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
 	uart_irq_callback_user_data_t irq_cb;
 	void *irq_cb_data;
@@ -73,16 +87,10 @@ struct uart_cmsdk_apb_dev_data {
 	const struct arm_clock_control_t uart_cc_dss;
 };
 
-/* convenience defines */
-#define DEV_CFG(dev) \
-	((const struct uart_device_config * const)(dev)->config->config_info)
-#define DEV_DATA(dev) \
-	((struct uart_cmsdk_apb_dev_data * const)(dev)->driver_data)
-#define UART_STRUCT(dev) \
-	((volatile struct uart_cmsdk_apb *)(DEV_CFG(dev))->base)
-
-static const struct uart_driver_api uart_cmsdk_apb_driver_api;
-static void uart_cmsdk_apb_isr(void *arg);
+static DEVICE_API(uart, uart_cmsdk_apb_driver_api);
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+static void uart_cmsdk_apb_isr(const struct device *dev);
+#endif
 
 /**
  * @brief Set the baud rate
@@ -90,14 +98,11 @@ static void uart_cmsdk_apb_isr(void *arg);
  * This routine set the given baud rate for the UART.
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void baudrate_set(struct device *dev)
+static void baudrate_set(const struct device *dev)
 {
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
-	const struct uart_device_config * const dev_cfg = DEV_CFG(dev);
-	struct uart_cmsdk_apb_dev_data *const dev_data = DEV_DATA(dev);
+	const struct uart_cmsdk_apb_config *const dev_cfg = dev->config;
+	struct uart_cmsdk_apb_dev_data *const dev_data = dev->data;
 	/*
 	 * If baudrate and/or sys_clk_freq are 0 the configuration remains
 	 * unchanged. It can be useful in case that Zephyr it is run via
@@ -105,7 +110,7 @@ static void baudrate_set(struct device *dev)
 	 */
 	if ((dev_data->baud_rate != 0U) && (dev_cfg->sys_clk_freq != 0U)) {
 		/* calculate baud rate divisor */
-		uart->bauddiv = (dev_cfg->sys_clk_freq / dev_data->baud_rate);
+		dev_cfg->uart->bauddiv = (dev_cfg->sys_clk_freq / dev_data->baud_rate);
 	}
 }
 
@@ -119,24 +124,31 @@ static void baudrate_set(struct device *dev)
  *
  * @return 0
  */
-static int uart_cmsdk_apb_init(struct device *dev)
+static int uart_cmsdk_apb_init(const struct device *dev)
 {
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-	const struct uart_device_config * const dev_cfg = DEV_CFG(dev);
-#endif
+	const struct uart_cmsdk_apb_config *const dev_cfg = dev->config;
+	int ret = pinctrl_apply_state(dev_cfg->pctrl, PINCTRL_STATE_DEFAULT);
+
+	/* some pins are not available externally so,
+	 * ignore if there is no entry for them
+	 */
+	if ((ret < 0) && (ret != -ENOENT)) {
+		return ret;
+	}
 
 #ifdef CONFIG_CLOCK_CONTROL
 	/* Enable clock for subsystem */
-	struct device *clk =
-		device_get_binding(CONFIG_ARM_CLOCK_CONTROL_DEV_NAME);
+	const struct device *const clk = DEVICE_DT_GET(DT_INST_CLOCKS_CTLR_BY_IDX(0, 1));
+	struct uart_cmsdk_apb_dev_data *const data = dev->data;
 
-	struct uart_cmsdk_apb_dev_data * const data = DEV_DATA(dev);
+	if (!device_is_ready(clk)) {
+		return -ENODEV;
+	}
 
 #ifdef CONFIG_SOC_SERIES_BEETLE
-	clock_control_on(clk, (clock_control_subsys_t *) &data->uart_cc_as);
-	clock_control_on(clk, (clock_control_subsys_t *) &data->uart_cc_ss);
-	clock_control_on(clk, (clock_control_subsys_t *) &data->uart_cc_dss);
+	clock_control_on(clk, (clock_control_subsys_t)&data->uart_cc_as);
+	clock_control_on(clk, (clock_control_subsys_t)&data->uart_cc_ss);
+	clock_control_on(clk, (clock_control_subsys_t)&data->uart_cc_dss);
 #endif /* CONFIG_SOC_SERIES_BEETLE */
 #endif /* CONFIG_CLOCK_CONTROL */
 
@@ -144,7 +156,7 @@ static int uart_cmsdk_apb_init(struct device *dev)
 	baudrate_set(dev);
 
 	/* Enable receiver and transmitter */
-	uart->ctrl = UART_RX_EN | UART_TX_EN;
+	dev_cfg->uart->ctrl = UART_RX_EN | UART_TX_EN;
 
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
 	dev_cfg->irq_config_func(dev);
@@ -162,17 +174,17 @@ static int uart_cmsdk_apb_init(struct device *dev)
  * @return 0 if a character arrived, -1 if the input buffer if empty.
  */
 
-static int uart_cmsdk_apb_poll_in(struct device *dev, unsigned char *c)
+static int uart_cmsdk_apb_poll_in(const struct device *dev, unsigned char *c)
 {
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
 
 	/* If the receiver is not ready returns -1 */
-	if (!(uart->state & UART_RX_BF)) {
+	if (!(dev_cfg->uart->state & UART_RX_BF)) {
 		return -1;
 	}
 
 	/* got a character */
-	*c = (unsigned char)uart->data;
+	*c = (unsigned char)dev_cfg->uart->data;
 
 	return 0;
 }
@@ -186,18 +198,17 @@ static int uart_cmsdk_apb_poll_in(struct device *dev, unsigned char *c)
  * @param dev UART device struct
  * @param c Character to send
  */
-static void uart_cmsdk_apb_poll_out(struct device *dev,
-					     unsigned char c)
+static void uart_cmsdk_apb_poll_out(const struct device *dev, unsigned char c)
 {
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
 
 	/* Wait for transmitter to be ready */
-	while (uart->state & UART_TX_BF) {
+	while (dev_cfg->uart->state & UART_TX_BF) {
 		; /* Wait */
 	}
 
 	/* Send a character */
-	uart->data = (u32_t)c;
+	dev_cfg->uart->data = (uint32_t)c;
 }
 
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
@@ -210,14 +221,23 @@ static void uart_cmsdk_apb_poll_out(struct device *dev,
  *
  * @return the number of characters that have been read
  */
-static int uart_cmsdk_apb_fifo_fill(struct device *dev,
-				    const u8_t *tx_data, int len)
+static int uart_cmsdk_apb_fifo_fill(const struct device *dev, const uint8_t *tx_data, int len)
 {
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
 
-	/* No hardware FIFO present */
-	if (len && !(uart->state & UART_TX_BF)) {
-		uart->data = *tx_data;
+	/*
+	 * No hardware FIFO present. Only 1 byte
+	 * to write if TX buffer is empty.
+	 */
+	if (len && !(dev_cfg->uart->state & UART_TX_BF)) {
+		/*
+		 * Clear TX int. pending flag before pushing byte to "FIFO".
+		 * If TX interrupt is enabled the UART_TX_IN bit will be set
+		 * again automatically by the UART hardware machinery once
+		 * the "FIFO" becomes empty again.
+		 */
+		dev_cfg->uart->intclear = UART_TX_IN;
+		dev_cfg->uart->data = *tx_data;
 		return 1;
 	}
 
@@ -233,14 +253,23 @@ static int uart_cmsdk_apb_fifo_fill(struct device *dev,
  *
  * @return the number of characters that have been read
  */
-static int uart_cmsdk_apb_fifo_read(struct device *dev,
-				    u8_t *rx_data, const int size)
+static int uart_cmsdk_apb_fifo_read(const struct device *dev, uint8_t *rx_data, const int size)
 {
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
 
-	/* No hardware FIFO present */
-	if (size && uart->state & UART_RX_BF) {
-		*rx_data = (unsigned char)uart->data;
+	/*
+	 * No hardware FIFO present. Only 1 byte
+	 * to read if RX buffer is full.
+	 */
+	if (size && dev_cfg->uart->state & UART_RX_BF) {
+		/*
+		 * Clear RX int. pending flag before popping byte from "FIFO".
+		 * If RX interrupt is enabled the UART_RX_IN bit will be set
+		 * again automatically by the UART hardware machinery once
+		 * the "FIFO" becomes full again.
+		 */
+		dev_cfg->uart->intclear = UART_RX_IN;
+		*rx_data = (unsigned char)dev_cfg->uart->data;
 		return 1;
 	}
 
@@ -251,22 +280,25 @@ static int uart_cmsdk_apb_fifo_read(struct device *dev,
  * @brief Enable TX interrupt
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_tx_enable(struct device *dev)
+static void uart_cmsdk_apb_irq_tx_enable(const struct device *dev)
 {
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
 	unsigned int key;
 
-	UART_STRUCT(dev)->ctrl |= UART_TX_IN_EN;
-	/* The expectation is that TX is a level interrupt, active for as
-	 * long as TX buffer is empty. But in CMSDK UART, it appears to be
-	 * edge interrupt, firing on a state change of TX buffer. So, we
-	 * need to "prime" it here by calling ISR directly, to get interrupt
-	 * processing going.
-	 */
 	key = irq_lock();
-	uart_cmsdk_apb_isr(dev);
+	dev_cfg->uart->ctrl |= UART_TX_IN_EN;
+	/* The expectation is that TX is a level interrupt, active for as
+	 * long as TX buffer is empty. But in CMSDK UART it's an edge
+	 * interrupt, firing on a state change of TX buffer from full to
+	 * empty. So, we need to "prime" it here by calling ISR directly,
+	 * to get interrupt processing going, as there is no previous
+	 * full state to allow a transition from full to empty buffer
+	 * that will trigger a TX interrupt.
+	 */
+	if (!(dev_cfg->uart->state & UART_TX_BF)) {
+		uart_cmsdk_apb_isr(dev);
+	}
 	irq_unlock(key);
 }
 
@@ -274,12 +306,17 @@ static void uart_cmsdk_apb_irq_tx_enable(struct device *dev)
  * @brief Disable TX interrupt
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_tx_disable(struct device *dev)
+static void uart_cmsdk_apb_irq_tx_disable(const struct device *dev)
 {
-	UART_STRUCT(dev)->ctrl &= ~UART_TX_IN_EN;
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
+	unsigned int key;
+
+	key = irq_lock();
+	dev_cfg->uart->ctrl &= ~UART_TX_IN_EN;
+	/* Clear any pending TX interrupt after disabling it */
+	dev_cfg->uart->intclear = UART_TX_IN;
+	irq_unlock(key);
 }
 
 /**
@@ -289,33 +326,48 @@ static void uart_cmsdk_apb_irq_tx_disable(struct device *dev)
  *
  * @return 1 if an interrupt is ready, 0 otherwise
  */
-static int uart_cmsdk_apb_irq_tx_ready(struct device *dev)
+static int uart_cmsdk_apb_irq_tx_ready(const struct device *dev)
 {
-	return !(UART_STRUCT(dev)->state & UART_TX_BF);
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
+
+	return !(dev_cfg->uart->state & UART_TX_BF) &&
+	       (dev_cfg->uart->ctrl & UART_TX_IN_EN);
 }
 
 /**
  * @brief Enable RX interrupt
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_rx_enable(struct device *dev)
+static void uart_cmsdk_apb_irq_rx_enable(const struct device *dev)
 {
-	UART_STRUCT(dev)->ctrl |= UART_RX_IN_EN;
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
+	unsigned int key;
+
+	key = irq_lock();
+	dev_cfg->uart->ctrl |= UART_RX_IN_EN;
+	/* "Prime" the interrupt as described above */
+	if (dev_cfg->uart->state & UART_RX_BF) {
+		uart_cmsdk_apb_isr(dev);
+	}
+	irq_unlock(key);
 }
 
 /**
  * @brief Disable RX interrupt
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_rx_disable(struct device *dev)
+static void uart_cmsdk_apb_irq_rx_disable(const struct device *dev)
 {
-	UART_STRUCT(dev)->ctrl &= ~UART_RX_IN_EN;
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
+	unsigned int key;
+
+	key = irq_lock();
+	dev_cfg->uart->ctrl &= ~UART_RX_IN_EN;
+	/* Clear any pending RX interrupt after disabling it */
+	dev_cfg->uart->intclear = UART_RX_IN;
+	irq_unlock(key);
 }
 
 /**
@@ -325,7 +377,7 @@ static void uart_cmsdk_apb_irq_rx_disable(struct device *dev)
  *
  * @return 1 if an interrupt is ready, 0 otherwise
  */
-static int uart_cmsdk_apb_irq_tx_complete(struct device *dev)
+static int uart_cmsdk_apb_irq_tx_complete(const struct device *dev)
 {
 	return uart_cmsdk_apb_irq_tx_ready(dev);
 }
@@ -337,19 +389,20 @@ static int uart_cmsdk_apb_irq_tx_complete(struct device *dev)
  *
  * @return 1 if an interrupt is ready, 0 otherwise
  */
-static int uart_cmsdk_apb_irq_rx_ready(struct device *dev)
+static int uart_cmsdk_apb_irq_rx_ready(const struct device *dev)
 {
-	return UART_STRUCT(dev)->state & UART_RX_BF;
+	const struct uart_cmsdk_apb_config *dev_cfg = dev->config;
+
+	return (dev_cfg->uart->state & UART_RX_BF) &&
+	       (dev_cfg->uart->ctrl & UART_RX_IN_EN);
 }
 
 /**
  * @brief Enable error interrupt
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_err_enable(struct device *dev)
+static void uart_cmsdk_apb_irq_err_enable(const struct device *dev)
 {
 	ARG_UNUSED(dev);
 }
@@ -358,10 +411,8 @@ static void uart_cmsdk_apb_irq_err_enable(struct device *dev)
  * @brief Disable error interrupt
  *
  * @param dev UART device struct
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_err_disable(struct device *dev)
+static void uart_cmsdk_apb_irq_err_disable(const struct device *dev)
 {
 	ARG_UNUSED(dev);
 }
@@ -373,23 +424,9 @@ static void uart_cmsdk_apb_irq_err_disable(struct device *dev)
  *
  * @return 1 if Tx or Rx interrupt is pending, 0 otherwise
  */
-static int uart_cmsdk_apb_irq_is_pending(struct device *dev)
+static int uart_cmsdk_apb_irq_is_pending(const struct device *dev)
 {
-	/* Return true if rx buffer full or tx buffer empty */
-	return (UART_STRUCT(dev)->state & (UART_RX_BF | UART_TX_BF))
-					!= UART_TX_BF;
-}
-
-/**
- * @brief Update the interrupt status
- *
- * @param dev UART device struct
- *
- * @return always 1
- */
-static int uart_cmsdk_apb_irq_update(struct device *dev)
-{
-	return 1;
+	return uart_cmsdk_apb_irq_rx_ready(dev) || uart_cmsdk_apb_irq_tx_ready(dev);
 }
 
 /**
@@ -397,15 +434,14 @@ static int uart_cmsdk_apb_irq_update(struct device *dev)
  *
  * @param dev UART device structure
  * @param cb Callback function pointer.
- *
- * @return N/A
  */
-static void uart_cmsdk_apb_irq_callback_set(struct device *dev,
-					    uart_irq_callback_user_data_t cb,
-					    void *cb_data)
+static void uart_cmsdk_apb_irq_callback_set(const struct device *dev,
+					    uart_irq_callback_user_data_t cb, void *cb_data)
 {
-	DEV_DATA(dev)->irq_cb = cb;
-	DEV_DATA(dev)->irq_cb_data = cb_data;
+	struct uart_cmsdk_apb_dev_data *data = dev->data;
+
+	data->irq_cb = cb;
+	data->irq_cb_data = cb_data;
 }
 
 /**
@@ -414,28 +450,20 @@ static void uart_cmsdk_apb_irq_callback_set(struct device *dev,
  * Calls the callback function, if exists.
  *
  * @param arg argument to interrupt service routine.
- *
- * @return N/A
  */
-void uart_cmsdk_apb_isr(void *arg)
+static void uart_cmsdk_apb_isr(const struct device *dev)
 {
-	struct device *dev = arg;
-	volatile struct uart_cmsdk_apb *uart = UART_STRUCT(dev);
-	struct uart_cmsdk_apb_dev_data *data = DEV_DATA(dev);
-
-	/* Clear pending interrupts */
-	uart->intclear = UART_RX_IN | UART_TX_IN;
+	struct uart_cmsdk_apb_dev_data *data = dev->data;
 
 	/* Verify if the callback has been registered */
 	if (data->irq_cb) {
-		data->irq_cb(data->irq_cb_data);
+		data->irq_cb(dev, data->irq_cb_data);
 	}
 }
 
 #endif /* CONFIG_UART_INTERRUPT_DRIVEN */
 
-
-static const struct uart_driver_api uart_cmsdk_apb_driver_api = {
+static DEVICE_API(uart, uart_cmsdk_apb_driver_api) = {
 	.poll_in = uart_cmsdk_apb_poll_in,
 	.poll_out = uart_cmsdk_apb_poll_out,
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
@@ -451,332 +479,70 @@ static const struct uart_driver_api uart_cmsdk_apb_driver_api = {
 	.irq_err_enable = uart_cmsdk_apb_irq_err_enable,
 	.irq_err_disable = uart_cmsdk_apb_irq_err_disable,
 	.irq_is_pending = uart_cmsdk_apb_irq_is_pending,
-	.irq_update = uart_cmsdk_apb_irq_update,
 	.irq_callback_set = uart_cmsdk_apb_irq_callback_set,
 #endif /* CONFIG_UART_INTERRUPT_DRIVEN */
 };
 
-#ifdef DT_ARM_CMSDK_UART_0
+#define CMSDK_UART_COMBINED_IRQ(n)                                                                 \
+	static void uart_cmsdk_apb_irq_config_func_##n(const struct device *dev)                   \
+	{                                                                                          \
+		IRQ_CONNECT(DT_INST_IRQN(n), DT_INST_IRQ(n, priority), uart_cmsdk_apb_isr,         \
+			    DEVICE_DT_INST_GET(n), 0);                                             \
+		irq_enable(DT_INST_IRQN(n));                                                       \
+	}
 
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-static void uart_cmsdk_apb_irq_config_func_0(struct device *dev);
-#endif
+#define CMSDK_UART_SPLIT_IRQ(n)                                                                    \
+	static void uart_cmsdk_apb_irq_config_func_##n(const struct device *dev)                   \
+	{                                                                                          \
+		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(n, tx, irq), DT_INST_IRQ_BY_NAME(n, tx, priority), \
+			    uart_cmsdk_apb_isr, DEVICE_DT_INST_GET(n), 0);                         \
+		irq_enable(DT_INST_IRQ_BY_NAME(n, tx, irq));                                       \
+                                                                                                   \
+		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(n, rx, irq), DT_INST_IRQ_BY_NAME(n, rx, priority), \
+			    uart_cmsdk_apb_isr, DEVICE_DT_INST_GET(n), 0);                         \
+		irq_enable(DT_INST_IRQ_BY_NAME(n, rx, irq));                                       \
+	}
 
-static const struct uart_device_config uart_cmsdk_apb_dev_cfg_0 = {
-	.base = (u8_t *)DT_ARM_CMSDK_UART_0_BASE_ADDRESS,
-	.sys_clk_freq = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC,
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-	.irq_config_func = uart_cmsdk_apb_irq_config_func_0,
-#endif
-};
+#define CMSDK_UART_IRQ_HANDLER(n)                                                                  \
+	COND_CODE_1(DT_NUM_IRQS(DT_DRV_INST(n)),                                                   \
+		    (CMSDK_UART_COMBINED_IRQ(n)),                                                  \
+		    (CMSDK_UART_SPLIT_IRQ(n)))
 
-static struct uart_cmsdk_apb_dev_data uart_cmsdk_apb_dev_data_0 = {
-	.baud_rate = DT_ARM_CMSDK_UART_0_CURRENT_SPEED,
-	.uart_cc_as = {.bus = CMSDK_APB, .state = SOC_ACTIVE,
-		       .device = DT_ARM_CMSDK_UART_0_BASE_ADDRESS,},
-	.uart_cc_ss = {.bus = CMSDK_APB, .state = SOC_SLEEP,
-		       .device = DT_ARM_CMSDK_UART_0_BASE_ADDRESS,},
-	.uart_cc_dss = {.bus = CMSDK_APB, .state = SOC_DEEPSLEEP,
-			.device = DT_ARM_CMSDK_UART_0_BASE_ADDRESS,},
-};
+#define CMSDK_UART_INIT(n)                                                                         \
+	COND_CODE_1(CONFIG_UART_INTERRUPT_DRIVEN, (CMSDK_UART_IRQ_HANDLER(n)), ())                 \
+	PINCTRL_DT_INST_DEFINE(n);                                                                 \
+	static const struct uart_cmsdk_apb_config uart_cmsdk_apb_dev_cfg_##n = {                   \
+		.uart = (volatile struct uart_cmsdk_apb *)DT_INST_REG_ADDR(n),                     \
+		.sys_clk_freq = DT_INST_PROP_BY_PHANDLE(n, clocks, clock_frequency),               \
+		.pctrl = PINCTRL_DT_INST_DEV_CONFIG_GET(n),                                        \
+		COND_CODE_1(CONFIG_UART_INTERRUPT_DRIVEN,                                          \
+			    (.irq_config_func = uart_cmsdk_apb_irq_config_func_##n), ())           \
+	};                                                                                         \
+                                                                                                   \
+	static struct uart_cmsdk_apb_dev_data uart_cmsdk_apb_dev_data_##n = {                      \
+		.baud_rate = DT_INST_PROP(n, current_speed),                                       \
+		.uart_cc_as =                                                                      \
+			{                                                                          \
+				.bus = CMSDK_APB,                                                  \
+				.state = SOC_ACTIVE,                                               \
+				.device = DT_INST_REG_ADDR(n),                                     \
+			},                                                                         \
+		.uart_cc_ss =                                                                      \
+			{                                                                          \
+				.bus = CMSDK_APB,                                                  \
+				.state = SOC_SLEEP,                                                \
+				.device = DT_INST_REG_ADDR(n),                                     \
+			},                                                                         \
+		.uart_cc_dss =                                                                     \
+			{                                                                          \
+				.bus = CMSDK_APB,                                                  \
+				.state = SOC_DEEPSLEEP,                                            \
+				.device = DT_INST_REG_ADDR(n),                                     \
+			},                                                                         \
+	};                                                                                         \
+                                                                                                   \
+	DEVICE_DT_INST_DEFINE(n, uart_cmsdk_apb_init, NULL, &uart_cmsdk_apb_dev_data_##n,          \
+			      &uart_cmsdk_apb_dev_cfg_##n, PRE_KERNEL_1,                           \
+			      CONFIG_SERIAL_INIT_PRIORITY, &uart_cmsdk_apb_driver_api);
 
-DEVICE_AND_API_INIT(uart_cmsdk_apb_0,
-		    DT_ARM_CMSDK_UART_0_LABEL,
-		    &uart_cmsdk_apb_init,
-		    &uart_cmsdk_apb_dev_data_0,
-		    &uart_cmsdk_apb_dev_cfg_0, PRE_KERNEL_1,
-		    CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-		    &uart_cmsdk_apb_driver_api);
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-#ifdef DT_ARM_CMSDK_UART_0_IRQ_0
-static void uart_cmsdk_apb_irq_config_func_0(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_0_IRQ_0,
-		    DT_ARM_CMSDK_UART_0_IRQ_0_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_0),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_0_IRQ_0);
-}
-#else
-static void uart_cmsdk_apb_irq_config_func_0(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_0_IRQ_TX,
-		    DT_ARM_CMSDK_UART_0_IRQ_TX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_0),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_0_IRQ_TX);
-
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_0_IRQ_RX,
-		    DT_ARM_CMSDK_UART_0_IRQ_RX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_0),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_0_IRQ_RX);
-}
-#endif
-#endif
-
-#endif /* DT_ARM_CMSDK_UART_0 */
-
-#ifdef DT_ARM_CMSDK_UART_1
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-static void uart_cmsdk_apb_irq_config_func_1(struct device *dev);
-#endif
-
-static const struct uart_device_config uart_cmsdk_apb_dev_cfg_1 = {
-	.base = (u8_t *)DT_ARM_CMSDK_UART_1_BASE_ADDRESS,
-	.sys_clk_freq = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC,
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-	.irq_config_func = uart_cmsdk_apb_irq_config_func_1,
-#endif
-};
-
-static struct uart_cmsdk_apb_dev_data uart_cmsdk_apb_dev_data_1 = {
-	.baud_rate = DT_ARM_CMSDK_UART_1_CURRENT_SPEED,
-	.uart_cc_as = {.bus = CMSDK_APB, .state = SOC_ACTIVE,
-		       .device = DT_ARM_CMSDK_UART_1_BASE_ADDRESS,},
-	.uart_cc_ss = {.bus = CMSDK_APB, .state = SOC_SLEEP,
-		       .device = DT_ARM_CMSDK_UART_1_BASE_ADDRESS,},
-	.uart_cc_dss = {.bus = CMSDK_APB, .state = SOC_DEEPSLEEP,
-			.device = DT_ARM_CMSDK_UART_1_BASE_ADDRESS,},
-};
-
-DEVICE_AND_API_INIT(uart_cmsdk_apb_1,
-		    DT_ARM_CMSDK_UART_1_LABEL,
-		    &uart_cmsdk_apb_init,
-		    &uart_cmsdk_apb_dev_data_1,
-		    &uart_cmsdk_apb_dev_cfg_1, PRE_KERNEL_1,
-		    CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-		    &uart_cmsdk_apb_driver_api);
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-#ifdef DT_ARM_CMSDK_UART_1_IRQ_0
-static void uart_cmsdk_apb_irq_config_func_1(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_1_IRQ_0,
-		    DT_ARM_CMSDK_UART_1_IRQ_0_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_1),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_1_IRQ_0);
-}
-#else
-static void uart_cmsdk_apb_irq_config_func_1(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_1_IRQ_TX,
-		    DT_ARM_CMSDK_UART_1_IRQ_TX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_1),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_1_IRQ_TX);
-
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_1_IRQ_RX,
-		    DT_ARM_CMSDK_UART_1_IRQ_RX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_1),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_1_IRQ_RX);
-}
-#endif
-#endif
-
-#endif /* DT_ARM_CMSDK_UART_1 */
-
-#ifdef DT_ARM_CMSDK_UART_2
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-static void uart_cmsdk_apb_irq_config_func_2(struct device *dev);
-#endif
-
-static const struct uart_device_config uart_cmsdk_apb_dev_cfg_2 = {
-	.base = (u8_t *)DT_ARM_CMSDK_UART_2_BASE_ADDRESS,
-	.sys_clk_freq = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC,
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-	.irq_config_func = uart_cmsdk_apb_irq_config_func_2,
-#endif
-};
-
-static struct uart_cmsdk_apb_dev_data uart_cmsdk_apb_dev_data_2 = {
-	.baud_rate = DT_ARM_CMSDK_UART_2_CURRENT_SPEED,
-	.uart_cc_as = {.bus = CMSDK_APB, .state = SOC_ACTIVE,
-		       .device = DT_ARM_CMSDK_UART_2_BASE_ADDRESS,},
-	.uart_cc_ss = {.bus = CMSDK_APB, .state = SOC_SLEEP,
-		       .device = DT_ARM_CMSDK_UART_2_BASE_ADDRESS,},
-	.uart_cc_dss = {.bus = CMSDK_APB, .state = SOC_DEEPSLEEP,
-			.device = DT_ARM_CMSDK_UART_2_BASE_ADDRESS,},
-};
-
-DEVICE_AND_API_INIT(uart_cmsdk_apb_2,
-		    DT_ARM_CMSDK_UART_2_LABEL,
-		    &uart_cmsdk_apb_init,
-		    &uart_cmsdk_apb_dev_data_2,
-		    &uart_cmsdk_apb_dev_cfg_2, PRE_KERNEL_1,
-		    CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-		    &uart_cmsdk_apb_driver_api);
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-#ifdef CMSDK_APB_UART_2_IRQ
-static void uart_cmsdk_apb_irq_config_func_2(struct device *dev)
-{
-	IRQ_CONNECT(CMSDK_APB_UART_2_IRQ,
-		    DT_ARM_CMSDK_UART_2_IRQ_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_2),
-		    0);
-	irq_enable(CMSDK_APB_UART_2_IRQ);
-}
-#else
-static void uart_cmsdk_apb_irq_config_func_2(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_2_IRQ_TX,
-		    DT_ARM_CMSDK_UART_2_IRQ_TX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_2),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_2_IRQ_TX);
-
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_2_IRQ_RX,
-		    DT_ARM_CMSDK_UART_2_IRQ_RX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_2),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_2_IRQ_RX);
-}
-#endif
-#endif
-
-#endif /* DT_ARM_CMSDK_UART_2 */
-
-#ifdef DT_ARM_CMSDK_UART_3
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-static void uart_cmsdk_apb_irq_config_func_3(struct device *dev);
-#endif
-
-static const struct uart_device_config uart_cmsdk_apb_dev_cfg_3 = {
-	.base = (u8_t *)DT_ARM_CMSDK_UART_3_BASE_ADDRESS,
-	.sys_clk_freq = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC,
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-	.irq_config_func = uart_cmsdk_apb_irq_config_func_3,
-#endif
-};
-
-static struct uart_cmsdk_apb_dev_data uart_cmsdk_apb_dev_data_3 = {
-	.baud_rate = DT_ARM_CMSDK_UART_3_CURRENT_SPEED,
-	.uart_cc_as = {.bus = CMSDK_APB, .state = SOC_ACTIVE,
-		       .device = DT_ARM_CMSDK_UART_3_BASE_ADDRESS,},
-	.uart_cc_ss = {.bus = CMSDK_APB, .state = SOC_SLEEP,
-		       .device = DT_ARM_CMSDK_UART_3_BASE_ADDRESS,},
-	.uart_cc_dss = {.bus = CMSDK_APB, .state = SOC_DEEPSLEEP,
-			.device = DT_ARM_CMSDK_UART_3_BASE_ADDRESS,},
-};
-
-DEVICE_AND_API_INIT(uart_cmsdk_apb_3,
-		    DT_ARM_CMSDK_UART_3_LABEL,
-		    &uart_cmsdk_apb_init,
-		    &uart_cmsdk_apb_dev_data_3,
-		    &uart_cmsdk_apb_dev_cfg_3, PRE_KERNEL_1,
-		    CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-		    &uart_cmsdk_apb_driver_api);
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-#ifdef CMSDK_APB_UART_3_IRQ
-static void uart_cmsdk_apb_irq_config_func_3(struct device *dev)
-{
-	IRQ_CONNECT(CMSDK_APB_UART_3_IRQ,
-		    DT_ARM_CMSDK_UART_3_IRQ_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_3),
-		    0);
-	irq_enable(CMSDK_APB_UART_3_IRQ);
-}
-#else
-static void uart_cmsdk_apb_irq_config_func_3(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_3_IRQ_TX,
-		    DT_ARM_CMSDK_UART_3_IRQ_TX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_3),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_3_IRQ_TX);
-
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_3_IRQ_RX,
-		    DT_ARM_CMSDK_UART_3_IRQ_RX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_3),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_3_IRQ_RX);
-}
-#endif
-#endif
-
-#endif /* DT_ARM_CMSDK_UART_3 */
-
-#ifdef DT_ARM_CMSDK_UART_4
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-static void uart_cmsdk_apb_irq_config_func_4(struct device *dev);
-#endif
-
-static const struct uart_device_config uart_cmsdk_apb_dev_cfg_4 = {
-	.base = (u8_t *)DT_ARM_CMSDK_UART_4_BASE_ADDRESS,
-	.sys_clk_freq = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC,
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-	.irq_config_func = uart_cmsdk_apb_irq_config_func_4,
-#endif
-};
-
-static struct uart_cmsdk_apb_dev_data uart_cmsdk_apb_dev_data_4 = {
-	.baud_rate = DT_ARM_CMSDK_UART_4_CURRENT_SPEED,
-	.uart_cc_as = {.bus = CMSDK_APB, .state = SOC_ACTIVE,
-		       .device = DT_ARM_CMSDK_UART_4_BASE_ADDRESS,},
-	.uart_cc_ss = {.bus = CMSDK_APB, .state = SOC_SLEEP,
-		       .device = DT_ARM_CMSDK_UART_4_BASE_ADDRESS,},
-	.uart_cc_dss = {.bus = CMSDK_APB, .state = SOC_DEEPSLEEP,
-			.device = DT_ARM_CMSDK_UART_4_BASE_ADDRESS,},
-};
-
-DEVICE_AND_API_INIT(uart_cmsdk_apb_4,
-		    DT_ARM_CMSDK_UART_4_LABEL,
-		    &uart_cmsdk_apb_init,
-		    &uart_cmsdk_apb_dev_data_4,
-		    &uart_cmsdk_apb_dev_cfg_4, PRE_KERNEL_1,
-		    CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-		    &uart_cmsdk_apb_driver_api);
-
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
-#ifdef CMSDK_APB_UART_4_IRQ
-static void uart_cmsdk_apb_irq_config_func_4(struct device *dev)
-{
-	IRQ_CONNECT(CMSDK_APB_UART_4_IRQ,
-		    DT_ARM_CMSDK_UART_4_IRQ_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_4),
-		    0);
-	irq_enable(CMSDK_APB_UART_4_IRQ);
-}
-#else
-static void uart_cmsdk_apb_irq_config_func_4(struct device *dev)
-{
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_4_IRQ_TX,
-		    DT_ARM_CMSDK_UART_4_IRQ_TX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_4),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_4_IRQ_TX);
-
-	IRQ_CONNECT(DT_ARM_CMSDK_UART_4_IRQ_RX,
-		    DT_ARM_CMSDK_UART_4_IRQ_RX_PRIORITY,
-		    uart_cmsdk_apb_isr,
-		    DEVICE_GET(uart_cmsdk_apb_4),
-		    0);
-	irq_enable(DT_ARM_CMSDK_UART_4_IRQ_RX);
-}
-#endif
-#endif
-
-#endif /* DT_ARM_CMSDK_UART_4 */
+DT_INST_FOREACH_STATUS_OKAY(CMSDK_UART_INIT)

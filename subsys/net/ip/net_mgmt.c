@@ -4,130 +4,165 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_mgmt, CONFIG_NET_MGMT_EVENT_LOG_LEVEL);
 
-#include <kernel.h>
-#include <toolchain.h>
-#include <linker/sections.h>
+#include <zephyr/kernel.h>
+#include <zephyr/toolchain.h>
+#include <zephyr/linker/sections.h>
 
-#include <misc/util.h>
-#include <misc/slist.h>
-#include <net/net_mgmt.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/sys/slist.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/debug/stack.h>
 
 #include "net_private.h"
 
 struct mgmt_event_entry {
-	u32_t event;
-	struct net_if *iface;
-
-#ifdef CONFIG_NET_MGMT_EVENT_INFO
-	u8_t info[NET_EVENT_INFO_MAX_SIZE];
+#if defined(CONFIG_NET_MGMT_EVENT_INFO)
+#if defined(CONFIG_NET_MGMT_EVENT_QUEUE)
+	uint8_t info[NET_EVENT_INFO_MAX_SIZE];
+#else
+	const void *info;
+#endif /* CONFIG_NET_MGMT_EVENT_QUEUE */
 	size_t info_length;
 #endif /* CONFIG_NET_MGMT_EVENT_INFO */
+	uint64_t event;
+	struct net_if *iface;
 };
+
+BUILD_ASSERT((sizeof(struct mgmt_event_entry) % sizeof(uint32_t)) == 0,
+	     "The structure must be a multiple of sizeof(uint32_t)");
 
 struct mgmt_event_wait {
 	struct k_sem sync_call;
 	struct net_if *iface;
 };
 
-static K_SEM_DEFINE(network_event, 0, UINT_MAX);
-static K_SEM_DEFINE(net_mgmt_lock, 1, 1);
+static K_MUTEX_DEFINE(net_mgmt_callback_lock);
 
-NET_STACK_DEFINE(MGMT, mgmt_stack, CONFIG_NET_MGMT_EVENT_STACK_SIZE,
-		 CONFIG_NET_MGMT_EVENT_STACK_SIZE);
-static struct k_thread mgmt_thread_data;
-static struct mgmt_event_entry events[CONFIG_NET_MGMT_EVENT_QUEUE_SIZE];
-static u32_t global_event_mask;
-static sys_slist_t event_callbacks;
-static s16_t in_event;
-static s16_t out_event;
+/* Thread running callbacks, written with net_mgmt_callback_lock held */
+static atomic_ptr_t callback_thread;
 
-static inline void mgmt_push_event(u32_t mgmt_event, struct net_if *iface,
-				   void *info, size_t length)
+#if defined(CONFIG_NET_MGMT_EVENT_THREAD)
+K_KERNEL_STACK_DEFINE(mgmt_stack, CONFIG_NET_MGMT_EVENT_STACK_SIZE);
+
+static struct k_work_q mgmt_work_q_obj;
+#endif
+
+static uint64_t global_event_mask;
+static sys_slist_t event_callbacks = SYS_SLIST_STATIC_INIT(&event_callbacks);
+
+/* Forward declaration for the actual caller */
+static void mgmt_run_callbacks(const struct mgmt_event_entry * const mgmt_event);
+
+#if defined(CONFIG_NET_MGMT_EVENT_QUEUE)
+
+static K_MUTEX_DEFINE(net_mgmt_event_lock);
+/* event structure used to prevent increasing the stack usage on the caller thread */
+static struct mgmt_event_entry new_event;
+K_MSGQ_DEFINE_STATIC_TYPE(event_msgq, struct mgmt_event_entry, CONFIG_NET_MGMT_EVENT_QUEUE_SIZE);
+
+static struct k_work_q *mgmt_work_q = COND_CODE_1(CONFIG_NET_MGMT_EVENT_SYSTEM_WORKQUEUE,
+	(&k_sys_work_q), (&mgmt_work_q_obj));
+
+static void mgmt_event_work_handler(struct k_work *work);
+static K_WORK_DEFINE(mgmt_work, mgmt_event_work_handler);
+
+/* Event whose callbacks are running. */
+static bool mgmt_current_event_valid;
+static uint64_t mgmt_current_event;
+
+static inline void mgmt_push_event(uint64_t mgmt_event, struct net_if *iface,
+				   const void *info, size_t length)
 {
-	s16_t i_idx;
-
 #ifndef CONFIG_NET_MGMT_EVENT_INFO
 	ARG_UNUSED(info);
 	ARG_UNUSED(length);
 #endif /* CONFIG_NET_MGMT_EVENT_INFO */
 
-	k_sem_take(&net_mgmt_lock, K_FOREVER);
+	(void)k_mutex_lock(&net_mgmt_event_lock, K_FOREVER);
 
-	i_idx = in_event + 1;
-	if (i_idx == CONFIG_NET_MGMT_EVENT_QUEUE_SIZE) {
-		i_idx = 0;
-	}
+	memset(&new_event, 0, sizeof(struct mgmt_event_entry));
 
 #ifdef CONFIG_NET_MGMT_EVENT_INFO
 	if (info && length) {
 		if (length <= NET_EVENT_INFO_MAX_SIZE) {
-			memcpy(events[i_idx].info, info, length);
-			events[i_idx].info_length = length;
+			memcpy(new_event.info, info, length);
+			new_event.info_length = length;
 		} else {
-			NET_ERR("Event info length %zu > max size %zu",
-				length, NET_EVENT_INFO_MAX_SIZE);
-			k_sem_give(&net_mgmt_lock);
+			NET_ERR("Event 0x%" PRIx64 " info length %zu > max size %zu",
+				mgmt_event, length, NET_EVENT_INFO_MAX_SIZE);
+			(void)k_mutex_unlock(&net_mgmt_event_lock);
 
 			return;
 		}
-	} else {
-		events[i_idx].info_length = 0;
 	}
 #endif /* CONFIG_NET_MGMT_EVENT_INFO */
 
-	events[i_idx].event = mgmt_event;
-	events[i_idx].iface = iface;
+	new_event.event = mgmt_event;
+	new_event.iface = iface;
 
-	if (i_idx == out_event) {
-		u16_t o_idx = out_event + 1;
-
-		if (o_idx == CONFIG_NET_MGMT_EVENT_QUEUE_SIZE) {
-			o_idx = 0U;
-		}
-
-		if (events[o_idx].event) {
-			out_event = o_idx;
-		}
-	} else if (out_event < 0) {
-		out_event = i_idx;
+	if (k_msgq_put(&event_msgq, &new_event,
+		K_MSEC(CONFIG_NET_MGMT_EVENT_QUEUE_TIMEOUT)) != 0) {
+		NET_WARN("Failure to push event (0x%" PRIx64 "), "
+			 "handling (0x%" PRIx64 ", %s), "
+			 "try increasing the 'CONFIG_NET_MGMT_EVENT_QUEUE_SIZE' "
+			 "or 'CONFIG_NET_MGMT_EVENT_QUEUE_TIMEOUT' options.",
+			 mgmt_event,
+			 mgmt_current_event_valid ? mgmt_current_event : 0,
+			 mgmt_current_event_valid ? "valid" : "none");
 	}
 
-	in_event = i_idx;
+	(void)k_mutex_unlock(&net_mgmt_event_lock);
 
-	k_sem_give(&net_mgmt_lock);
+	k_work_submit_to_queue(mgmt_work_q, &mgmt_work);
 }
 
-static inline struct mgmt_event_entry *mgmt_pop_event(void)
+static void mgmt_event_work_handler(struct k_work *work)
 {
-	s16_t o_idx;
+	struct mgmt_event_entry mgmt_event;
 
-	if (out_event < 0 || !events[out_event].event) {
-		return NULL;
+	ARG_UNUSED(work);
+
+	while (k_msgq_get(&event_msgq, &mgmt_event, K_NO_WAIT) == 0) {
+		NET_DBG("Handling events, forwarding it relevantly");
+
+		mgmt_current_event = mgmt_event.event;
+		mgmt_current_event_valid = true;
+		mgmt_run_callbacks(&mgmt_event);
+		mgmt_current_event_valid = false;
+
+		/* forcefully give up our timeslot, to give time to the callback */
+		k_yield();
 	}
-
-	o_idx = out_event;
-	out_event++;
-
-	if (o_idx == in_event) {
-		in_event = -1;
-		out_event = -1;
-	} else if (out_event == CONFIG_NET_MGMT_EVENT_QUEUE_SIZE) {
-		out_event = 0;
-	}
-
-	return &events[o_idx];
 }
 
-static inline void mgmt_clean_event(struct mgmt_event_entry *mgmt_event)
+#else
+
+static inline void mgmt_push_event(uint64_t event, struct net_if *iface,
+				   const void *info, size_t length)
 {
-	mgmt_event->event = 0U;
-	mgmt_event->iface = NULL;
+#ifndef CONFIG_NET_MGMT_EVENT_INFO
+	ARG_UNUSED(info);
+	ARG_UNUSED(length);
+#endif /* CONFIG_NET_MGMT_EVENT_INFO */
+	const struct mgmt_event_entry mgmt_event = {
+#if defined(CONFIG_NET_MGMT_EVENT_INFO)
+		.info = info,
+		.info_length = length,
+#endif /* CONFIG_NET_MGMT_EVENT_INFO */
+		.event = event,
+		.iface = iface,
+	};
+
+	mgmt_run_callbacks(&mgmt_event);
 }
 
-static inline void mgmt_add_event_mask(u32_t event_mask)
+#endif /* CONFIG_NET_MGMT_EVENT_QUEUE */
+
+static inline void mgmt_add_event_mask(uint64_t event_mask)
 {
 	global_event_mask |= event_mask;
 }
@@ -138,12 +173,16 @@ static inline void mgmt_rebuild_global_event_mask(void)
 
 	global_event_mask = 0U;
 
+	STRUCT_SECTION_FOREACH(net_mgmt_event_static_handler, it) {
+		mgmt_add_event_mask(it->event_mask);
+	}
+
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&event_callbacks, cb, tmp, node) {
 		mgmt_add_event_mask(cb->event_mask);
 	}
 }
 
-static inline bool mgmt_is_event_handled(u32_t mgmt_event)
+static inline bool mgmt_is_event_handled(uint64_t mgmt_event)
 {
 	return (((NET_MGMT_GET_LAYER(mgmt_event) &
 		  NET_MGMT_GET_LAYER(global_event_mask)) ==
@@ -156,13 +195,14 @@ static inline bool mgmt_is_event_handled(u32_t mgmt_event)
 		 NET_MGMT_GET_COMMAND(mgmt_event)));
 }
 
-static inline void mgmt_run_callbacks(struct mgmt_event_entry *mgmt_event)
+static inline void mgmt_run_slist_callbacks(const struct mgmt_event_entry * const mgmt_event)
 {
 	sys_snode_t *prev = NULL;
 	struct net_mgmt_event_callback *cb, *tmp;
 
-	NET_DBG("Event layer %u code %u cmd %u",
-		NET_MGMT_GET_LAYER(mgmt_event->event),
+	/* Readable layer code is starting from 1, thus the increment */
+	NET_DBG("Event layer 0x%" PRIx64 " code 0x%" PRIx64 " cmd 0x%" PRIx64,
+		NET_MGMT_GET_LAYER(mgmt_event->event) + 1,
 		NET_MGMT_GET_LAYER_CODE(mgmt_event->event),
 		NET_MGMT_GET_COMMAND(mgmt_event->event));
 
@@ -181,8 +221,10 @@ static inline void mgmt_run_callbacks(struct mgmt_event_entry *mgmt_event)
 #ifdef CONFIG_NET_MGMT_EVENT_INFO
 		if (mgmt_event->info_length) {
 			cb->info = (void *)mgmt_event->info;
+			cb->info_length = mgmt_event->info_length;
 		} else {
 			cb->info = NULL;
+			cb->info_length = 0;
 		}
 #endif /* CONFIG_NET_MGMT_EVENT_INFO */
 
@@ -214,53 +256,77 @@ static inline void mgmt_run_callbacks(struct mgmt_event_entry *mgmt_event)
 	}
 
 #ifdef CONFIG_NET_DEBUG_MGMT_EVENT_STACK
-	net_analyze_stack("Net MGMT event stack",
-			  Z_THREAD_STACK_BUFFER(mgmt_stack),
-			  K_THREAD_STACK_SIZEOF(mgmt_stack));
+	log_stack_usage(mgmt_work_q->thread_id);
 #endif
 }
 
-static void mgmt_thread(void)
+static inline void mgmt_run_static_callbacks(const struct mgmt_event_entry * const mgmt_event)
 {
-	struct mgmt_event_entry *mgmt_event;
-
-	while (1) {
-		k_sem_take(&network_event, K_FOREVER);
-		k_sem_take(&net_mgmt_lock, K_FOREVER);
-
-		NET_DBG("Handling events, forwarding it relevantly");
-
-		mgmt_event = mgmt_pop_event();
-		if (!mgmt_event) {
-			/* System is over-loaded?
-			 * At this point we have most probably notified
-			 * more events than we could handle
-			 */
-			NET_DBG("Some event got probably lost (%u)",
-				k_sem_count_get(&network_event));
-
-			k_sem_init(&network_event, 0, UINT_MAX);
-			k_sem_give(&net_mgmt_lock);
-
+	STRUCT_SECTION_FOREACH(net_mgmt_event_static_handler, it) {
+		if (!(NET_MGMT_GET_LAYER(mgmt_event->event) ==
+		      NET_MGMT_GET_LAYER(it->event_mask)) ||
+		    !(NET_MGMT_GET_LAYER_CODE(mgmt_event->event) ==
+		      NET_MGMT_GET_LAYER_CODE(it->event_mask)) ||
+		    (NET_MGMT_GET_COMMAND(mgmt_event->event) &&
+		     NET_MGMT_GET_COMMAND(it->event_mask) &&
+		     !(NET_MGMT_GET_COMMAND(mgmt_event->event) &
+		       NET_MGMT_GET_COMMAND(it->event_mask)))) {
 			continue;
 		}
 
-		mgmt_run_callbacks(mgmt_event);
-
-		mgmt_clean_event(mgmt_event);
-
-		k_sem_give(&net_mgmt_lock);
-
-		k_yield();
+		it->handler(mgmt_event->event, mgmt_event->iface,
+#ifdef CONFIG_NET_MGMT_EVENT_INFO
+			    (void *)mgmt_event->info, mgmt_event->info_length,
+#else
+			    NULL, 0U,
+#endif
+			    it->user_data);
 	}
 }
 
+static void mgmt_run_callbacks(const struct mgmt_event_entry * const mgmt_event)
+{
+	atomic_ptr_val_t prev;
+
+	/* take the lock to prevent changes to the callback structure during use */
+	(void)k_mutex_lock(&net_mgmt_callback_lock, K_FOREVER);
+
+	/* Direct delivery can nest when a callback notifies another event */
+	prev = atomic_ptr_set(&callback_thread, k_current_get());
+
+	mgmt_run_static_callbacks(mgmt_event);
+	mgmt_run_slist_callbacks(mgmt_event);
+
+	(void)atomic_ptr_set(&callback_thread, prev);
+	(void)k_mutex_unlock(&net_mgmt_callback_lock);
+}
+
+bool net_mgmt_is_event_context(void)
+{
+	k_tid_t self = k_current_get();
+
+	/* Read without the lock: only the current thread can set it to itself */
+	if (atomic_ptr_get(&callback_thread) == self) {
+		return true;
+	}
+
+#if defined(CONFIG_NET_MGMT_EVENT_QUEUE)
+	/* Any work item on the queue that delivers events, also outside callbacks */
+	if (k_work_queue_thread_get(mgmt_work_q) == self) {
+		return true;
+	}
+#endif
+
+	return false;
+}
+
 static int mgmt_event_wait_call(struct net_if *iface,
-				u32_t mgmt_event_mask,
-				u32_t *raised_event,
+				uint64_t mgmt_event_mask,
+				uint64_t *raised_event,
 				struct net_if **event_iface,
 				const void **info,
-				int timeout)
+				size_t *info_length,
+				k_timeout_t timeout)
 {
 	struct mgmt_event_wait sync_data = {
 		.sync_call = Z_SEM_INITIALIZER(sync_data.sync_call, 0, 1),
@@ -275,30 +341,37 @@ static int mgmt_event_wait_call(struct net_if *iface,
 		sync_data.iface = iface;
 	}
 
-	NET_DBG("Synchronous event 0x%08x wait %p", sync.event_mask, &sync);
+	NET_DBG("Synchronous event 0x%" PRIx64 " wait %p", sync.event_mask, &sync);
 
 	net_mgmt_add_event_callback(&sync);
 
 	ret = k_sem_take(sync.sync_call, timeout);
-	if (ret == -EAGAIN) {
-		ret = -ETIMEDOUT;
-	} else {
-		if (!ret) {
-			if (raised_event) {
-				*raised_event = sync.raised_event;
-			}
+	if (ret < 0) {
+		if (ret == -EAGAIN) {
+			ret = -ETIMEDOUT;
+		}
 
-			if (event_iface) {
-				*event_iface = sync_data.iface;
-			}
+		net_mgmt_del_event_callback(&sync);
+		return ret;
+	}
+
+	if (raised_event) {
+		*raised_event = sync.raised_event;
+	}
+
+	if (event_iface) {
+		*event_iface = sync_data.iface;
+	}
 
 #ifdef CONFIG_NET_MGMT_EVENT_INFO
-			if (info) {
-				*info = sync.info;
-			}
-#endif /* CONFIG_NET_MGMT_EVENT_INFO */
+	if (info) {
+		*info = sync.info;
+
+		if (info_length) {
+			*info_length = sync.info_length;
 		}
 	}
+#endif /* CONFIG_NET_MGMT_EVENT_INFO */
 
 	return ret;
 }
@@ -307,83 +380,97 @@ void net_mgmt_add_event_callback(struct net_mgmt_event_callback *cb)
 {
 	NET_DBG("Adding event callback %p", cb);
 
-	k_sem_take(&net_mgmt_lock, K_FOREVER);
+	(void)k_mutex_lock(&net_mgmt_callback_lock, K_FOREVER);
+
+	/* Remove the callback if it already exists to avoid loop */
+	sys_slist_find_and_remove(&event_callbacks, &cb->node);
 
 	sys_slist_prepend(&event_callbacks, &cb->node);
 
 	mgmt_add_event_mask(cb->event_mask);
 
-	k_sem_give(&net_mgmt_lock);
+	(void)k_mutex_unlock(&net_mgmt_callback_lock);
 }
 
 void net_mgmt_del_event_callback(struct net_mgmt_event_callback *cb)
 {
 	NET_DBG("Deleting event callback %p", cb);
 
-	k_sem_take(&net_mgmt_lock, K_FOREVER);
+	(void)k_mutex_lock(&net_mgmt_callback_lock, K_FOREVER);
 
 	sys_slist_find_and_remove(&event_callbacks, &cb->node);
 
 	mgmt_rebuild_global_event_mask();
 
-	k_sem_give(&net_mgmt_lock);
+	(void)k_mutex_unlock(&net_mgmt_callback_lock);
 }
 
-void net_mgmt_event_notify_with_info(u32_t mgmt_event, struct net_if *iface,
-				     void *info, size_t length)
+void net_mgmt_event_notify_with_info(uint64_t mgmt_event, struct net_if *iface,
+				     const void *info, size_t length)
 {
 	if (mgmt_is_event_handled(mgmt_event)) {
-		NET_DBG("Notifying Event layer %u code %u type %u",
-			NET_MGMT_GET_LAYER(mgmt_event),
+		/* Readable layer code is starting from 1, thus the increment */
+		NET_DBG("Notifying Event layer 0x%" PRIx64 " code 0x%" PRIx64 " type 0x%" PRIx64,
+			NET_MGMT_GET_LAYER(mgmt_event) + 1,
 			NET_MGMT_GET_LAYER_CODE(mgmt_event),
 			NET_MGMT_GET_COMMAND(mgmt_event));
 
 		mgmt_push_event(mgmt_event, iface, info, length);
-		k_sem_give(&network_event);
 	}
 }
 
-int net_mgmt_event_wait(u32_t mgmt_event_mask,
-			u32_t *raised_event,
+int net_mgmt_event_wait(uint64_t mgmt_event_mask,
+			uint64_t *raised_event,
 			struct net_if **iface,
 			const void **info,
-			int timeout)
+			size_t *info_length,
+			k_timeout_t timeout)
 {
 	return mgmt_event_wait_call(NULL, mgmt_event_mask,
-				    raised_event, iface, info, timeout);
+				    raised_event, iface, info, info_length,
+				    timeout);
 }
 
 int net_mgmt_event_wait_on_iface(struct net_if *iface,
-				 u32_t mgmt_event_mask,
-				 u32_t *raised_event,
+				 uint64_t mgmt_event_mask,
+				 uint64_t *raised_event,
 				 const void **info,
-				 int timeout)
+				 size_t *info_length,
+				 k_timeout_t timeout)
 {
 	NET_ASSERT(NET_MGMT_ON_IFACE(mgmt_event_mask));
 	NET_ASSERT(iface);
 
 	return mgmt_event_wait_call(iface, mgmt_event_mask,
-				    raised_event, NULL, info, timeout);
+				    raised_event, NULL, info, info_length,
+				    timeout);
 }
 
 void net_mgmt_event_init(void)
 {
-	sys_slist_init(&event_callbacks);
-	global_event_mask = 0U;
+	mgmt_rebuild_global_event_mask();
 
-	in_event = -1;
-	out_event = -1;
+#if defined(CONFIG_NET_MGMT_EVENT_THREAD)
+#if defined(CONFIG_NET_MGMT_THREAD_PRIO_CUSTOM)
+#define THREAD_PRIORITY CONFIG_NET_MGMT_THREAD_PRIORITY
+#elif defined(CONFIG_NET_TC_THREAD_COOPERATIVE)
+/* Lowest priority cooperative thread */
+#define THREAD_PRIORITY K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1)
+#else
+#define THREAD_PRIORITY K_PRIO_PREEMPT(CONFIG_NUM_PREEMPT_PRIORITIES - 1)
+#endif
+	struct k_work_queue_config q_cfg = {
+		.name = "net_mgmt",
+		.no_yield = false,
+	};
 
-	(void)memset(events, 0, CONFIG_NET_MGMT_EVENT_QUEUE_SIZE *
-			sizeof(struct mgmt_event_entry));
-
-	k_thread_create(&mgmt_thread_data, mgmt_stack,
-			K_THREAD_STACK_SIZEOF(mgmt_stack),
-			(k_thread_entry_t)mgmt_thread, NULL, NULL, NULL,
-			K_PRIO_COOP(CONFIG_NET_MGMT_EVENT_THREAD_PRIO), 0, 0);
-	k_thread_name_set(&mgmt_thread_data, "net_mgmt");
+	k_work_queue_init(&mgmt_work_q_obj);
+	k_work_queue_start(&mgmt_work_q_obj, mgmt_stack,
+			   K_KERNEL_STACK_SIZEOF(mgmt_stack),
+			   THREAD_PRIORITY, &q_cfg);
 
 	NET_DBG("Net MGMT initialized: queue of %u entries, stack size of %u",
 		CONFIG_NET_MGMT_EVENT_QUEUE_SIZE,
 		CONFIG_NET_MGMT_EVENT_STACK_SIZE);
+#endif /* CONFIG_NET_MGMT_EVENT_THREAD */
 }

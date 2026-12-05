@@ -8,47 +8,46 @@
 #define ZEPHYR_DRIVERS_GPIO_GPIO_DW_H_
 
 #include <zephyr/types.h>
-#include <gpio.h>
-#include "gpio_dw_registers.h"
+#include <zephyr/device.h>
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/reset.h>
 
-#ifdef CONFIG_PCI
-#include <pci/pci.h>
-#include <pci/pci_mgr.h>
-#endif /* CONFIG_PCI */
+#include "gpio_dw_registers.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef void (*gpio_config_irq_t)(struct device *port);
+#define GPIO_DW_PINCTRL_ENABLED DT_ANY_INST_HAS_PROP_STATUS_OKAY(pinctrl_0)
+
+typedef void (*gpio_config_irq_t)(const struct device *port);
 
 struct gpio_dw_config {
-	u32_t bits;
-	u32_t irq_num; /* set to 0 if GPIO port cannot interrupt */
+	/* gpio_driver_config needs to be first */
+	struct gpio_driver_config common;
+	DEVICE_MMIO_NAMED_ROM(gpio_mmio);
+	uint32_t ngpios;
+	uint32_t irq_num; /* set to 0 if GPIO port cannot interrupt */
 	gpio_config_irq_t config_func;
-
-#ifdef CONFIG_GPIO_DW_SHARED_IRQ
-	char *shared_irq_dev_name;
-#endif /* CONFIG_GPIO_DW_SHARED_IRQ */
-
-#ifdef CONFIG_GPIO_DW_CLOCK_GATE
-	void *clock_data;
+#if GPIO_DW_PINCTRL_ENABLED
+	const struct pinctrl_dev_config *pcfg;
+#endif
+#if DT_ANY_INST_HAS_PROP_STATUS_OKAY(resets)
+	const struct reset_dt_spec reset;
+#endif
+#if DT_ANY_INST_HAS_PROP_STATUS_OKAY(clocks)
+	/* debounce clock, NULL if the instance has none */
+	const struct device *db_clk_dev;
+	clock_control_subsys_t db_clk_id;
 #endif
 };
 
 struct gpio_dw_runtime {
-	u32_t base_addr;
-#ifdef CONFIG_PCI
-	struct pci_dev_info  pci_dev;
-#endif /* CONFIG_PCI */
-
-#ifdef CONFIG_GPIO_DW_CLOCK_GATE
-	struct device *clock;
-#endif
+	/* gpio_driver_data needs to be first */
+	struct gpio_driver_data common;
+	DEVICE_MMIO_NAMED_RAM(gpio_mmio);
 	sys_slist_t callbacks;
-#ifdef CONFIG_DEVICE_POWER_MANAGEMENT
-	u32_t device_power_state;
-#endif
 };
 
 #ifdef __cplusplus

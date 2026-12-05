@@ -15,12 +15,17 @@ extern "C" {
 
 #define TCTL_EN		(1 << 1)
 #define RCTL_EN		(1 << 1)
+#define RCTL_BAM	(1 << 15) /* Broadcast Accept Mode */
 
 #define ICR_TXDW	     (1) /* Transmit Descriptor Written Back */
 #define ICR_TXQE	(1 << 1) /* Transmit Queue Empty */
+#define ICR_RXDMT0	(1 << 4) /* Receive Descriptor Minimum Threshold */
 #define ICR_RXO		(1 << 6) /* Receiver Overrun */
+#define ICR_RXT0	(1 << 7) /* Receiver Timer */
 
+#define IMS_RXDMT0	(1 << 4) /* Receive Descriptor Minimum Threshold */
 #define IMS_RXO		(1 << 6) /* Receiver FIFO Overrun */
+#define IMS_RXT0	(1 << 7) /* Receiver Timer */
 
 #define RCTL_MPE	(1 << 4) /* Multicast Promiscuous Enabled */
 
@@ -32,9 +37,12 @@ extern "C" {
 
 #define ETH_ALEN 6	/* TODO: Add a global reusable definition in OS */
 
+#define RDMTS_OFFSET 8
+
 enum e1000_reg_t {
 	CTRL	= 0x0000,	/* Device Control */
 	ICR	= 0x00C0,	/* Interrupt Cause Read */
+	ITR	= 0x00C4,	/* Interrupt Throttling Rate */
 	ICS	= 0x00C8,	/* Interrupt Cause Set */
 	IMS	= 0x00D0,	/* Interrupt Mask Set */
 	RCTL	= 0x0100,	/* Receive Control */
@@ -55,46 +63,67 @@ enum e1000_reg_t {
 
 /* Legacy TX Descriptor */
 struct e1000_tx {
-	u64_t addr;
-	u16_t len;
-	u8_t  cso;
-	u8_t  cmd;
-	u8_t  sta;
-	u8_t  css;
-	u16_t special;
+	uint64_t addr;
+	uint16_t len;
+	uint8_t  cso;
+	uint8_t  cmd;
+	uint8_t  sta;
+	uint8_t  css;
+	uint16_t special;
 };
 
 /* Legacy RX Descriptor */
 struct e1000_rx {
-	u64_t addr;
-	u16_t len;
-	u16_t csum;
-	u8_t  sta;
-	u8_t  err;
-	u16_t special;
+	uint64_t addr;
+	uint16_t len;
+	uint16_t csum;
+	uint8_t  sta;
+	uint8_t  err;
+	uint16_t special;
 };
 
 struct e1000_dev {
-	volatile struct e1000_tx tx __aligned(16);
-	volatile struct e1000_rx rx __aligned(16);
-	struct pci_dev_info pci;
+	volatile struct e1000_tx tx[CONFIG_ETH_E1000_TX_QUEUE_SIZE] __aligned(16);
+	volatile struct e1000_rx rx[CONFIG_ETH_E1000_RX_QUEUE_SIZE] __aligned(16);
+	mm_reg_t address;
+
+	uint32_t next_rx_desc;
+	uint32_t next_tx_desc;
+
+	/* BDF & DID/VID */
+	struct pcie_dev *pcie;
+
+	/* If VLAN is enabled, there can be multiple VLAN interfaces related to
+	 * this physical device. In that case, this iface pointer value is not
+	 * really used for anything.
+	 */
 	struct net_if *iface;
-	u8_t mac[ETH_ALEN];
-	u8_t txb[NET_ETH_MTU];
-	u8_t rxb[NET_ETH_MTU];
+	uint8_t mac[ETH_ALEN];
+	uint8_t txb[CONFIG_ETH_E1000_TX_QUEUE_SIZE][NET_ETH_MAX_FRAME_SIZE];
+	uint8_t rxb[CONFIG_ETH_E1000_RX_QUEUE_SIZE][NET_ETH_MAX_FRAME_SIZE];
+#if defined(CONFIG_ETH_E1000_PTP_CLOCK)
+	const struct device *ptp_clock;
+#endif
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+	struct net_stats_eth stats;
+#endif
+};
+
+struct e1000_config {
+	void (*config_func)(const struct e1000_dev *dev);
 };
 
 static const char *e1000_reg_to_string(enum e1000_reg_t r)
 	__attribute__((unused));
 
 #define iow32(_dev, _reg, _val) do {					\
-	LOG_DBG("iow32 %s 0x%08x", e1000_reg_to_string(_reg), _val); 	\
-	sys_write32(_val, (_dev)->pci.addr + _reg);			\
-} while (0)
+	LOG_DBG("iow32 %s 0x%08x", e1000_reg_to_string(_reg), (_val)); 	\
+	sys_write32(_val, (_dev)->address + (_reg));			\
+} while (false)
 
 #define ior32(_dev, _reg)						\
 ({									\
-	u32_t val = sys_read32((_dev)->pci.addr + (_reg));		\
+	uint32_t val = sys_read32((_dev)->address + (_reg));		\
 	LOG_DBG("ior32 %s 0x%08x", e1000_reg_to_string(_reg), val); 	\
 	val;								\
 })

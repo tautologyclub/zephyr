@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(net_gptp, CONFIG_NET_GPTP_LOG_LEVEL);
 
-#include <ptp_clock.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/drivers/ptp_clock.h>
 
 #include "gptp_messages.h"
 #include "gptp_data_set.h"
@@ -40,6 +41,32 @@ static const char * const state2str(enum gptp_port_state state)
 
 	return "<unknown>";
 }
+
+static const char * const pa_info_state2str(enum gptp_pa_info_states state)
+{
+	switch (state) {
+	case GPTP_PA_INFO_DISABLED:
+		return "DISABLED";
+	case GPTP_PA_INFO_POST_DISABLED:
+		return "POST_DISABLED";
+	case GPTP_PA_INFO_AGED:
+		return "AGED";
+	case GPTP_PA_INFO_UPDATE:
+		return "UPDATE";
+	case GPTP_PA_INFO_CURRENT:
+		return "CURRENT";
+	case GPTP_PA_INFO_RECEIVE:
+		return "RECEIVE";
+	case GPTP_PA_INFO_SUPERIOR_MASTER_PORT:
+		return "SUPERIOR_MASTER_PORT";
+	case GPTP_PA_INFO_REPEATED_MASTER_PORT:
+		return "REPEATED_MASTER_PORT";
+	case GPTP_PA_INFO_INFERIOR_MASTER_OR_OTHER_PORT:
+		return "INFERIOR_MASTER_OR_OTHER_PORT";
+	}
+
+	return "<unknown>";
+}
 #endif
 
 #if CONFIG_NET_GPTP_LOG_LEVEL >= LOG_LEVEL_DBG
@@ -65,12 +92,39 @@ void gptp_change_port_state(int port, enum gptp_port_state state)
 	global_ds->selected_role[port] = state;
 };
 
+#if CONFIG_NET_GPTP_LOG_LEVEL >= LOG_LEVEL_DBG
+void gptp_change_pa_info_state_debug(
+	int port,
+	struct gptp_port_announce_information_state *pa_info_state,
+	enum gptp_pa_info_states state,
+	const char *caller,
+	int line)
+#else
+void gptp_change_pa_info_state(
+	int port,
+	struct gptp_port_announce_information_state *pa_info_state,
+	enum gptp_pa_info_states state)
+#endif
+{
+	if (pa_info_state->state == state) {
+		return;
+	}
+
+#if CONFIG_NET_GPTP_LOG_LEVEL >= LOG_LEVEL_DBG
+	NET_DBG("[%d] PA info state %s -> %s (%s():%d)", port,
+		pa_info_state2str(pa_info_state->state),
+		pa_info_state2str(state), caller, line);
+#endif
+
+	pa_info_state->state = state;
+}
+
 static void gptp_mi_half_sync_itv_timeout(struct k_timer *timer)
 {
 	struct gptp_pss_send_state *state;
 	int port;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		state = &GPTP_PORT_STATE(port)->pss_send;
 		if (&state->half_sync_itv_timer == timer) {
 			if (!state->half_sync_itv_timer_expired) {
@@ -90,7 +144,7 @@ static void gptp_mi_rcv_sync_receipt_timeout(struct k_timer *timer)
 	struct gptp_pss_rcv_state *state;
 	int port;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		state = &GPTP_PORT_STATE(port)->pss_rcv;
 		if (&state->rcv_sync_receipt_timeout_timer == timer) {
 			state->rcv_sync_receipt_timeout_timer_expired = true;
@@ -105,7 +159,7 @@ static void gptp_mi_send_sync_receipt_timeout(struct k_timer *timer)
 	struct gptp_pss_send_state *state;
 	int port;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		state = &GPTP_PORT_STATE(port)->pss_send;
 		if (&state->send_sync_receipt_timeout_timer == timer) {
 			state->send_sync_receipt_timeout_timer_expired = true;
@@ -185,7 +239,7 @@ static void announce_timer_handler(struct k_timer *timer)
 	int port;
 	struct gptp_port_announce_information_state *state;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		state = &GPTP_PORT_STATE(port)->pa_info;
 		if (&state->ann_rcpt_expiry_timer == timer) {
 			state->ann_expired = true;
@@ -205,7 +259,7 @@ static void gptp_mi_init_port_announce_info_sm(int port)
 		     announce_timer_handler, NULL);
 
 	state->ann_expired = false;
-	state->state = GPTP_PA_INFO_DISABLED;
+	gptp_change_pa_info_state(port, state, GPTP_PA_INFO_DISABLED);
 }
 
 static void gptp_mi_init_bmca_data(int port)
@@ -230,7 +284,7 @@ static void announce_periodic_timer_handler(struct k_timer *timer)
 	int port;
 	struct gptp_port_announce_transmit_state *state;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		state = &GPTP_PORT_STATE(port)->pa_transmit;
 		if (&state->ann_send_periodic_timer == timer) {
 			state->ann_trigger = true;
@@ -277,10 +331,11 @@ void gptp_mi_init_state_machine(void)
 	gptp_mi_init_clock_master_sync_rcv_sm();
 }
 
-u64_t gptp_get_current_time_nanosecond(int port)
+uint64_t gptp_get_current_time_nanosecond(int port)
 {
-	struct device *clk;
+	const struct device *clk;
 
+	/* This utility is also used when the default precision-clock update is disabled. */
 	clk = net_eth_get_ptp_clock(GPTP_PORT_IFACE(port));
 	if (clk) {
 		struct net_ptp_time tm = {};
@@ -301,14 +356,14 @@ use_uptime:
 	return k_uptime_get() * 1000000;
 }
 
-u64_t gptp_get_current_master_time_nanosecond(void)
+uint64_t gptp_get_current_master_time_nanosecond(void)
 {
 	int port;
 	enum gptp_port_state *port_role;
 
 	port_role = GPTP_GLOBAL_DS()->selected_role;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		if (port_role[port] == GPTP_PORT_MASTER) {
 			return gptp_get_current_time_nanosecond(port);
 		}
@@ -352,11 +407,13 @@ static void gptp_mi_pss_rcv_compute(int port)
 static void start_rcv_sync_timer(struct gptp_port_ds *port_ds,
 				 struct gptp_pss_rcv_state *state)
 {
-	s32_t duration;
+	k_timeout_t duration;
 
-	duration = port_ds->sync_receipt_timeout_time_itv;
+	duration = K_MSEC(port_ds->sync_receipt_timeout_time_itv /
+			  (NSEC_PER_USEC * USEC_PER_MSEC));
 
-	k_timer_start(&state->rcv_sync_receipt_timeout_timer, duration, 0);
+	k_timer_start(&state->rcv_sync_receipt_timeout_timer, duration,
+		      K_NO_WAIT);
 }
 
 static void gptp_mi_pss_rcv_state_machine(int port)
@@ -380,7 +437,7 @@ static void gptp_mi_pss_rcv_state_machine(int port)
 		k_timer_stop(&state->rcv_sync_receipt_timeout_timer);
 		state->rcv_sync_receipt_timeout_timer_expired = false;
 
-		/* Fallthrough. */
+		__fallthrough;
 	case GPTP_PSS_RCV_RECEIVED_SYNC:
 		if (state->rcvd_md_sync) {
 			state->rcvd_md_sync = false;
@@ -408,10 +465,8 @@ static void gptp_mi_pss_store_last_pss(int port)
 	struct gptp_pss_send_state *state;
 	struct gptp_mi_port_sync_sync *pss_ptr;
 	struct gptp_md_sync_info *sync_info;
-	struct gptp_port_ds *port_ds;
 
 	state = &GPTP_PORT_STATE(port)->pss_send;
-	port_ds = GPTP_PORT_DS(port);
 	pss_ptr = state->pss_sync_ptr;
 	sync_info = &pss_ptr->sync_info;
 
@@ -434,11 +489,9 @@ static void gptp_mi_pss_send_md_sync_send(int port)
 {
 	struct gptp_pss_send_state *state;
 	struct gptp_mi_port_sync_sync *pss_ptr;
-	struct gptp_port_ds *port_ds;
 	struct gptp_sync_send_state *sync_send;
 
 	state = &GPTP_PORT_STATE(port)->pss_send;
-	port_ds = GPTP_PORT_DS(port);
 	pss_ptr = state->pss_sync_ptr;
 	sync_send = &GPTP_PORT_STATE(port)->sync_send;
 
@@ -454,7 +507,7 @@ static void gptp_mi_pss_send_state_machine(int port)
 	struct gptp_pss_send_state *state;
 	struct gptp_port_ds *port_ds;
 	struct gptp_global_ds *global_ds;
-	s32_t duration;
+	k_timeout_t duration;
 
 	global_ds = GPTP_GLOBAL_DS();
 	state = &GPTP_PORT_STATE(port)->pss_send;
@@ -486,7 +539,7 @@ static void gptp_mi_pss_send_state_machine(int port)
 			break;
 		}
 
-		/* Fallthrough. */
+		__fallthrough;
 	case GPTP_PSS_SEND_SEND_MD_SYNC:
 		if (state->rcvd_pss_sync) {
 			gptp_mi_pss_store_last_pss(port);
@@ -502,15 +555,25 @@ static void gptp_mi_pss_send_state_machine(int port)
 		state->send_sync_receipt_timeout_timer_expired = false;
 
 		/* Convert ns to ms. */
-		duration = gptp_uscaled_ns_to_timer_ms(
-						&port_ds->half_sync_itv);
+		duration = K_MSEC(gptp_uscaled_ns_to_timer_ms(
+					  &port_ds->half_sync_itv));
 
 		/* Start 0.5 * syncInterval timeout timer. */
-		k_timer_start(&state->half_sync_itv_timer, duration, 0);
+		k_timer_start(&state->half_sync_itv_timer, duration,
+			      K_NO_WAIT);
+
+		/* sourcePortIdentity is set to the portIdentity of this
+		 * PTP Port (see ch. 10.2.12.2.1 and ch 8.5.2).
+		 */
+		memcpy(&state->pss_sync_ptr->sync_info.src_port_id.clk_id,
+			GPTP_DEFAULT_DS()->clk_id,
+			GPTP_CLOCK_ID_LEN);
+		state->pss_sync_ptr->sync_info.src_port_id.port_number = port;
+
 
 		gptp_mi_pss_send_md_sync_send(port);
 
-		/* Fallthrough. */
+		__fallthrough;
 	case GPTP_PSS_SEND_SET_SYNC_RECEIPT_TIMEOUT:
 		/* Test conditions have been slightly rearranged compared to
 		 * their definitions in the standard in order not to test
@@ -544,11 +607,12 @@ static void gptp_mi_pss_send_state_machine(int port)
 			k_timer_stop(&state->send_sync_receipt_timeout_timer);
 			state->send_sync_receipt_timeout_timer_expired = false;
 
-			duration = port_ds->sync_receipt_timeout_time_itv /
-				(NSEC_PER_USEC * USEC_PER_MSEC);
+			duration =
+				K_MSEC(port_ds->sync_receipt_timeout_time_itv /
+				       (NSEC_PER_USEC * USEC_PER_MSEC));
 
 			k_timer_start(&state->send_sync_receipt_timeout_timer,
-				      duration, 0);
+				      duration, K_NO_WAIT);
 
 		} else if (state->send_sync_receipt_timeout_timer_expired) {
 			state->state = GPTP_PSS_SEND_SYNC_RECEIPT_TIMEOUT;
@@ -576,7 +640,12 @@ static void gptp_mi_site_ss_send_to_pss(void)
 
 	state = &GPTP_STATE()->site_ss;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
+		/* gptp_add_port() never registers more ports than the per-port
+		 * arrays can hold, so this only makes that bound explicit.
+		 */
+		NET_ASSERT(GPTP_PORT_INDEX(port) < CONFIG_NET_GPTP_NUM_PORTS);
+
 		pss_send = &GPTP_PORT_STATE(port)->pss_send;
 		pss_send->pss_sync_ptr = &state->pss_send;
 		pss_send->rcvd_pss_sync = true;
@@ -586,7 +655,7 @@ static void gptp_mi_site_ss_send_to_pss(void)
 static void gptp_mi_site_sync_sync_state_machine(void)
 {
 	bool gm_present;
-	u16_t local_port_number;
+	uint16_t local_port_number;
 	struct gptp_site_sync_sync_state *state;
 	struct gptp_clk_slave_sync_state *clk_ss;
 
@@ -640,7 +709,7 @@ static void gptp_mi_clk_slave_sync_compute(void)
 	struct gptp_global_ds *global_ds;
 	struct gptp_md_sync_info *pss;
 	struct gptp_port_ds *port_ds;
-	u64_t sync_receipt_time;
+	uint64_t sync_receipt_time;
 
 	state = &GPTP_STATE()->clk_slave_sync;
 	offset_state = &GPTP_STATE()->clk_master_sync_offset;
@@ -649,9 +718,9 @@ static void gptp_mi_clk_slave_sync_compute(void)
 
 	pss = &state->pss_rcv_ptr->sync_info;
 
-	sync_receipt_time = pss->rate_ratio;
+	sync_receipt_time = port_ds->neighbor_prop_delay;
+	sync_receipt_time *= pss->rate_ratio;
 	sync_receipt_time /= port_ds->neighbor_rate_ratio;
-	sync_receipt_time *= port_ds->neighbor_prop_delay;
 	sync_receipt_time += pss->follow_up_correction_field;
 	sync_receipt_time += port_ds->delay_asymmetry;
 
@@ -677,17 +746,101 @@ static void gptp_mi_clk_slave_sync_compute(void)
 }
 
 #if defined(CONFIG_NET_GPTP_USE_DEFAULT_CLOCK_UPDATE)
+IF_DISABLED(CONFIG_ZTEST, (static))
+int gptp_apply_clock_update(struct precision_pi *pi,
+			    const struct precision_clock *precision_clk,
+			    int64_t second_diff, int64_t nanosecond_diff)
+{
+	precision_time_t current_time;
+	precision_time_t phase;
+	precision_time_t target_time;
+	int ret;
+	unsigned int key;
+
+	if (second_diff > 0 && nanosecond_diff < 0) {
+		second_diff--;
+		nanosecond_diff = NSEC_PER_SEC + nanosecond_diff;
+	}
+
+	if (second_diff < 0 && nanosecond_diff > 0) {
+		second_diff++;
+		nanosecond_diff = -(int64_t)NSEC_PER_SEC + nanosecond_diff;
+	}
+
+	/* If time difference is too high, set the clock value.
+	 * Otherwise, adjust it.
+	 */
+	if (second_diff || (second_diff == 0 &&
+			    (nanosecond_diff < -50000000 ||
+			     nanosecond_diff > 50000000))) {
+		key = irq_lock();
+		ret = precision_clock_read(precision_clk, &current_time);
+		if (ret < 0) {
+			NET_WARN_RATELIMIT("Failed to read local clock (%d)", ret);
+			goto out;
+		}
+
+		if (second_diff > PRECISION_TIME_MAX / NSEC_PER_SEC ||
+		    second_diff < PRECISION_TIME_MIN / NSEC_PER_SEC) {
+			NET_WARN_RATELIMIT("gPTP clock correction is out of range");
+			ret = -ERANGE;
+			goto out;
+		}
+
+		phase = second_diff * NSEC_PER_SEC;
+		ret = precision_time_add(phase, nanosecond_diff, &phase);
+		if (ret < 0 || precision_time_add(current_time, phase, &target_time) < 0 ||
+		    target_time < 0) {
+			NET_DBG("Do not set local clock to an unrepresentable time");
+			ret = -ERANGE;
+			goto out;
+		}
+
+		if (IS_ENABLED(CONFIG_NET_GPTP_MONITOR_SYNC_STATUS)) {
+			NET_INFO("Set local clock %" PRIu64 ".%09u",
+				 (uint64_t)(target_time / NSEC_PER_SEC),
+				 (uint32_t)(target_time % NSEC_PER_SEC));
+		}
+		ret = precision_clock_set(precision_clk, target_time);
+		if (ret < 0) {
+			NET_WARN_RATELIMIT("Failed to set local clock (%d)", ret);
+		}
+
+out:
+		irq_unlock(key);
+	} else {
+		double ppb = precision_pi_update(pi, nanosecond_diff);
+		int64_t scaled_ppm;
+
+		ret = precision_clock_ppb_to_scaled_ppm(ppb, &scaled_ppm);
+		if (ret < 0) {
+			NET_WARN_RATELIMIT("gPTP PI output is out of range (ppb=%f)", ppb);
+			return ret;
+		}
+
+		ret = precision_clock_adjust_rate(precision_clk, scaled_ppm);
+		if (ret < 0) {
+			NET_WARN_RATELIMIT("Failed to adjust local clock rate (%d)", ret);
+		}
+
+		if (IS_ENABLED(CONFIG_NET_GPTP_MONITOR_SYNC_STATUS)) {
+			NET_INFO("sync offset %9"PRId64" ns, freq offset %f ppb",
+				 nanosecond_diff, ppb);
+		}
+	}
+
+	return ret;
+}
+
 static void gptp_update_local_port_clock(void)
 {
 	struct gptp_clk_slave_sync_state *state;
 	struct gptp_global_ds *global_ds;
 	struct gptp_port_ds *port_ds;
+	const struct precision_clock *precision_clk;
 	int port;
-	s64_t nanosecond_diff;
-	s64_t second_diff;
-	struct device *clk;
-	struct net_ptp_time tm;
-	int key;
+	int64_t nanosecond_diff;
+	int64_t second_diff;
 
 	state = &GPTP_STATE()->clk_slave_sync;
 	global_ds = GPTP_GLOBAL_DS();
@@ -696,8 +849,14 @@ static void gptp_update_local_port_clock(void)
 
 	port_ds = GPTP_PORT_DS(port);
 
-	/* Check if the last neighbor rate ratio can still be used */
-	if (!port_ds->neighbor_rate_ratio_valid) {
+	/* Check if the last neighbor rate ratio can still be used. A static
+	 * time receiver cannot require it: the upstream bridge may never
+	 * answer Pdelay requests, in which case the ratio keeps its initial
+	 * value of 1.0 and the clock is disciplined on every Sync and
+	 * Follow_Up pair instead of once per Pdelay measurement.
+	 */
+	if (!IS_ENABLED(CONFIG_NET_GPTP_STATIC_TIME_RECEIVER) &&
+	    !port_ds->neighbor_rate_ratio_valid) {
 		return;
 	}
 
@@ -709,62 +868,11 @@ static void gptp_update_local_port_clock(void)
 		(global_ds->sync_receipt_time.fract_nsecond / GPTP_POW2_16) -
 		(global_ds->sync_receipt_local_time % NSEC_PER_SEC);
 
-	clk = net_eth_get_ptp_clock(GPTP_PORT_IFACE(port));
-	if (!clk) {
-		return;
-	}
+	precision_clk = precision_clock_ptp_get(&gptp_clock.clocks[GPTP_PORT_INDEX(port)]);
 
-	if (second_diff > 0 && nanosecond_diff < 0) {
-		second_diff--;
-		nanosecond_diff = NSEC_PER_SEC + nanosecond_diff;
-	}
-
-	if (second_diff < 0 && nanosecond_diff > 0) {
-		second_diff++;
-		nanosecond_diff = -NSEC_PER_SEC + nanosecond_diff;
-	}
-
-	ptp_clock_rate_adjust(clk, port_ds->neighbor_rate_ratio);
-
-	/* If time difference is too high, set the clock value.
-	 * Otherwise, adjust it.
-	 */
-	if (second_diff || (second_diff == 0 &&
-			    (nanosecond_diff < -5000 ||
-			     nanosecond_diff > 5000))) {
-		bool underflow = false;
-
-		key = irq_lock();
-		ptp_clock_get(clk, &tm);
-
-		tm.second += second_diff;
-
-		if (nanosecond_diff < 0 &&
-		    tm.nanosecond < -nanosecond_diff) {
-			underflow = true;
-		}
-
-		tm.nanosecond += nanosecond_diff;
-
-		if (underflow) {
-			tm.second--;
-			tm.nanosecond += NSEC_PER_SEC;
-		} else if (tm.nanosecond >= NSEC_PER_SEC) {
-			tm.second++;
-			tm.nanosecond -= NSEC_PER_SEC;
-		}
-
-		ptp_clock_set(clk, &tm);
-		irq_unlock(key);
-	} else {
-		if (nanosecond_diff < -200) {
-			nanosecond_diff = -200;
-		} else if (nanosecond_diff > 200) {
-			nanosecond_diff = 200;
-		}
-
-		ptp_clock_adjust(clk, nanosecond_diff);
-	}
+	/* Failures are logged by the helper and retried after the next synchronization update. */
+	(void)gptp_apply_clock_update(&gptp_clock.pi, precision_clk, second_diff,
+				      nanosecond_diff);
 }
 #endif /* CONFIG_NET_GPTP_USE_DEFAULT_CLOCK_UPDATE */
 
@@ -838,12 +946,13 @@ static void gptp_mi_clk_master_sync_offset_state_machine(void)
 	}
 }
 
-#if defined(CONFIG_NET_GPTP_GM_CAPABLE)
+#if defined(CONFIG_NET_GPTP_GM_CAPABLE) && \
+	!defined(CONFIG_NET_GPTP_STATIC_TIME_RECEIVER)
 static inline void gptp_mi_setup_sync_send_time(void)
 {
 	struct gptp_clk_master_sync_snd_state *state;
 	struct gptp_global_ds *global_ds;
-	u64_t time_helper;
+	uint64_t time_helper;
 
 	state = &GPTP_STATE()->clk_master_sync_send;
 	global_ds = GPTP_GLOBAL_DS();
@@ -866,7 +975,7 @@ static void gptp_mi_set_ps_sync_cmss(void)
 	struct gptp_clk_master_sync_snd_state *state;
 	struct gptp_global_ds *global_ds;
 	struct gptp_md_sync_info *sync_info;
-	u64_t current_time;
+	uint64_t current_time;
 
 	global_ds = GPTP_GLOBAL_DS();
 	state = &GPTP_STATE()->clk_master_sync_send;
@@ -880,12 +989,17 @@ static void gptp_mi_set_ps_sync_cmss(void)
 	sync_info->precise_orig_ts.second = current_time / NSEC_PER_SEC;
 	sync_info->precise_orig_ts.nanosecond = current_time % NSEC_PER_SEC;
 
-	/* TODO calculate correction field properly, rate_ratio is also set to
-	 * zero instead of being copied from global_ds as it affects the final
-	 * value of FUP correction field.
+	/* TODO calculate rate ratio and correction field properly.
+	 * Whenever time aware system is the grand master clock, we currently
+	 * make the following shortcuts:
+	 * - assuming that clock source is the local clock,
+	 *   rate_ratio is set to 1.0 instead of being copied from global_ds.
+	 * - considering that precise origin timestamp is directly inherited
+	 *   from sync egress timestamp in gptp_md_follow_up_prepare(),
+	 *   follow_up_correction_field is set to 0.
 	 */
 	sync_info->follow_up_correction_field = 0;
-	sync_info->rate_ratio = 0;
+	sync_info->rate_ratio = 1.0;
 
 	memcpy(&sync_info->src_port_id.clk_id,
 	       GPTP_DEFAULT_DS()->clk_id,
@@ -915,7 +1029,7 @@ static inline void gptp_mi_tx_ps_sync_cmss(void)
 
 	state = &GPTP_STATE()->clk_master_sync_send;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		pss_send = &GPTP_PORT_STATE(port)->pss_send;
 		pss_send->pss_sync_ptr = &state->pss_snd;
 
@@ -926,11 +1040,9 @@ static inline void gptp_mi_tx_ps_sync_cmss(void)
 static void gptp_mi_clk_master_sync_snd_state_machine(void)
 {
 	struct gptp_clk_master_sync_snd_state *state;
-	struct gptp_global_ds *global_ds;
-	u64_t current_time;
+	uint64_t current_time;
 
 	state = &GPTP_STATE()->clk_master_sync_send;
-	global_ds = GPTP_GLOBAL_DS();
 
 	switch (state->state) {
 	case GPTP_CMS_SND_INITIALIZING:
@@ -1061,7 +1173,7 @@ static void gptp_mi_clk_master_sync_rcv_state_machine(void)
 
 #ifdef CONFIG_NET_GPTP_PROBE_CLOCK_SOURCE_ON_DEMAND
 	struct gptp_clk_src_time_invoke_params invoke_args = {};
-	u64_t cur = gptp_get_current_master_time_nanosecond();
+	uint64_t cur = gptp_get_current_master_time_nanosecond();
 
 	invoke_args.src_time.second = cur / NSEC_PER_SEC;
 	cur -= (invoke_args.src_time.second * NSEC_PER_SEC);
@@ -1125,24 +1237,24 @@ static void gptp_mi_clk_master_sync_rcv_state_machine(void)
 
 static void copy_path_trace(struct gptp_announce *announce)
 {
-	int len = ntohs(announce->tlv.len);
+	int len = net_ntohs(announce->tlv.len);
 	struct gptp_path_trace *sys_path_trace;
 
-	if (len > GPTP_MAX_PATHTRACE_SIZE) {
+	if (len > (GPTP_MAX_PATHTRACE_SIZE - 1) * GPTP_CLOCK_ID_LEN) {
 		NET_ERR("Too long path trace (%d vs %d)",
-			GPTP_MAX_PATHTRACE_SIZE, len);
+			GPTP_MAX_PATHTRACE_SIZE * GPTP_CLOCK_ID_LEN, len);
 		return;
 	}
 
 	sys_path_trace = &GPTP_GLOBAL_DS()->path_trace;
 
-	sys_path_trace->len = htons(len + GPTP_CLOCK_ID_LEN);
+	sys_path_trace->len = net_htons(len + GPTP_CLOCK_ID_LEN);
 
 	memcpy(sys_path_trace->path_sequence, announce->tlv.path_sequence,
 	       len);
 
 	/* Append local clockIdentity. */
-	memcpy((u8_t *)sys_path_trace->path_sequence + len,
+	memcpy((uint8_t *)sys_path_trace->path_sequence + len,
 	       GPTP_DEFAULT_DS()->clk_id, GPTP_CLOCK_ID_LEN);
 }
 
@@ -1151,7 +1263,7 @@ static bool gptp_mi_qualify_announce(int port, struct net_pkt *announce_msg)
 	struct gptp_announce *announce;
 	struct gptp_hdr *hdr;
 	int i;
-	u16_t len;
+	uint16_t len;
 
 	hdr = GPTP_HDR(announce_msg);
 	announce = GPTP_ANNOUNCE(announce_msg);
@@ -1161,16 +1273,29 @@ static bool gptp_mi_qualify_announce(int port, struct net_pkt *announce_msg)
 		return false;
 	}
 
-	len = ntohs(announce->steps_removed);
+	len = net_ntohs(announce->steps_removed);
 	if (len >= 255U) {
 		return false;
 	}
 
-	for (i = 0; i < len + 1; i++) {
-		if (memcmp(announce->tlv.path_sequence[i],
-			   GPTP_DEFAULT_DS()->clk_id,
-			   GPTP_CLOCK_ID_LEN) == 0) {
+	/* The path_sequence array in the announce TLV has (tlv.len /
+	 * GPTP_CLOCK_ID_LEN) entries. Iterating up to steps_removed+1
+	 * without validating against the TLV length reads past the data.
+	 */
+	{
+		uint16_t tlv_entries = net_ntohs(announce->tlv.len) / GPTP_CLOCK_ID_LEN;
+		uint16_t max_i = (uint16_t)(len + 1U);
+
+		if (max_i > tlv_entries) {
 			return false;
+		}
+
+		for (i = 0; i < max_i; i++) {
+			if (memcmp(announce->tlv.path_sequence[i],
+				   GPTP_DEFAULT_DS()->clk_id,
+				   GPTP_CLOCK_ID_LEN) == 0) {
+				return false;
+			}
 		}
 	}
 
@@ -1179,6 +1304,12 @@ static bool gptp_mi_qualify_announce(int port, struct net_pkt *announce_msg)
 	}
 
 	return true;
+}
+
+/* "portEnabled": the interface of the port is up and running. */
+static bool gptp_mi_port_enabled(int port)
+{
+	return net_if_is_up(GPTP_PORT_IFACE(port));
 }
 
 static void gptp_mi_port_announce_receive_state_machine(int port)
@@ -1191,7 +1322,8 @@ static void gptp_mi_port_announce_receive_state_machine(int port)
 	port_ds = GPTP_PORT_DS(port);
 	bmca_data = GPTP_PORT_BMCA_DATA(port);
 
-	if ((!port_ds->ptt_port_enabled) || (!port_ds->as_capable)) {
+	if (!gptp_mi_port_enabled(port) || (!port_ds->ptt_port_enabled) ||
+	    (!port_ds->as_capable)) {
 		state->state = GPTP_PA_RCV_DISCARD;
 	}
 
@@ -1208,8 +1340,8 @@ static void gptp_mi_port_announce_receive_state_machine(int port)
 		break;
 
 	case GPTP_PA_RCV_RECEIVE:
-		/* "portEnabled" is not checked: the interface is always up. */
 		if (state->rcvd_announce &&
+		    gptp_mi_port_enabled(port) &&
 		    port_ds->ptt_port_enabled &&
 		    port_ds->as_capable	&&
 		    !bmca_data->rcvd_msg) {
@@ -1237,10 +1369,8 @@ static enum gptp_received_info compare_priority_vectors(
 {
 	struct gptp_hdr *hdr;
 	struct gptp_announce *announce;
-	struct gptp_port_bmca_data *bmca_data;
 	int rsi_cmp, spi_cmp, port_cmp;
 
-	bmca_data = GPTP_PORT_BMCA_DATA(port);
 	hdr = GPTP_HDR(pkt);
 	announce = GPTP_ANNOUNCE(pkt);
 
@@ -1248,7 +1378,7 @@ static enum gptp_received_info compare_priority_vectors(
 	rsi_cmp = memcmp(&announce->root_system_id,
 			 &vector->root_system_id,
 			 sizeof(struct gptp_root_system_identity) +
-			 sizeof(u16_t));
+			 sizeof(uint16_t));
 	if (rsi_cmp < 0) {
 		/* Better rootSystemIdentity. */
 		return GPTP_RCVD_INFO_SUPERIOR_MASTER_INFO;
@@ -1258,7 +1388,7 @@ static enum gptp_received_info compare_priority_vectors(
 	spi_cmp = memcmp(&hdr->port_id, &vector->src_port_id,
 			 sizeof(struct gptp_port_identity));
 
-	port_cmp = (int)port - ntohs(vector->port_number);
+	port_cmp = (int)port - net_ntohs(vector->port_number);
 
 	if (spi_cmp == 0) {
 		if (rsi_cmp == 0) {
@@ -1319,7 +1449,7 @@ static void record_other_announce_info(int port)
 	 */
 	bmca_data->ann_flags.octets[1] = hdr->flags.octets[1];
 
-	bmca_data->ann_current_utc_offset = ntohs(announce->cur_utc_offset);
+	bmca_data->ann_current_utc_offset = net_ntohs(announce->cur_utc_offset);
 	bmca_data->ann_time_source = announce->time_source;
 }
 
@@ -1333,12 +1463,13 @@ static void copy_priority_vector(struct gptp_priority_vector *vector,
 	announce = GPTP_ANNOUNCE(pkt);
 
 	memcpy(&vector->root_system_id, &announce->root_system_id,
-	       sizeof(struct gptp_root_system_identity) + sizeof(u16_t));
+	       sizeof(struct gptp_root_system_identity) + sizeof(uint16_t));
 
 	memcpy(&vector->src_port_id, &hdr->port_id,
 	       sizeof(struct gptp_port_identity));
 
-	vector->port_number = htons(port);
+	vector->steps_removed = announce->steps_removed;
+	vector->port_number = net_htons(port);
 }
 
 static void gptp_mi_port_announce_information_state_machine(int port)
@@ -1356,9 +1487,10 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 	port_ds = GPTP_PORT_DS(port);
 	global_ds = GPTP_GLOBAL_DS();
 
-	if ((!port_ds->ptt_port_enabled || !port_ds->as_capable) &&
+	if ((!gptp_mi_port_enabled(port) || !port_ds->ptt_port_enabled ||
+	     !port_ds->as_capable) &&
 	    (bmca_data->info_is != GPTP_INFO_IS_DISABLED)) {
-		state->state = GPTP_PA_INFO_DISABLED;
+		gptp_change_pa_info_state(port, state, GPTP_PA_INFO_DISABLED);
 	}
 
 	switch (state->state) {
@@ -1367,16 +1499,20 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 		bmca_data->info_is = GPTP_INFO_IS_DISABLED;
 		SET_RESELECT(global_ds, port);
 		CLEAR_SELECTED(global_ds, port);
-		state->state = GPTP_PA_INFO_POST_DISABLED;
+		gptp_change_pa_info_state(port, state,
+					  GPTP_PA_INFO_POST_DISABLED);
 		k_timer_stop(&state->ann_rcpt_expiry_timer);
 		state->ann_expired = true;
-		/* Fallthrough. */
+		__fallthrough;
 
 	case GPTP_PA_INFO_POST_DISABLED:
-		if (port_ds->ptt_port_enabled && port_ds->as_capable) {
-			state->state = GPTP_PA_INFO_AGED;
+		if (gptp_mi_port_enabled(port) && port_ds->ptt_port_enabled &&
+		    port_ds->as_capable) {
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_AGED);
 		} else if (bmca_data->rcvd_msg) {
-			state->state = GPTP_PA_INFO_DISABLED;
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_DISABLED);
 		}
 
 		break;
@@ -1386,7 +1522,7 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 		CLEAR_SELECTED(global_ds, port);
 		SET_RESELECT(global_ds, port);
 		/* Transition will be actually tested in UPDATE state. */
-		state->state = GPTP_PA_INFO_UPDATE;
+		gptp_change_pa_info_state(port, state, GPTP_PA_INFO_UPDATE);
 		break;
 
 	case GPTP_PA_INFO_UPDATE:
@@ -1400,7 +1536,8 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 			bmca_data->updt_info = false;
 			bmca_data->info_is = GPTP_INFO_IS_MINE;
 			bmca_data->new_info = true;
-			state->state = GPTP_PA_INFO_CURRENT;
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_CURRENT);
 		}
 
 		break;
@@ -1408,16 +1545,19 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 	case GPTP_PA_INFO_CURRENT:
 		pss_rcv = &GPTP_PORT_STATE(port)->pss_rcv;
 		if (IS_SELECTED(global_ds, port) && bmca_data->updt_info) {
-			state->state = GPTP_PA_INFO_UPDATE;
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_UPDATE);
 		} else if (bmca_data->rcvd_msg && !bmca_data->updt_info) {
-			state->state = GPTP_PA_INFO_RECEIVE;
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_RECEIVE);
 		} else if ((bmca_data->info_is == GPTP_INFO_IS_RECEIVED) &&
 			   !bmca_data->updt_info &&
 			   !bmca_data->rcvd_msg &&
 			   (state->ann_expired ||
 			    (global_ds->gm_present &&
 			   pss_rcv->rcv_sync_receipt_timeout_timer_expired))) {
-			state->state = GPTP_PA_INFO_AGED;
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_AGED);
 		}
 
 		break;
@@ -1425,16 +1565,18 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 	case GPTP_PA_INFO_RECEIVE:
 		switch (rcv_info(port)) {
 		case GPTP_RCVD_INFO_SUPERIOR_MASTER_INFO:
-			state->state = GPTP_PA_INFO_SUPERIOR_MASTER_PORT;
+			gptp_change_pa_info_state(port, state,
+				GPTP_PA_INFO_SUPERIOR_MASTER_PORT);
 			break;
 		case GPTP_RCVD_INFO_REPEATED_MASTER_INFO:
-			state->state = GPTP_PA_INFO_REPEATED_MASTER_PORT;
+			gptp_change_pa_info_state(port, state,
+				GPTP_PA_INFO_REPEATED_MASTER_PORT);
 			break;
 		case GPTP_RCVD_INFO_INFERIOR_MASTER_INFO:
-			/* Fallthrough. */
+			__fallthrough;
 		case GPTP_RCVD_INFO_OTHER_INFO:
-			state->state =
-				GPTP_PA_INFO_INFERIOR_MASTER_OR_OTHER_PORT;
+			gptp_change_pa_info_state(port, state,
+				GPTP_PA_INFO_INFERIOR_MASTER_OR_OTHER_PORT);
 			break;
 		}
 
@@ -1443,13 +1585,14 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 	case GPTP_PA_INFO_SUPERIOR_MASTER_PORT:
 		/* We copy directly the content of the message to the port
 		 * priority vector without using an intermediate
-		 * messagePrioriry structure.
+		 * messagePriority structure.
 		 */
 
 		if (!bmca_data->rcvd_announce_ptr) {
 			/* Shouldn't be reached. Checked for safety reason. */
 			bmca_data->rcvd_msg = false;
-			state->state = GPTP_PA_INFO_CURRENT;
+			gptp_change_pa_info_state(port, state,
+						  GPTP_PA_INFO_CURRENT);
 			break;
 		}
 
@@ -1457,7 +1600,7 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 				     bmca_data->rcvd_announce_ptr, port);
 
 		announce = GPTP_ANNOUNCE(bmca_data->rcvd_announce_ptr);
-		bmca_data->port_steps_removed = ntohs(announce->steps_removed);
+		bmca_data->port_steps_removed = net_ntohs(announce->steps_removed);
 		record_other_announce_info(port);
 		hdr = GPTP_HDR(bmca_data->rcvd_announce_ptr);
 		gptp_set_time_itv(&bmca_data->ann_rcpt_timeout_time_interval,
@@ -1466,16 +1609,16 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 		bmca_data->info_is = GPTP_INFO_IS_RECEIVED;
 		CLEAR_SELECTED(global_ds, port);
 		SET_RESELECT(global_ds, port);
-		/* Fallthrough. */
+		__fallthrough;
 
 	case GPTP_PA_INFO_REPEATED_MASTER_PORT:
 		k_timer_stop(&state->ann_rcpt_expiry_timer);
 		state->ann_expired = false;
 		k_timer_start(&state->ann_rcpt_expiry_timer,
-			      gptp_uscaled_ns_to_timer_ms(
-				   &bmca_data->ann_rcpt_timeout_time_interval),
-			      0);
-		/* Fallthrough. */
+			      K_MSEC(gptp_uscaled_ns_to_timer_ms(
+				  &bmca_data->ann_rcpt_timeout_time_interval)),
+			      K_NO_WAIT);
+		__fallthrough;
 
 	case GPTP_PA_INFO_INFERIOR_MASTER_OR_OTHER_PORT:
 		if (bmca_data->rcvd_announce_ptr != NULL) {
@@ -1484,7 +1627,7 @@ static void gptp_mi_port_announce_information_state_machine(int port)
 		}
 
 		bmca_data->rcvd_msg = false;
-		state->state = GPTP_PA_INFO_CURRENT;
+		gptp_change_pa_info_state(port, state, GPTP_PA_INFO_CURRENT);
 		break;
 	}
 }
@@ -1497,7 +1640,7 @@ static void gptp_updt_role_disabled_tree(void)
 	global_ds = GPTP_GLOBAL_DS();
 
 	/* Set all elements of the selectedRole array to DisabledPort. */
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		gptp_change_port_state(port, GPTP_PORT_DISABLED);
 	}
 
@@ -1506,7 +1649,7 @@ static void gptp_updt_role_disabled_tree(void)
 		     sizeof(struct gptp_priority_vector));
 
 	/* Set pathTrace array to contain the single element thisClock. */
-	global_ds->path_trace.len = htons(GPTP_CLOCK_ID_LEN);
+	global_ds->path_trace.len = net_htons(GPTP_CLOCK_ID_LEN);
 	memcpy(global_ds->path_trace.path_sequence, GPTP_DEFAULT_DS()->clk_id,
 	       GPTP_CLOCK_ID_LEN);
 }
@@ -1541,7 +1684,7 @@ static int compute_best_vector(void)
 	gm_prio->root_system_id.clk_quality.clock_accuracy =
 		default_ds->clk_quality.clock_accuracy;
 	gm_prio->root_system_id.clk_quality.offset_scaled_log_var =
-		htons(default_ds->clk_quality.offset_scaled_log_var);
+		net_htons(default_ds->clk_quality.offset_scaled_log_var);
 
 	memcpy(gm_prio->src_port_id.clk_id, default_ds->clk_id,
 	       GPTP_CLOCK_ID_LEN);
@@ -1550,7 +1693,7 @@ static int compute_best_vector(void)
 
 	best_vector = gm_prio;
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		challenger = &GPTP_PORT_BMCA_DATA(port)->port_priority;
 		pa_info_state = &GPTP_PORT_STATE(port)->pa_info;
 		pss_rcv = &GPTP_PORT_STATE(port)->pss_rcv;
@@ -1578,8 +1721,8 @@ static int compute_best_vector(void)
 				continue;
 			}
 
-			tmp = (int)challenger->steps_removed -
-				((int)ntohs(best_vector->steps_removed) + 1);
+			tmp = (int)(challenger->steps_removed + 1) -
+				(int)net_ntohs(best_vector->steps_removed);
 			if (tmp < 0) {
 				best_vector = challenger;
 				best_port = port;
@@ -1597,8 +1740,8 @@ static int compute_best_vector(void)
 				continue;
 			}
 
-			if (ntohs(challenger->port_number) <
-			    ntohs(best_vector->port_number)) {
+			if (net_ntohs(challenger->port_number) <
+			    net_ntohs(best_vector->port_number)) {
 				best_vector = challenger;
 				best_port = port;
 			}
@@ -1616,16 +1759,22 @@ static int compute_best_vector(void)
 	}
 
 	if (best_port != 0) {
-		memcpy(&global_ds->gm_priority.root_system_id,
-		       &best_vector->root_system_id,
-		       sizeof(struct gptp_root_system_identity));
+		if (&global_ds->gm_priority.root_system_id !=
+		    &best_vector->root_system_id) {
+			memcpy(&global_ds->gm_priority.root_system_id,
+			       &best_vector->root_system_id,
+			       sizeof(struct gptp_root_system_identity));
+		}
 
 		global_ds->gm_priority.steps_removed =
-			htons(ntohs(best_vector->steps_removed) + 1);
+			net_ntohs(best_vector->steps_removed) + 1;
 
-		memcpy(&global_ds->gm_priority.src_port_id,
-		       &best_vector->src_port_id,
-		       sizeof(struct gptp_port_identity));
+		if (&global_ds->gm_priority.src_port_id !=
+		    &best_vector->src_port_id) {
+			memcpy(&global_ds->gm_priority.src_port_id,
+			       &best_vector->src_port_id,
+			       sizeof(struct gptp_port_identity));
+		}
 
 		global_ds->gm_priority.port_number = best_vector->port_number;
 	}
@@ -1646,18 +1795,19 @@ static void update_bmca(int port,
 		memcpy(&bmca_data->master_priority, gm_prio,
 		       sizeof(struct gptp_priority_vector));
 
-		bmca_data->master_priority.port_number = htons(port);
+		bmca_data->master_priority.port_number = net_htons(port);
 		bmca_data->master_priority.src_port_id.port_number =
-			htons(port);
+			net_htons(port);
 	} else {
 		memcpy(&bmca_data->master_priority.root_system_id,
 		       &gm_prio->root_system_id,
 		       sizeof(struct gptp_root_system_identity));
 		memcpy(bmca_data->master_priority.src_port_id.clk_id,
 		       default_ds->clk_id, GPTP_CLOCK_ID_LEN);
-		bmca_data->master_priority.port_number = htons(port);
+		bmca_data->master_priority.port_number = net_htons(port);
 		bmca_data->master_priority.src_port_id.port_number =
-			htons(port);
+			net_htons(port);
+		bmca_data->master_priority.steps_removed = gm_prio->steps_removed;
 	}
 
 	switch (bmca_data->info_is) {
@@ -1761,10 +1911,10 @@ static void gptp_updt_roles_tree(void)
 			global_ds->sys_current_utc_offset;
 		global_ds->time_source = bmca_data->ann_time_source;
 		global_ds->master_steps_removed =
-			htons(ntohs(bmca_data->message_steps_removed) + 1);
+			net_htons(net_ntohs(bmca_data->message_steps_removed) + 1);
 	}
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		update_bmca(port, best_port, global_ds, default_ds, gm_prio);
 	}
 
@@ -1774,21 +1924,21 @@ static void gptp_updt_roles_tree(void)
 		false : true;
 
 	/* Assign the port role for port 0. */
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		if (global_ds->selected_role[port] == GPTP_PORT_SLAVE) {
 			gptp_change_port_state(0, GPTP_PORT_PASSIVE);
 			break;
 		}
 	}
 
-	if (port == GPTP_PORT_END) {
+	if (port > GPTP_PORT_END) {
 		gptp_change_port_state(0, GPTP_PORT_SLAVE);
 	}
 
 	/* If current system is the Grand Master, set pathTrace array. */
 	if (memcmp(default_ds->clk_id, gm_prio->root_system_id.grand_master_id,
 		   GPTP_CLOCK_ID_LEN) == 0) {
-		global_ds->path_trace.len = htons(GPTP_CLOCK_ID_LEN);
+		global_ds->path_trace.len = net_htons(GPTP_CLOCK_ID_LEN);
 		memcpy(global_ds->path_trace.path_sequence,
 		       default_ds->clk_id, GPTP_CLOCK_ID_LEN);
 	}
@@ -1800,9 +1950,42 @@ static void gptp_set_selected_tree(void)
 	GPTP_GLOBAL_DS()->selected_array = ~0;
 }
 
+#if defined(CONFIG_NET_GPTP_STATIC_TIME_RECEIVER)
+static void gptp_mi_port_role_static_time_receiver(void)
+{
+	int port;
+
+	/* Static port roles, no BMCA: every port is a time receiver. The
+	 * grandmaster is whichever time-aware system originates the Sync
+	 * stream received on the port, even though it never sends an
+	 * Announce.
+	 */
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
+		gptp_change_port_state(port, GPTP_PORT_SLAVE);
+	}
+
+	/* Port 0 carries the role of the time-aware system itself, which
+	 * is passive on a system that is synchronized through one of its
+	 * ports.
+	 */
+	gptp_change_port_state(0, GPTP_PORT_PASSIVE);
+
+	/* SiteSyncSync forwards a received PortSyncSync to ClockSlaveSync
+	 * only while a grandmaster is present. The grandmaster is static
+	 * here, it just never announces itself.
+	 */
+	GPTP_GLOBAL_DS()->gm_present = true;
+}
+#endif
+
 static void gptp_mi_port_role_selection_state_machine(void)
 {
 	struct gptp_port_role_selection_state *state;
+
+#if defined(CONFIG_NET_GPTP_STATIC_TIME_RECEIVER)
+	gptp_mi_port_role_static_time_receiver();
+	return;
+#endif
 
 	state = &GPTP_STATE()->pr_sel;
 
@@ -1813,7 +1996,7 @@ static void gptp_mi_port_role_selection_state_machine(void)
 
 		/* Be sure to enter the "if" statement immediately after. */
 		GPTP_GLOBAL_DS()->reselect_array = ~0;
-		/* Fallthrough. */
+		__fallthrough;
 
 	case GPTP_PR_SELECTION_ROLE_SELECTION:
 		if (GPTP_GLOBAL_DS()->reselect_array != 0) {
@@ -1858,18 +2041,18 @@ static void gptp_mi_port_announce_transmit_state_machine(int port)
 	switch (state->state) {
 	case GPTP_PA_TRANSMIT_INIT:
 		bmca_data->new_info = true;
-		/* Fallthrough. */
+		__fallthrough;
 
 	case GPTP_PA_TRANSMIT_IDLE:
 		k_timer_stop(&state->ann_send_periodic_timer);
 		state->ann_trigger = false;
 		k_timer_start(&state->ann_send_periodic_timer,
-			      gptp_uscaled_ns_to_timer_ms(
-				      &bmca_data->announce_interval),
-			      0);
+			      K_MSEC(gptp_uscaled_ns_to_timer_ms(
+					     &bmca_data->announce_interval)),
+			      K_NO_WAIT);
 
 		state->state = GPTP_PA_TRANSMIT_POST_IDLE;
-		/* Fallthrough. */
+		__fallthrough;
 
 	case GPTP_PA_TRANSMIT_POST_IDLE:
 		if (IS_SELECTED(global_ds, port) &&
@@ -1910,6 +2093,27 @@ void gptp_mi_port_sync_state_machines(int port)
 
 void gptp_mi_port_bmca_state_machines(int port)
 {
+#if defined(CONFIG_NET_GPTP_STATIC_TIME_RECEIVER)
+	struct gptp_port_announce_receive_state *pa_rcv;
+	struct gptp_port_bmca_data *bmca_data;
+
+	pa_rcv = &GPTP_PORT_STATE(port)->pa_rcv;
+	bmca_data = GPTP_PORT_BMCA_DATA(port);
+
+	/* Static port roles, no BMCA: a received Announce is dropped
+	 * without qualification and no Announce is ever transmitted.
+	 */
+	pa_rcv->rcvd_announce = false;
+	bmca_data->rcvd_msg = false;
+
+	if (bmca_data->rcvd_announce_ptr != NULL) {
+		net_pkt_unref(bmca_data->rcvd_announce_ptr);
+		bmca_data->rcvd_announce_ptr = NULL;
+	}
+
+	return;
+#endif
+
 	gptp_mi_port_announce_receive_state_machine(port);
 	gptp_mi_port_announce_information_state_machine(port);
 	gptp_mi_port_announce_transmit_state_machine(port);
@@ -1921,8 +2125,24 @@ void gptp_mi_state_machines(void)
 	gptp_mi_clk_slave_sync_state_machine();
 	gptp_mi_port_role_selection_state_machine();
 	gptp_mi_clk_master_sync_offset_state_machine();
-#if defined(CONFIG_NET_GPTP_GM_CAPABLE)
-	gptp_mi_clk_master_sync_snd_state_machine();
+#if defined(CONFIG_NET_GPTP_GM_CAPABLE) && \
+	!defined(CONFIG_NET_GPTP_STATIC_TIME_RECEIVER)
+	/*
+	 * Only call ClockMasterSyncSend state machine in case a Grand Master clock
+	 * is present and is this time aware system.
+	 * This check is not described by IEEE802.1AS. Instead, according to
+	 * 10.2.9.3, the SiteSyncSync state machine shall not take into account
+	 * information from ClockMasterSyncSend in case this time aware system is
+	 * not grand-master capable. Current implementation of ClockMasterSyncSend
+	 * state machine send sync indication to the PortSync entities, instead of
+	 * sending it to the SiteSyncSync entity. And the SiteSyncSync state machine
+	 * does not make sanity check.
+	 */
+	if (memcmp(GPTP_GLOBAL_DS()->gm_priority.root_system_id.grand_master_id,
+			   GPTP_DEFAULT_DS()->clk_id, GPTP_CLOCK_ID_LEN) == 0 &&
+			   GPTP_GLOBAL_DS()->gm_present) {
+		gptp_mi_clk_master_sync_snd_state_machine();
+	}
 #endif
 	gptp_mi_clk_master_sync_rcv_state_machine();
 }

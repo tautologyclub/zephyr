@@ -6,13 +6,13 @@
 
 /**
  * @file
- * @brief IEEE 802.15.4 Private Management
+ * @brief IEEE 802.15.4 Net Management Private API
  */
 
 #ifndef __IEEE802154_MGMT_PRIV_H__
 #define __IEEE802154_MGMT_PRIV_H__
 
-#include "ieee802154_frame.h"
+#include <zephyr/net/ieee802154_frame.h>
 
 #ifdef CONFIG_NET_MGMT
 
@@ -27,13 +27,25 @@ static inline void ieee802154_mgmt_init(struct net_if *iface)
 {
 	struct ieee802154_context *ctx = net_if_l2_data(iface);
 
-	k_sem_init(&ctx->res_lock, 1, 1);
+	k_sem_init(&ctx->scan_ctx_lock, 1, 1);
 }
 
+/**
+ * Handles the given Beacon frame.
+ *
+ * @retval NET_CONTINUE if successful.
+ * @retval NET_DROP error while parsing the beacon
+ */
 enum net_verdict ieee802154_handle_beacon(struct net_if *iface,
 					  struct ieee802154_mpdu *mpdu,
-					  u8_t lqi);
+					  uint8_t lqi);
 
+/**
+ * Executes the given MAC command.
+ *
+ * @retval NET_CONTINUE if successful.
+ * @retval NET_DROP error while parsing the mac command
+ */
 enum net_verdict ieee802154_handle_mac_command(struct net_if *iface,
 					       struct ieee802154_mpdu *mpdu);
 

@@ -1,37 +1,32 @@
-# Kconfig - Atmel SAM USART configuration options
-#
+# Atmel SAM USART configuration options
+
 # Copyright (c) 2016 Piotr Mienkowski
 # SPDX-License-Identifier: Apache-2.0
-#
 
-menuconfig USART_SAM
+config USART_SAM
 	bool "Atmel SAM MCU family USART driver"
-	depends on SOC_FAMILY_SAM
+	default y
+	depends on DT_HAS_ATMEL_SAM_USART_ENABLED
+	select PINCTRL
 	select SERIAL_HAS_DRIVER
 	select SERIAL_SUPPORT_INTERRUPT
+	select SERIAL_SUPPORT_ASYNC if USART_SAM_HAS_PDC
+	select MFD if SOC_SERIES_SAMA7G5
 	help
 	  This option enables the USARTx driver for Atmel SAM MCUs.
 
-# ---------- Port 0 ----------
-
-config USART_SAM_PORT_0
-	bool "Enable USART0"
+config USART_SAM_HAS_PDC
+	def_bool SOC_SERIES_SAM3X || SOC_SERIES_SAM4E || SOC_SERIES_SAM4S
 	depends on USART_SAM
 	help
-	  Enable USART0 at boot
+	  The USART has a Peripheral DMA Controller (PDC) channel, used to implement the
+	  asynchronous API.
 
-# ---------- Port 1 ----------
-
-config USART_SAM_PORT_1
-	bool "Enable USART1"
-	depends on USART_SAM
+config USART_SAM_ASYNC_TX_CACHE_SIZE
+	int "Asynchronous TX cache size"
+	default 8
+	range 1 $(UINT16_MAX)
+	depends on USART_SAM_HAS_PDC && UART_ASYNC_API
 	help
-	  Enable USART1 at boot
-
-# ---------- Port 2 ----------
-
-config USART_SAM_PORT_2
-	bool "Enable USART2"
-	depends on USART_SAM
-	help
-	  Enable USART2 at boot
+	  The PDC can't read the internal flash. A TX buffer outside the SRAM is sent in chunks
+	  through a cache of this size.

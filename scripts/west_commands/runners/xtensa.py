@@ -6,14 +6,11 @@
 
 from os import path
 
-from runners.core import ZephyrBinaryRunner, RunnerCaps
+from runners.core import RunnerCaps, ZephyrBinaryRunner
 
 
 class XtensaBinaryRunner(ZephyrBinaryRunner):
     '''Runner front-end for xt-gdb.'''
-
-    def __init__(self, cfg):
-        super(XtensaBinaryRunner, self).__init__(cfg)
 
     @classmethod
     def name(cls):
@@ -29,12 +26,12 @@ class XtensaBinaryRunner(ZephyrBinaryRunner):
                             help='path to XTensa tools')
 
     @classmethod
-    def create(cls, cfg, args):
+    def do_create(cls, cfg, args):
         # Override any GDB with the one provided by the XTensa tools.
         cfg.gdb = path.join(args.xcc_tools, 'bin', 'xt-gdb')
         return XtensaBinaryRunner(cfg)
 
     def do_run(self, command, **kwargs):
         gdb_cmd = [self.cfg.gdb, self.cfg.elf_file]
-
-        self.check_call(gdb_cmd)
+        self.require(gdb_cmd[0])
+        self.check_call_ignore_sigint(gdb_cmd)

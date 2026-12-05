@@ -1,6 +1,6 @@
 /*
- * Copyright (c) 2017 Linaro Limited
- *
+ * SPDX-FileCopyrightText: Copyright (c) 2017 Linaro Limited
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,38 +9,44 @@
 
 #include <zephyr/types.h>
 
-#define LI_MASK   0xC0
-#define VN_MASK   0x38
-#define MODE_MASK 0x07
-
-#define LI_SHIFT   6
-#define VN_SHIFT   3
-#define MODE_SHIFT 0
-
-#define LVM_GET_LI(x)    ((x & LI_MASK) >> LI_SHIFT)
-#define LVM_GET_VN(x)    ((x & VN_MASK) >> VN_SHIFT)
-#define LVM_GET_MODE(x)  ((x & MODE_MASK) >> MODE_SHIFT)
-
-#define LVM_SET_LI(x, v)   (x = x | (v << LI_SHIFT))
-#define LVM_SET_VN(x, v)   (x = x | (v << VN_SHIFT))
-#define LVM_SET_MODE(x, v) (x = x | (v << MODE_SHIFT))
+#define SNTP_PORT                         123UL
+#define SNTP_LI_MAX                       3U
+#define SNTP_VERSION_NUMBER               3U
+#define SNTP_VERSION_MAX                  4U
+#define SNTP_MODE_CLIENT                  3U
+#define SNTP_MODE_SERVER                  4U
+#define SNTP_LEAP_INDICATOR_NONE          0U
+#define SNTP_LEAP_INDICATOR_CLOCK_INVALID 3U
+#define SNTP_STRATUM_KOD                  0U  /* kiss-o'-death */
+#define SNTP_STRATUM_UNSYNC               16U /* not synchronized, RFC5905 ch. 7.3 */
+#define OFFSET_1970_JAN_1                 2208988800ULL
 
 struct sntp_pkt {
-	u8_t lvm;		/* li, vn, and mode in big endian fashion */
-	u8_t stratum;
-	u8_t poll;
-	u8_t precision;
-	u32_t root_delay;
-	u32_t root_dispersion;
-	u32_t ref_id;
-	u32_t ref_tm_s;
-	u32_t ref_tm_f;
-	u32_t orig_tm_s;	/* Originate timestamp seconds */
-	u32_t orig_tm_f;	/* Originate timsstamp seconds fraction */
-	u32_t rx_tm_s;		/* Receive timestamp seconds */
-	u32_t rx_tm_f;		/* Receive timestamp seconds fraction */
-	u32_t tx_tm_s;		/* Transimit timestamp seconds */
-	u32_t tx_tm_f;		/* Transimit timestamp seconds fraction */
+#if defined(CONFIG_LITTLE_ENDIAN)
+	uint8_t mode: 3;
+	uint8_t vn: 3;
+	uint8_t li: 2;
+#else
+	uint8_t li: 2;
+	uint8_t vn: 3;
+	uint8_t mode: 3;
+#endif /* CONFIG_LITTLE_ENDIAN */
+	uint8_t stratum;
+	uint8_t poll;
+	int8_t precision;
+	uint32_t root_delay;
+	uint32_t root_dispersion;
+	uint32_t ref_id;
+	uint32_t ref_tm_s;
+	uint32_t ref_tm_f;
+	uint32_t orig_tm_s; /* Originate timestamp seconds */
+	uint32_t orig_tm_f; /* Originate timestamp seconds fraction */
+	uint32_t rx_tm_s;   /* Receive timestamp seconds */
+	uint32_t rx_tm_f;   /* Receive timestamp seconds fraction */
+	uint32_t tx_tm_s;   /* Transmit timestamp seconds */
+	uint32_t tx_tm_f;   /* Transmit timestamp seconds fraction */
 } __packed;
+
+void sntp_pkt_dump(struct sntp_pkt *pkt);
 
 #endif

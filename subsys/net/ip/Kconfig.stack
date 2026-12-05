@@ -1,10 +1,7 @@
-# Kconfig.stack - Stack usage related options
+# Stack usage related options
 
-#
 # Copyright (c) 2016 Intel Corporation.
-#
 # SPDX-License-Identifier: Apache-2.0
-#
 
 menu "Stack usage"
 
@@ -20,11 +17,29 @@ config NET_TX_STACK_SIZE
 
 config NET_RX_STACK_SIZE
 	int "RX thread stack size"
+	default 3072 if ARM64
+	default 1792 if DNS_RESOLVER
 	default 1500
 	help
 	  Set the RX thread stack size in bytes. The RX thread is waiting
 	  data from network. There is one RX thread in the system.
 	  This value is a baseline and the actual RX stack size might
 	  be bigger depending on what features are enabled.
+
+config NET_DEDICATED_WORKQUEUE
+	bool
+	default y if NET_NATIVE
+	depends on MULTITHREADING
+
+config NET_DEDICATED_WORKQUEUE_STACK_SIZE
+	int
+	default 4096 if COVERAGE_GCOV
+	default 1536 if 64BIT
+	default 1280
+	depends on NET_DEDICATED_WORKQUEUE
+
+module = NET
+module-str = networking
+source "kernel/Kconfig.template.workqueue"
 
 endmenu

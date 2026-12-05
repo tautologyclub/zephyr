@@ -10,57 +10,86 @@
 K_THREAD_STACK_DEFINE(tstack, STACK_SIZE);
 K_THREAD_STACK_ARRAY_DEFINE(tstacks, MAX_NUM_THREAD, STACK_SIZE);
 
+/* Not in header file intentionally, see #16760 */
+K_THREAD_STACK_DECLARE(ustack, STACK_SIZE);
+
 void spin_for_ms(int ms)
 {
-#if defined(CONFIG_X86_64) && defined(CONFIG_QEMU_TARGET)
-	/* qemu-system-x86_64 has a known bug with the hpet device
-	 * where it will drop interrupts if you try to spin on the
-	 * counter.
-	 */
-	k_busy_wait(ms * 1000);
-#else
-	u32_t t32 = k_uptime_get_32();
+	uint32_t t32 = k_uptime_get_32();
 
 	while (k_uptime_get_32() - t32 < ms) {
 		/* In the posix arch, a busy loop takes no time, so
 		 * let's make it take some
 		 */
-		if (IS_ENABLED(CONFIG_ARCH_POSIX)) {
-			k_busy_wait(50);
-		}
+		Z_SPIN_DELAY(50);
 	}
-#endif
+}
+
+static void *threads_scheduling_tests_setup(void)
+{
+#ifdef CONFIG_USERSPACE
+	k_thread_access_grant(k_current_get(), &user_thread, &user_sem,
+			      &ustack);
+#endif /* CONFIG_USERSPACE */
+
+	return NULL;
+}
+
+static bool in_stack(uintptr_t addr, const void *stack, size_t size)
+{
+	return addr >= (uintptr_t)stack && addr < (uintptr_t)stack + size;
+}
+
+struct leftovers {
+	k_tid_t tid[MAX_NUM_THREAD + 2];
+	size_t count;
+};
+
+static void find_leftover(const struct k_thread *thread, void *data)
+{
+	struct leftovers *left = data;
+	uintptr_t start = thread->stack_info.start;
+
+	if ((in_stack(start, tstacks, sizeof(tstacks)) ||
+	     in_stack(start, tstack, sizeof(tstack)) ||
+	     in_stack(start, ustack, sizeof(ustack))) &&
+	    left->count < ARRAY_SIZE(left->tid)) {
+		left->tid[left->count++] = (k_tid_t)thread;
+	}
+}
+
+/* A failed assertion ends the test before it aborts its threads. Abort
+ * them here: the next test reuses their stacks and thread objects.
+ */
+static void threads_scheduling_after(void *data)
+{
+	struct leftovers left = { .count = 0 };
+
+	ARG_UNUSED(data);
+
+	k_thread_foreach(find_leftover, &left);
+	for (size_t i = 0; i < left.count; i++) {
+		k_thread_abort(left.tid[i]);
+	}
+}
+
+static void threads_scheduling_1cpu_after(void *data)
+{
+	threads_scheduling_after(data);
+	ztest_simple_1cpu_after(data);
 }
 
 /**
  * @brief Test scheduling
  *
- * @defgroup kernel_sched_tests Scheduling Tests
+ * @defgroup tests_kernel_sched Scheduling tests
  *
  * @ingroup all_tests
  *
  * @{
  * @}
  */
-/*test case main entry*/
-void test_main(void)
-{
-	ztest_test_suite(threads_scheduling,
-			 ztest_unit_test(test_priority_cooperative),
-			 ztest_unit_test(test_priority_preemptible),
-			 ztest_unit_test(test_yield_cooperative),
-			 ztest_unit_test(test_sleep_cooperative),
-			 ztest_unit_test(test_sleep_wakeup_preemptible),
-			 ztest_unit_test(test_pending_thread_wakeup),
-			 ztest_unit_test(test_time_slicing_preemptible),
-			 ztest_unit_test(test_time_slicing_disable_preemptible),
-			 ztest_unit_test(test_lock_preemptible),
-			 ztest_unit_test(test_unlock_preemptible),
-			 ztest_unit_test(test_sched_is_preempt_thread),
-			 ztest_unit_test(test_slice_reset),
-			 ztest_unit_test(test_slice_scheduling),
-			 ztest_unit_test(test_priority_scheduling),
-			 ztest_unit_test(test_wakeup_expired_timer_thread)
-			 );
-	ztest_run_test_suite(threads_scheduling);
-}
+ZTEST_SUITE(threads_scheduling, NULL, threads_scheduling_tests_setup, NULL,
+	    threads_scheduling_after, NULL);
+ZTEST_SUITE(threads_scheduling_1cpu, NULL, threads_scheduling_tests_setup,
+			ztest_simple_1cpu_before, threads_scheduling_1cpu_after, NULL);

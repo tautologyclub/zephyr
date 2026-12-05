@@ -11,79 +11,120 @@
  * This module contains routines that are used to initialize the kernel.
  */
 
-#include <zephyr.h>
-#include <offsets_short.h>
-#include <kernel.h>
-#include <misc/printk.h>
-#include <misc/stack.h>
-#include <random/rand32.h>
-#include <linker/sections.h>
-#include <toolchain.h>
-#include <kernel_structs.h>
-#include <device.h>
-#include <init.h>
-#include <linker/linker-defs.h>
-#include <ksched.h>
-#include <version.h>
-#include <string.h>
-#include <misc/dlist.h>
-#include <kernel_internal.h>
-#include <kswap.h>
-#include <entropy.h>
-#include <logging/log_ctrl.h>
-#include <tracing.h>
+#include <ctype.h>
 #include <stdbool.h>
-#include <misc/gcov.h>
+#include <string.h>
+#include <offsets_short.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/minmax.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/debug/stack.h>
+#include <zephyr/random/random.h>
+#include <zephyr/linker/sections.h>
+#include <zephyr/toolchain.h>
+#include <zephyr/device.h>
+#include <zephyr/init.h>
+#include <zephyr/linker/linker-defs.h>
+#include <zephyr/platform/hooks.h>
+#include <ksched.h>
+#include <kthread.h>
+#include <ipi.h>
+#include <ksmp.h>
+#include <kuser.h>
+#include <zephyr/sys/dlist.h>
+#include <kernel_internal.h>
+#include <zephyr/drivers/entropy.h>
+#include <zephyr/logging/log_ctrl.h>
+#include <zephyr/tracing/tracing.h>
+#include <zephyr/debug/gcov.h>
+#include <kswap.h>
+#include <zephyr/timing/timing.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/internal/syscall_handler.h>
+#include <zephyr/arch/common/init.h>
+#include <scheduler.h>
 
-#define IDLE_THREAD_NAME	"idle"
-#define LOG_LEVEL CONFIG_KERNEL_LOG_LEVEL
-#include <logging/log.h>
-LOG_MODULE_REGISTER(kernel);
+LOG_MODULE_REGISTER(os, CONFIG_KERNEL_LOG_LEVEL);
 
-/* boot banner items */
-#if defined(CONFIG_MULTITHREADING) && defined(CONFIG_BOOT_DELAY) \
-	&& CONFIG_BOOT_DELAY > 0
-#define BOOT_DELAY_BANNER " (delayed boot "	\
-	STRINGIFY(CONFIG_BOOT_DELAY) "ms)"
-#else
-#define BOOT_DELAY_BANNER ""
-#endif
+/* the only struct z_kernel instance */
+struct z_kernel _kernel;
 
-#ifdef BUILD_VERSION
-#define BOOT_BANNER "Booting Zephyr OS "	\
-	 STRINGIFY(BUILD_VERSION) BOOT_DELAY_BANNER
-#else
-#define BOOT_BANNER "Booting Zephyr OS "	\
-	 KERNEL_VERSION_STRING BOOT_DELAY_BANNER
-#endif
-
-#if !defined(CONFIG_BOOT_BANNER)
-#define PRINT_BOOT_BANNER() do { } while (false)
-#else
-#define PRINT_BOOT_BANNER() printk("***** " BOOT_BANNER " *****\n")
-#endif
-
-/* boot time measurement items */
-
-#ifdef CONFIG_BOOT_TIME_MEASUREMENT
-u64_t __noinit __start_time_stamp; /* timestamp when kernel starts */
-u64_t __noinit __main_time_stamp;  /* timestamp when main task starts */
-u64_t __noinit __idle_time_stamp;  /* timestamp when CPU goes idle */
+#ifdef CONFIG_PM
+atomic_t _cpus_active;
 #endif
 
 /* init/main and idle threads */
+K_THREAD_STACK_DEFINE(z_main_stack, CONFIG_MAIN_STACK_SIZE);
 
-#define IDLE_STACK_SIZE CONFIG_IDLE_STACK_SIZE
-#define MAIN_STACK_SIZE CONFIG_MAIN_STACK_SIZE
+#ifdef CONFIG_MULTITHREADING
+struct k_thread z_main_thread;
+struct k_thread z_idle_threads[CONFIG_MP_MAX_NUM_CPUS];
 
-K_THREAD_STACK_DEFINE(_main_stack, MAIN_STACK_SIZE);
-K_THREAD_STACK_DEFINE(_idle_stack, IDLE_STACK_SIZE);
+static K_KERNEL_STACK_ARRAY_DEFINE(z_idle_stacks,
+					  CONFIG_MP_MAX_NUM_CPUS,
+					  CONFIG_IDLE_STACK_SIZE);
 
-static struct k_thread _main_thread_s;
-static struct k_thread _idle_thread_s;
+static void z_init_static_threads(void)
+{
+	STRUCT_SECTION_FOREACH(_static_thread_data, thread_data) {
+		z_setup_new_thread(
+			thread_data->init_thread,
+			thread_data->init_stack,
+			thread_data->init_stack_size,
+			thread_data->init_entry,
+			thread_data->init_p1,
+			thread_data->init_p2,
+			thread_data->init_p3,
+			thread_data->init_prio,
+			thread_data->init_options,
+			thread_data->init_name);
 
-k_tid_t const _main_thread = (k_tid_t)&_main_thread_s;
-k_tid_t const _idle_thread = (k_tid_t)&_idle_thread_s;
+		thread_data->init_thread->init_data = thread_data;
+	}
+
+	z_thread_user_grant_static();
+
+	/*
+	 * Static threads may be started immediately or
+	 * after a previously specified delay. Even though the
+	 * scheduler is locked, ticks can still be delivered and
+	 * processed. Take a sched lock to prevent them from running
+	 * until they are all started.
+	 */
+	k_sched_lock();
+	STRUCT_SECTION_FOREACH(_static_thread_data, thread_data) {
+		k_timeout_t init_delay = Z_THREAD_INIT_DELAY(thread_data);
+
+		thread_schedule_new(thread_data->init_thread, init_delay);
+	}
+	k_sched_unlock();
+}
+#else
+#define z_init_static_threads() do { } while (false)
+#endif /* CONFIG_MULTITHREADING */
+
+extern const struct init_entry __init_start[];
+extern const struct init_entry __init_EARLY_start[];
+extern const struct init_entry __init_PRE_KERNEL_1_start[];
+extern const struct init_entry __init_PRE_KERNEL_2_start[];
+extern const struct init_entry __init_POST_KERNEL_start[];
+extern const struct init_entry __init_APPLICATION_start[];
+extern const struct init_entry __init_end[];
+
+enum init_level {
+	INIT_LEVEL_EARLY = 0,
+	INIT_LEVEL_PRE_KERNEL_1,
+	INIT_LEVEL_PRE_KERNEL_2,
+	INIT_LEVEL_POST_KERNEL,
+	INIT_LEVEL_APPLICATION,
+#ifdef CONFIG_SMP
+	INIT_LEVEL_SMP,
+#endif /* CONFIG_SMP */
+};
+
+#ifdef CONFIG_SMP
+extern const struct init_entry __init_SMP_start[];
+#endif /* CONFIG_SMP */
 
 /*
  * storage space for the interrupt stack
@@ -93,217 +134,283 @@ k_tid_t const _idle_thread = (k_tid_t)&_idle_thread_s;
  * of this area is safe since interrupts are disabled until the kernel context
  * switches to the init thread.
  */
-K_THREAD_STACK_DEFINE(_interrupt_stack, CONFIG_ISR_STACK_SIZE);
-
-/*
- * Similar idle thread & interrupt stack definitions for the
- * auxiliary CPUs.  The declaration macros aren't set up to define an
- * array, so do it with a simple test for up to 4 processors.  Should
- * clean this up in the future.
- */
-#if defined(CONFIG_SMP) && CONFIG_MP_NUM_CPUS > 1
-K_THREAD_STACK_DEFINE(_idle_stack1, IDLE_STACK_SIZE);
-static struct k_thread _idle_thread1_s;
-k_tid_t const _idle_thread1 = (k_tid_t)&_idle_thread1_s;
-K_THREAD_STACK_DEFINE(_interrupt_stack1, CONFIG_ISR_STACK_SIZE);
-#endif
-
-#if defined(CONFIG_SMP) && CONFIG_MP_NUM_CPUS > 2
-K_THREAD_STACK_DEFINE(_idle_stack2, IDLE_STACK_SIZE);
-static struct k_thread _idle_thread2_s;
-k_tid_t const _idle_thread2 = (k_tid_t)&_idle_thread2_s;
-K_THREAD_STACK_DEFINE(_interrupt_stack2, CONFIG_ISR_STACK_SIZE);
-#endif
-
-#if defined(CONFIG_SMP) && CONFIG_MP_NUM_CPUS > 3
-K_THREAD_STACK_DEFINE(_idle_stack3, IDLE_STACK_SIZE);
-static struct k_thread _idle_thread3_s;
-k_tid_t const _idle_thread3 = (k_tid_t)&_idle_thread3_s;
-K_THREAD_STACK_DEFINE(_interrupt_stack3, CONFIG_ISR_STACK_SIZE);
-#endif
-
-#ifdef CONFIG_SYS_CLOCK_EXISTS
-	#define initialize_timeouts() do { \
-		sys_dlist_init(&_timeout_q); \
-	} while (false)
-#else
-	#define initialize_timeouts() do { } while ((0))
-#endif
+K_KERNEL_STACK_ARRAY_DEFINE(z_interrupt_stacks,
+				   CONFIG_MP_MAX_NUM_CPUS,
+				   CONFIG_ISR_STACK_SIZE);
 
 extern void idle(void *unused1, void *unused2, void *unused3);
 
+#ifdef CONFIG_OBJ_CORE_SYSTEM
+#ifdef CONFIG_OBJ_CORE_STATS_SYSTEM
+static struct k_obj_core_stats_desc  cpu_stats_desc = {
+	.raw_size = sizeof(struct k_cycle_stats),
+	.query_size = sizeof(struct k_thread_runtime_stats),
+	.raw   = z_cpu_stats_raw,
+	.query = z_cpu_stats_query,
+	.reset = NULL,
+	.disable = NULL,
+	.enable  = NULL,
+};
 
-/**
- *
- * @brief Clear BSS
- *
- * This routine clears the BSS region, so all bytes are 0.
- *
- * @return N/A
+/* CPU object cores have no static instances to walk; each CPU links its own
+ * object core in z_init_cpu(). Register the type only.
  */
-void z_bss_zero(void)
-{
-	(void)memset(&__bss_start, 0,
-		     ((u32_t) &__bss_end - (u32_t) &__bss_start));
-#ifdef DT_CCM_BASE_ADDRESS
-	(void)memset(&__ccm_bss_start, 0,
-		     ((u32_t) &__ccm_bss_end - (u32_t) &__ccm_bss_start));
-#endif
-#ifdef CONFIG_CODE_DATA_RELOCATION
-	extern void bss_zeroing_relocation(void);
-
-	bss_zeroing_relocation();
-#endif	/* CONFIG_CODE_DATA_RELOCATION */
-#ifdef CONFIG_COVERAGE_GCOV
-	(void)memset(&__gcov_bss_start, 0,
-		 ((u32_t) &__gcov_bss_end - (u32_t) &__gcov_bss_start));
-#endif
-}
-
-#ifdef CONFIG_STACK_CANARIES
-extern volatile uintptr_t __stack_chk_guard;
-#endif /* CONFIG_STACK_CANARIES */
-
-
-#ifdef CONFIG_XIP
-/**
- *
- * @brief Copy the data section from ROM to RAM
- *
- * This routine copies the data section from ROM to RAM.
- *
- * @return N/A
- */
-void z_data_copy(void)
-{
-	(void)memcpy(&__data_ram_start, &__data_rom_start,
-		 ((u32_t) &__data_ram_end - (u32_t) &__data_ram_start));
-#ifdef CONFIG_ARCH_HAS_RAMFUNC_SUPPORT
-	(void)memcpy(&_ramfunc_ram_start, &_ramfunc_rom_start,
-		 ((u32_t) &_ramfunc_ram_size));
-#endif /* CONFIG_ARCH_HAS_RAMFUNC_SUPPORT */
-#ifdef DT_CCM_BASE_ADDRESS
-	(void)memcpy(&__ccm_data_start, &__ccm_data_rom_start,
-		 ((u32_t) &__ccm_data_end - (u32_t) &__ccm_data_start));
-#endif
-#ifdef CONFIG_CODE_DATA_RELOCATION
-	extern void data_copy_xip_relocation(void);
-
-	data_copy_xip_relocation();
-#endif	/* CONFIG_CODE_DATA_RELOCATION */
-#ifdef CONFIG_USERSPACE
-#ifdef CONFIG_STACK_CANARIES
-	/* stack canary checking is active for all C functions.
-	 * __stack_chk_guard is some uninitialized value living in the
-	 * app shared memory sections. Preserve it, and don't make any
-	 * function calls to perform the memory copy. The true canary
-	 * value gets set later in z_cstart().
-	 */
-	uintptr_t guard_copy = __stack_chk_guard;
-	u8_t *src = (u8_t *)&_app_smem_rom_start;
-	u8_t *dst = (u8_t *)&_app_smem_start;
-	u32_t count = (u32_t)&_app_smem_end - (u32_t)&_app_smem_start;
-
-	guard_copy = __stack_chk_guard;
-	while (count > 0) {
-		*(dst++) = *(src++);
-		count--;
-	}
-	__stack_chk_guard = guard_copy;
+K_OBJ_TYPE_DEFINE_TYPE_ONLY(obj_type_cpu, _cpu, K_OBJ_TYPE_CPU_ID,
+			    &cpu_stats_desc);
 #else
-	(void)memcpy(&_app_smem_start, &_app_smem_rom_start,
-		 ((u32_t) &_app_smem_end - (u32_t) &_app_smem_start));
-#endif /* CONFIG_STACK_CANARIES */
-#endif /* CONFIG_USERSPACE */
+K_OBJ_TYPE_DEFINE_TYPE_ONLY(obj_type_cpu, _cpu, K_OBJ_TYPE_CPU_ID, NULL);
+#endif /* CONFIG_OBJ_CORE_STATS_SYSTEM */
+#endif /* CONFIG_OBJ_CORE_SYSTEM */
+
+#ifdef CONFIG_REQUIRES_STACK_CANARIES
+#ifdef CONFIG_STACK_CANARIES_TLS
+extern Z_THREAD_LOCAL volatile uintptr_t __stack_chk_guard;
+#else
+extern volatile uintptr_t __stack_chk_guard;
+#endif /* CONFIG_STACK_CANARIES_TLS */
+#endif /* CONFIG_REQUIRES_STACK_CANARIES */
+
+bool z_sys_post_kernel;
+
+/* defined in device.c */
+extern int do_device_init(const struct device *dev);
+
+/**
+ * @brief Initialize state for all static devices.
+ *
+ * The state object is always zero-initialized, but this may not be
+ * sufficient.
+ */
+static void z_device_state_init(void)
+{
+	STRUCT_SECTION_FOREACH(device, dev) {
+		k_object_init(dev);
+	}
 }
+
+/**
+ * @brief Execute all the init entry initialization functions at a given level
+ *
+ * @details Invokes the initialization routine for each init entry object
+ * created by the INIT_ENTRY_DEFINE() macro using the specified level.
+ * The linker script places the init entry objects in memory in the order
+ * they need to be invoked, with symbols indicating where one level leaves
+ * off and the next one begins.
+ *
+ * @param level init level to run.
+ */
+static void z_sys_init_run_level(enum init_level level)
+{
+	static const struct init_entry *levels[] = {
+		__init_EARLY_start,
+		__init_PRE_KERNEL_1_start,
+		__init_PRE_KERNEL_2_start,
+		__init_POST_KERNEL_start,
+		__init_APPLICATION_start,
+#ifdef CONFIG_SMP
+		__init_SMP_start,
+#endif /* CONFIG_SMP */
+		/* End marker */
+		__init_end,
+	};
+	const struct init_entry *entry;
+
+	for (entry = levels[level]; entry < levels[level+1]; entry++) {
+		const struct device *dev = entry->dev;
+		int result = 0;
+
+		sys_trace_sys_init_enter(entry, level);
+		if (dev != NULL) {
+			if ((dev->flags & DEVICE_FLAG_INIT_DEFERRED) == 0U) {
+				result = do_device_init(dev);
+			}
+		} else {
+			result = entry->init_fn();
+		}
+		sys_trace_sys_init_exit(entry, level, result);
+	}
+}
+
+#ifdef CONFIG_STATIC_INIT_GNU
+
+extern void (*__zephyr_init_array_start[])();
+extern void (*__zephyr_init_array_end[])();
+
+static void z_static_init_gnu(void)
+{
+	void	(**fn)();
+
+	for (fn = __zephyr_init_array_start; fn != __zephyr_init_array_end; fn++) {
+		/* MWDT toolchain sticks a NULL at the end of the array */
+		if (*fn == NULL) {
+			break;
+		}
+		(**fn)();
+	}
+}
+
 #endif
 
 /**
- *
  * @brief Mainline for kernel's background thread
  *
  * This routine completes kernel initialization by invoking the remaining
  * init functions, then invokes application's main() routine.
- *
- * @return N/A
  */
+__boot_func
 static void bg_thread_main(void *unused1, void *unused2, void *unused3)
 {
 	ARG_UNUSED(unused1);
 	ARG_UNUSED(unused2);
 	ARG_UNUSED(unused3);
 
-#if defined(CONFIG_BOOT_DELAY) && CONFIG_BOOT_DELAY > 0
-	static const unsigned int boot_delay = CONFIG_BOOT_DELAY;
-#else
-	static const unsigned int boot_delay;
+#ifdef CONFIG_MMU
+	/* Invoked here such that backing store or eviction algorithms may
+	 * initialize kernel objects, and that all POST_KERNEL and later tasks
+	 * may perform memory management tasks (except for
+	 * k_mem_map_phys_bare() which is allowed at any time)
+	 */
+	z_mem_manage_init();
+#endif /* CONFIG_MMU */
+	z_sys_post_kernel = true;
+
+#if CONFIG_IRQ_OFFLOAD
+	arch_irq_offload_init();
 #endif
 
-	z_sys_device_do_config_level(_SYS_INIT_LEVEL_POST_KERNEL);
-#if CONFIG_STACK_POINTER_RANDOM
-	z_stack_adjust_initialized = 1;
-#endif
-	if (boot_delay > 0 && IS_ENABLED(CONFIG_MULTITHREADING)) {
-		printk("***** delaying boot " STRINGIFY(CONFIG_BOOT_DELAY)
-		       "ms (per build configuration) *****\n");
-		k_busy_wait(CONFIG_BOOT_DELAY * USEC_PER_MSEC);
+	/* Run kernel post-init hooks before POST_KERNEL device init, so that
+	 * drivers initialized there may use them (e.g. submit to the system
+	 * work queue). Entries are present only for subsystems that are linked
+	 * in (pay-per-use); the walk references only the section bounds.
+	 */
+	STRUCT_SECTION_FOREACH(k_kernel_init_post_entry, entry) {
+		entry->init_fn();
 	}
-	PRINT_BOOT_BANNER();
+
+	z_sys_init_run_level(INIT_LEVEL_POST_KERNEL);
+
+	soc_late_init_hook();
+
+	board_late_init_hook();
+
+#if defined(CONFIG_STACK_POINTER_RANDOM) && (CONFIG_STACK_POINTER_RANDOM != 0)
+	z_stack_adjust_initialized = 1;
+#endif /* CONFIG_STACK_POINTER_RANDOM */
+
+#ifdef CONFIG_STATIC_INIT_GNU
+	z_static_init_gnu();
+#endif /* CONFIG_STATIC_INIT_GNU */
 
 	/* Final init level before app starts */
-	z_sys_device_do_config_level(_SYS_INIT_LEVEL_APPLICATION);
-
-#ifdef CONFIG_CPLUSPLUS
-	/* Process the .ctors and .init_array sections */
-	extern void __do_global_ctors_aux(void);
-	extern void __do_init_array_aux(void);
-	__do_global_ctors_aux();
-	__do_init_array_aux();
-#endif
+	z_sys_init_run_level(INIT_LEVEL_APPLICATION);
 
 	z_init_static_threads();
 
+#ifdef CONFIG_KERNEL_COHERENCE
+	__ASSERT_NO_MSG(sys_cache_is_mem_coherent(&_kernel));
+#endif /* CONFIG_KERNEL_COHERENCE */
+
 #ifdef CONFIG_SMP
-	smp_init();
+	/* Start the secondary CPUs; CPUs whose devicetree node carries
+	 * zephyr,deferred-start are skipped and left for a run-time
+	 * k_smp_cpu_start()/k_smp_cpu_resume().
+	 */
+	z_smp_init();
+	z_sys_init_run_level(INIT_LEVEL_SMP);
+#endif /* CONFIG_SMP */
+
+#ifdef CONFIG_MMU
+	z_mem_manage_boot_finish();
+#endif /* CONFIG_MMU */
+
+#ifdef CONFIG_BOOTARGS
+	extern int main(int argc, char **argv);
+	extern char **sys_boot_prepare_main_args(int *argc);
+
+	int argc = 0;
+	char **argv = sys_boot_prepare_main_args(&argc);
+	(void)main(argc, argv);
+#else
+	extern int main(void);
+
+	(void)main();
+#endif /* CONFIG_BOOTARGS */
+
+#ifdef CONFIG_MULTITHREADING
+	/* Mark non-essential since main() has no more work to do */
+	z_thread_essential_clear(&z_main_thread);
 #endif
 
-#ifdef CONFIG_BOOT_TIME_MEASUREMENT
-	/* record timestamp for kernel's _main() function */
-	extern u64_t __main_time_stamp;
-
-	__main_time_stamp = (u64_t)k_cycle_get_32();
-#endif
-
-	extern void main(void);
-
-	main();
-
+#ifdef CONFIG_COVERAGE_DUMP
 	/* Dump coverage data once the main() has exited. */
 	gcov_coverage_dump();
-
-	/* Terminate thread normally since it has no more work to do */
-	_main_thread->base.user_options &= ~K_ESSENTIAL;
-}
-
-void __weak main(void)
-{
-	/* NOP default main() if the application does not provide one. */
-	arch_nop();
-}
+#elif defined(CONFIG_COVERAGE_SEMIHOST)
+	gcov_coverage_semihost();
+#endif /* CONFIG_COVERAGE_DUMP */
+} /* LCOV_EXCL_LINE ... because we just dumped final coverage data */
 
 #if defined(CONFIG_MULTITHREADING)
-static void init_idle_thread(struct k_thread *thr, k_thread_stack_t *stack)
+__boot_func
+static void init_idle_thread(int i)
 {
-#ifdef CONFIG_SMP
-	thr->base.is_idle = 1U;
+	struct k_thread *thread = &z_idle_threads[i];
+	k_thread_stack_t *stack = z_idle_stacks[i];
+	size_t stack_size = K_KERNEL_STACK_SIZEOF(z_idle_stacks[i]);
+
+#ifdef CONFIG_THREAD_NAME
+
+#if CONFIG_MP_MAX_NUM_CPUS > 1
+	char tname[8];
+	snprintk(tname, 8, "idle %02d", i);
+#else
+	char *tname = "idle";
+#endif /* CONFIG_MP_MAX_NUM_CPUS */
+
+#else
+	char *tname = NULL;
+#endif /* CONFIG_THREAD_NAME */
+
+	z_setup_new_thread(thread, stack,
+			  stack_size, idle, &_kernel.cpus[i],
+			  NULL, NULL, K_IDLE_PRIO, K_ESSENTIAL,
+			  tname);
+	z_mark_thread_as_not_sleeping(thread);
+	z_smp_thread_mark_idle(thread);
+}
+
+void z_init_cpu(int id)
+{
+	init_idle_thread(id);
+	_kernel.cpus[id].idle_thread = &z_idle_threads[id];
+	_kernel.cpus[id].id = id;
+	_kernel.cpus[id].irq_stack =
+		(K_KERNEL_STACK_BUFFER(z_interrupt_stacks[id]) +
+		 K_KERNEL_STACK_SIZEOF(z_interrupt_stacks[id]));
+#ifdef CONFIG_SCHED_THREAD_USAGE_ALL
+	_kernel.cpus[id].usage = &_kernel.usage[id];
+	_kernel.cpus[id].usage->track_usage =
+		CONFIG_SCHED_THREAD_USAGE_AUTO_ENABLE;
 #endif
 
-	z_setup_new_thread(thr, stack,
-			  IDLE_STACK_SIZE, idle, NULL, NULL, NULL,
-			  K_LOWEST_THREAD_PRIO, K_ESSENTIAL, IDLE_THREAD_NAME);
-	z_mark_thread_as_started(thr);
-}
+#ifdef CONFIG_PM
+	/*
+	 * Increment number of CPUs active. The pm subsystem
+	 * will keep track of this from here.
+	 */
+	atomic_inc(&_cpus_active);
 #endif
+
+#ifdef CONFIG_OBJ_CORE_SYSTEM
+	k_obj_core_init_and_link(K_OBJ_CORE(&_kernel.cpus[id]), &obj_type_cpu);
+#ifdef CONFIG_OBJ_CORE_STATS_SYSTEM
+	k_obj_core_stats_register(K_OBJ_CORE(&_kernel.cpus[id]),
+				  _kernel.cpus[id].usage,
+				  sizeof(struct k_cycle_stats));
+#endif
+#endif
+
+	z_smp_cpu_init(&_kernel.cpus[id]);
+}
 
 /**
  *
@@ -315,39 +422,12 @@ static void init_idle_thread(struct k_thread *thr, k_thread_stack_t *stack)
  * Note that all fields of "_kernel" are set to zero on entry, which may
  * be all the initialization many of them require.
  *
- * @return N/A
+ * @return initial stack pointer for the main thread
  */
-#ifdef CONFIG_MULTITHREADING
-static void prepare_multithreading(struct k_thread *dummy_thread)
+__boot_func
+static char *prepare_multithreading(void)
 {
-#ifdef CONFIG_ARCH_HAS_CUSTOM_SWAP_TO_MAIN
-	ARG_UNUSED(dummy_thread);
-#else
-
-#ifdef CONFIG_TRACING
-	sys_trace_thread_switched_out();
-#endif
-#ifdef CONFIG_TRACING
-	sys_trace_thread_switched_in();
-#endif
-
-	/*
-	 * Initialize the current execution thread to permit a level of
-	 * debugging output if an exception should happen during kernel
-	 * initialization.  However, don't waste effort initializing the
-	 * fields of the dummy thread beyond those needed to identify it as a
-	 * dummy thread.
-	 */
-	dummy_thread->base.user_options = K_ESSENTIAL;
-	dummy_thread->base.thread_state = _THREAD_DUMMY;
-#ifdef CONFIG_THREAD_STACK_INFO
-	dummy_thread->stack_info.start = 0U;
-	dummy_thread->stack_info.size = 0U;
-#endif
-#ifdef CONFIG_USERSPACE
-	dummy_thread->mem_domain_info.mem_domain = 0;
-#endif
-#endif
+	char *stack_ptr;
 
 	/* _kernel.ready_q is all zeroes */
 	z_sched_init();
@@ -362,106 +442,72 @@ static void prepare_multithreading(struct k_thread *dummy_thread)
 	 *   contain garbage, which would prevent the cache loading algorithm
 	 *   to work as intended
 	 */
-	_kernel.ready_q.cache = _main_thread;
-#endif
+	_kernel.ready_q.cache = &z_main_thread;
+#endif /* CONFIG_SMP */
+	stack_ptr = z_setup_new_thread(&z_main_thread, z_main_stack,
+				       K_THREAD_STACK_SIZEOF(z_main_stack),
+				       bg_thread_main,
+				       NULL, NULL, NULL,
+				       CONFIG_MAIN_THREAD_PRIORITY,
+				       K_ESSENTIAL, "main");
+	z_mark_thread_as_not_sleeping(&z_main_thread);
+	z_ready_thread(&z_main_thread);
 
-	z_setup_new_thread(_main_thread, _main_stack,
-			  MAIN_STACK_SIZE, bg_thread_main,
-			  NULL, NULL, NULL,
-			  CONFIG_MAIN_THREAD_PRIORITY, K_ESSENTIAL, "main");
-	sys_trace_thread_create(_main_thread);
+	z_init_cpu(0);
 
-	z_mark_thread_as_started(_main_thread);
-	z_ready_thread(_main_thread);
-
-#ifdef CONFIG_MULTITHREADING
-	init_idle_thread(_idle_thread, _idle_stack);
-	_kernel.cpus[0].idle_thread = _idle_thread;
-	sys_trace_thread_create(_idle_thread);
-#endif
-
-#if defined(CONFIG_SMP) && CONFIG_MP_NUM_CPUS > 1
-	init_idle_thread(_idle_thread1, _idle_stack1);
-	_kernel.cpus[1].idle_thread = _idle_thread1;
-	_kernel.cpus[1].id = 1;
-	_kernel.cpus[1].irq_stack = Z_THREAD_STACK_BUFFER(_interrupt_stack1)
-		+ CONFIG_ISR_STACK_SIZE;
-#endif
-
-#if defined(CONFIG_SMP) && CONFIG_MP_NUM_CPUS > 2
-	init_idle_thread(_idle_thread2, _idle_stack2);
-	_kernel.cpus[2].idle_thread = _idle_thread2;
-	_kernel.cpus[2].id = 2;
-	_kernel.cpus[2].irq_stack = Z_THREAD_STACK_BUFFER(_interrupt_stack2)
-		+ CONFIG_ISR_STACK_SIZE;
-#endif
-
-#if defined(CONFIG_SMP) && CONFIG_MP_NUM_CPUS > 3
-	init_idle_thread(_idle_thread3, _idle_stack3);
-	_kernel.cpus[3].idle_thread = _idle_thread3;
-	_kernel.cpus[3].id = 3;
-	_kernel.cpus[3].irq_stack = Z_THREAD_STACK_BUFFER(_interrupt_stack3)
-		+ CONFIG_ISR_STACK_SIZE;
-#endif
-
-	initialize_timeouts();
-
+	return stack_ptr;
 }
 
-static void switch_to_main_thread(void)
+__boot_func
+static FUNC_NORETURN void switch_to_main_thread(char *stack_ptr)
 {
 #ifdef CONFIG_ARCH_HAS_CUSTOM_SWAP_TO_MAIN
-	z_arch_switch_to_main_thread(_main_thread, _main_stack, MAIN_STACK_SIZE,
-				    bg_thread_main);
+	arch_switch_to_main_thread(&z_main_thread, stack_ptr, bg_thread_main);
 #else
+	ARG_UNUSED(stack_ptr);
 	/*
 	 * Context switch to main task (entry function is _main()): the
 	 * current fake thread is not on a wait queue or ready queue, so it
 	 * will never be rescheduled in.
 	 */
 	z_swap_unlocked();
-#endif
+#endif /* CONFIG_ARCH_HAS_CUSTOM_SWAP_TO_MAIN */
+	CODE_UNREACHABLE; /* LCOV_EXCL_LINE */
 }
 #endif /* CONFIG_MULTITHREADING */
 
-u32_t z_early_boot_rand32_get(void)
+__boot_func
+FUNC_NO_STACK_PROTECTOR
+void __weak z_early_rand_get(uint8_t *buf, size_t length)
 {
-#ifdef CONFIG_ENTROPY_HAS_DRIVER
-	struct device *entropy = device_get_binding(CONFIG_ENTROPY_NAME);
+	static uint64_t state = (uint64_t)CONFIG_TIMER_RANDOM_INITIAL_STATE;
 	int rc;
-	u32_t retval;
 
-	if (entropy == NULL) {
-		goto sys_rand32_fallback;
+#ifdef CONFIG_ENTROPY_HAS_DRIVER
+	const struct device *const entropy = entropy_get_default_device();
+
+	if ((entropy != NULL) && device_is_ready(entropy)) {
+		/* Try to see if driver provides an ISR-specific API */
+		rc = entropy_get_entropy_isr(entropy, buf, length, ENTROPY_BUSYWAIT);
+		if (rc > 0) {
+			length -= rc;
+			buf += rc;
+		}
 	}
+#endif /* CONFIG_ENTROPY_HAS_DRIVER */
 
-	/* Try to see if driver provides an ISR-specific API */
-	rc = entropy_get_entropy_isr(entropy, (u8_t *)&retval,
-				     sizeof(retval), ENTROPY_BUSYWAIT);
-	if (rc == -ENOTSUP) {
-		/* Driver does not provide an ISR-specific API, assume it can
-		 * be called from ISR context
-		 */
-		rc = entropy_get_entropy(entropy, (u8_t *)&retval,
-					 sizeof(retval));
+	while (length > 0) {
+		uint32_t val;
+
+		state = state + k_cycle_get_32();
+		state = state * 2862933555777941757ULL + 3037000493ULL;
+		val = (uint32_t)(state >> 32);
+		rc = min(length, sizeof(val));
+		arch_early_memcpy((void *)buf, &val, rc);
+
+		length -= rc;
+		buf += rc;
 	}
-
-	if (rc >= 0) {
-		return retval;
-	}
-
-	/* Fall through to fallback */
-
-sys_rand32_fallback:
-#endif
-
-	/* FIXME: this assumes sys_rand32_get() won't use any synchronization
-	 * primitive, like semaphores or mutexes.  It's too early in the boot
-	 * process to use any of them.  Ideally, only the path where entropy
-	 * devices are available should be built, this is only a fallback for
-	 * those devices without a HWRNG entropy driver.
-	 */
-	return sys_rand32_get();
 }
 
 /**
@@ -474,51 +520,79 @@ sys_rand32_fallback:
  *
  * @return Does not return
  */
+__boot_func
+FUNC_NO_STACK_PROTECTOR
 FUNC_NORETURN void z_cstart(void)
 {
 	/* gcov hook needed to get the coverage report.*/
 	gcov_static_init();
 
-	if (IS_ENABLED(CONFIG_LOG)) {
-		log_core_init();
-	}
+	/* initialize early init calls */
+	z_sys_init_run_level(INIT_LEVEL_EARLY);
 
 	/* perform any architecture-specific initialization */
-	kernel_arch_init();
+	arch_kernel_init();
 
-#ifdef CONFIG_MULTITHREADING
-	struct k_thread dummy_thread = {
-		 .base.thread_state = _THREAD_DUMMY,
-# ifdef CONFIG_SCHED_CPU_MASK
-		 .base.cpu_mask = -1,
-# endif
-	};
+	LOG_CORE_INIT();
 
-	_current = &dummy_thread;
-#endif
+#if defined(CONFIG_MULTITHREADING)
+	z_dummy_thread_init(&_thread_dummy);
+#endif /* CONFIG_MULTITHREADING */
+	/* do any necessary initialization of static devices */
+	z_device_state_init();
 
-#ifdef CONFIG_USERSPACE
-	z_app_shmem_bss_zero();
-#endif
+	soc_early_init_hook();
+
+	board_early_init_hook();
+
+	/* Run kernel pre-init hooks before PRE_KERNEL device init, so those
+	 * drivers may use the kernel objects initialized here. Entries are
+	 * present only for subsystems that are linked in (pay-per-use); the
+	 * walk references only the section bounds.
+	 */
+	STRUCT_SECTION_FOREACH(k_kernel_init_pre_entry, entry) {
+		entry->init_fn();
+	}
 
 	/* perform basic hardware initialization */
-	z_sys_device_do_config_level(_SYS_INIT_LEVEL_PRE_KERNEL_1);
-	z_sys_device_do_config_level(_SYS_INIT_LEVEL_PRE_KERNEL_2);
+	z_sys_init_run_level(INIT_LEVEL_PRE_KERNEL_1);
+	z_smp_arch_init();
+	z_sys_init_run_level(INIT_LEVEL_PRE_KERNEL_2);
 
-#ifdef CONFIG_STACK_CANARIES
-	__stack_chk_guard = z_early_boot_rand32_get();
-#endif
+#ifdef CONFIG_REQUIRES_STACK_CANARIES
+	uintptr_t stack_guard;
+
+	z_early_rand_get((uint8_t *)&stack_guard, sizeof(stack_guard));
+	__stack_chk_guard = stack_guard;
+	__stack_chk_guard <<= 8;
+#endif	/* CONFIG_REQUIRES_STACK_CANARIES */
+
+#ifdef CONFIG_TIMING_FUNCTIONS_NEED_AT_BOOT
+	timing_init();
+	timing_start();
+#endif /* CONFIG_TIMING_FUNCTIONS_NEED_AT_BOOT */
 
 #ifdef CONFIG_MULTITHREADING
-	prepare_multithreading(&dummy_thread);
-	switch_to_main_thread();
+	switch_to_main_thread(prepare_multithreading());
+#else
+#ifdef ARCH_SWITCH_TO_MAIN_NO_MULTITHREADING
+	/* Custom ARCH-specific routine to switch to main()
+	 * in the case of no multi-threading.
+	 */
+	ARCH_SWITCH_TO_MAIN_NO_MULTITHREADING(bg_thread_main,
+		NULL, NULL, NULL);
 #else
 	bg_thread_main(NULL, NULL, NULL);
 
+	/* LCOV_EXCL_START
+	 * We've already dumped coverage data at this point.
+	 */
 	irq_lock();
 	while (true) {
 	}
-#endif
+	/* LCOV_EXCL_STOP */
+#endif /* ARCH_SWITCH_TO_MAIN_NO_MULTITHREADING */
+#endif /* CONFIG_MULTITHREADING */
 
 	/*
 	 * Compiler can't tell that the above routines won't return and issues
@@ -526,5 +600,5 @@ FUNC_NORETURN void z_cstart(void)
 	 * far.
 	 */
 
-	CODE_UNREACHABLE;
+	CODE_UNREACHABLE; /* LCOV_EXCL_LINE */
 }

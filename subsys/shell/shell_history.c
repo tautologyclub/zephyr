@@ -4,117 +4,111 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <shell/shell_history.h>
+#include <zephyr/shell/shell_history.h>
 #include <string.h>
 
-void shell_history_mode_exit(struct shell_history *history)
+/*
+ * History must store strings (commands) and allow traversing them and adding
+ * new string. When new item is added then first it is compared if it is not
+ * the same as the last one (then it is not stored). If there is no room in the
+ * buffer to store the new item, oldest one is removed until there is a room.
+ */
+
+struct shell_history_item {
+	sys_dnode_t dnode;
+	uint16_t len;
+	char data[];
+};
+
+void z_shell_history_mode_exit(struct shell_history *history)
 {
 	history->current = NULL;
 }
 
-bool shell_history_get(struct shell_history *history, bool up,
-		       u8_t *dst, u16_t *len)
+bool z_shell_history_get(struct shell_history *history, bool up,
+			 uint8_t *dst, uint16_t *len)
 {
 	struct shell_history_item *h_item; /* history item */
 	sys_dnode_t *l_item; /* list item */
 
-	if (sys_dlist_is_empty(&history->list)) {
+	if (up) { /* button up */
+		l_item = (history->current == NULL) ?
+		sys_dlist_peek_head(&history->list) :
+		sys_dlist_peek_next_no_check(&history->list, history->current);
+	} else { /* button down */
+		l_item = sys_dlist_peek_prev(&history->list, history->current);
+	}
+
+	history->current = l_item;
+	if (l_item == NULL) {
+		/* Reached the end of history. */
 		*len = 0U;
 		return false;
 	}
 
-	if (!up) { /* button down */
-		if (history->current == NULL) {
-			/* Not in history mode. It is started by up button. */
-			*len = 0U;
-
-			return false;
-		}
-
-		l_item = sys_dlist_peek_prev_no_check(&history->list,
-						      history->current);
-	} else { /* button up */
-		l_item = (history->current == NULL) ?
-		sys_dlist_peek_head_not_empty(&history->list) :
-		sys_dlist_peek_next_no_check(&history->list, history->current);
-
-	}
-
-	history->current = l_item;
 	h_item = CONTAINER_OF(l_item, struct shell_history_item, dnode);
+	memcpy(dst, h_item->data, h_item->len);
+	*len = h_item->len;
+	dst[*len] = '\0';
+	return true;
+}
 
-	if (h_item) {
-		memcpy(dst, h_item->data, h_item->len);
-		*len = h_item->len;
-		dst[*len] = '\0';
-		return true;
+/* Returns true if element was removed. */
+static bool remove_from_tail(struct shell_history *history)
+{
+	sys_dnode_t *node;
+
+	if (sys_dlist_is_empty(&history->list)) {
+		return false;
 	}
 
-	*len = 0U;
-	return false;
+	node = sys_dlist_peek_tail(&history->list);
+	sys_dlist_remove(node);
+	k_heap_free(history->heap, CONTAINER_OF(node, struct shell_history_item, dnode));
+	return true;
 }
 
-static void add_to_head(struct shell_history *history,
-			struct shell_history_item *item,
-			u8_t *src, size_t len)
+void z_shell_history_put(struct shell_history *history, uint8_t *line,
+			 size_t len)
 {
-	item->len = len;
-	memcpy(item->data, src, len);
-	item->data[len] = '\0';
-	sys_dlist_prepend(&history->list, &item->dnode);
-}
+	sys_dnode_t *node;
+	struct shell_history_item *new, *h_prev_item;
+	uint32_t total_len = len + offsetof(struct shell_history_item, data);
 
-static void remove_from_tail(struct shell_history *history)
-{
-	sys_dnode_t *l_item; /* list item */
-	struct shell_history_item *h_item;
-
-	l_item = sys_dlist_peek_tail(&history->list);
-	sys_dlist_remove(l_item);
-
-	h_item = CONTAINER_OF(l_item, struct shell_history_item, dnode);
-	k_mem_slab_free(history->mem_slab, (void **)&l_item);
-}
-
-void shell_history_purge(struct shell_history *history)
-{
-	while (!sys_dlist_is_empty(&history->list)) {
-		remove_from_tail(history);
-	}
-}
-
-void shell_history_put(struct shell_history *history, u8_t *line, size_t len)
-{
-	sys_dnode_t *l_item; /* list item */
-	struct shell_history_item *h_item;
-
-	shell_history_mode_exit(history);
-
+	z_shell_history_mode_exit(history);
 	if (len == 0) {
 		return;
 	}
 
-	l_item = sys_dlist_peek_head(&history->list);
-	h_item = CONTAINER_OF(l_item, struct shell_history_item, dnode);
+	node = sys_dlist_peek_head(&history->list);
 
-	if (h_item &&
-	   (h_item->len == len) &&
-	   (strncmp(h_item->data, line, CONFIG_SHELL_CMD_BUFF_SIZE) == 0)) {
-		/* Same command as before, do not store */
-		return;
+	if (node) {
+		h_prev_item = CONTAINER_OF(node, struct shell_history_item, dnode);
+		if ((h_prev_item->len == len) && (memcmp(h_prev_item->data, line, len) == 0)) {
+			/* Same command as before, do not store */
+			return;
+		}
 	}
 
-	while (k_mem_slab_alloc(history->mem_slab, (void **)&h_item, K_NO_WAIT)
-			!= 0) {
-		/* if no space remove the oldest entry. */
-		remove_from_tail(history);
+	for (;;) {
+		new = k_heap_alloc(history->heap, total_len, K_NO_WAIT);
+		if (new) {
+			/* Got memory, add new item */
+			break;
+		} else if (!remove_from_tail(history)) {
+			/* Nothing to remove, cannot allocate memory. */
+			return;
+		}
 	}
 
-	add_to_head(history, h_item, line, len);
+	new->len = len;
+	memcpy(new->data, line, len);
+	sys_dlist_prepend(&history->list, &new->dnode);
 }
 
-void shell_history_init(struct shell_history *history)
+void z_shell_history_purge(struct shell_history *history)
 {
-	sys_dlist_init(&history->list);
+	while (remove_from_tail(history)) {
+	}
 	history->current = NULL;
 }

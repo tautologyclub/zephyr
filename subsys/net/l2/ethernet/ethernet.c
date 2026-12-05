@@ -1,29 +1,37 @@
 /*
  * Copyright (c) 2016-2018 Intel Corporation.
+ * SPDX-FileCopyrightText: Copyright 2025 NXP
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_ethernet, CONFIG_NET_L2_ETHERNET_LOG_LEVEL);
 
-#include <net/net_core.h>
-#include <net/net_l2.h>
-#include <net/net_if.h>
-#include <net/net_mgmt.h>
-#include <net/ethernet.h>
-#include <net/ethernet_mgmt.h>
-#include <net/gptp.h>
+#include <zephyr/net/net_core.h>
+#include <zephyr/net/net_l2.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/ethernet_mgmt.h>
+#include <zephyr/net/ethernet_bridge.h>
+#if defined(CONFIG_NET_DSA)
+#include <zephyr/net/dsa_core.h>
+#endif
+#include <zephyr/random/random.h>
 
 #if defined(CONFIG_NET_LLDP)
-#include <net/lldp.h>
+#include <zephyr/net/lldp.h>
 #endif
+
+#include <zephyr/internal/syscall_handler.h>
 
 #include "arp.h"
 #include "eth_stats.h"
 #include "net_private.h"
 #include "ipv6.h"
-#include "ipv4_autoconf_internal.h"
+#include "ipv4.h"
 
 #define NET_BUF_TIMEOUT K_MSEC(100)
 
@@ -38,7 +46,26 @@ const struct net_eth_addr *net_eth_broadcast_addr(void)
 	return &broadcast_eth_addr;
 }
 
-void net_eth_ipv6_mcast_to_mac_addr(const struct in6_addr *ipv6_addr,
+void net_eth_ipv4_mcast_to_mac_addr(const struct net_in_addr *ipv4_addr,
+				    struct net_eth_addr *mac_addr)
+{
+	/* RFC 1112 6.4. Extensions to an Ethernet Local Network Module
+	 * "An IP host group address is mapped to an Ethernet multicast
+	 * address by placing the low-order 23-bits of the IP address into
+	 * the low-order 23 bits of the Ethernet multicast address
+	 * 01-00-5E-00-00-00 (hex)."
+	 */
+	mac_addr->addr[0] = 0x01;
+	mac_addr->addr[1] = 0x00;
+	mac_addr->addr[2] = 0x5e;
+	mac_addr->addr[3] = ipv4_addr->s4_addr[1];
+	mac_addr->addr[4] = ipv4_addr->s4_addr[2];
+	mac_addr->addr[5] = ipv4_addr->s4_addr[3];
+
+	mac_addr->addr[3] &= 0x7f;
+}
+
+void net_eth_ipv6_mcast_to_mac_addr(const struct net_in6_addr *ipv6_addr,
 				    struct net_eth_addr *mac_addr)
 {
 	/* RFC 2464 7. Address Mapping -- Multicast
@@ -60,15 +87,16 @@ void net_eth_ipv6_mcast_to_mac_addr(const struct in6_addr *ipv6_addr,
 			 net_sprint_ll_addr((src)->addr,		   \
 					    sizeof(struct net_eth_addr))); \
 									   \
-		NET_DBG("iface %p src %s dst %s type 0x%x len %zu",	   \
-			net_pkt_iface(pkt), log_strdup(out),		   \
-			log_strdup(net_sprint_ll_addr((dst)->addr,	   \
-					    sizeof(struct net_eth_addr))), \
+		NET_DBG("iface %d (%p) src %s dst %s type 0x%x len %zu",   \
+			net_if_get_by_iface(net_pkt_iface(pkt)),	   \
+			net_pkt_iface(pkt), out,			   \
+			net_sprint_ll_addr((dst)->addr,			   \
+					    sizeof(struct net_eth_addr)),  \
 			type, (size_t)len);				   \
 	}
 
 #ifdef CONFIG_NET_VLAN
-#define print_vlan_ll_addrs(pkt, type, tci, len, src, dst)		   \
+#define print_vlan_ll_addrs(pkt, type, tci, len, src, dst, tagstrip)       \
 	if (CONFIG_NET_L2_ETHERNET_LOG_LEVEL >= LOG_LEVEL_DBG) {	   \
 		char out[sizeof("xx:xx:xx:xx:xx:xx")];			   \
 									   \
@@ -76,12 +104,14 @@ void net_eth_ipv6_mcast_to_mac_addr(const struct in6_addr *ipv6_addr,
 			 net_sprint_ll_addr((src)->addr,		   \
 					    sizeof(struct net_eth_addr))); \
 									   \
-		NET_DBG("iface %p src %s dst %s type 0x%x tag %d pri %d "  \
-			"len %zu",					   \
-			net_pkt_iface(pkt), log_strdup(out),		   \
-			log_strdup(net_sprint_ll_addr((dst)->addr,	   \
-					    sizeof(struct net_eth_addr))), \
+		NET_DBG("iface %d (%p) src %s dst %s type 0x%x "	   \
+			"tag %d %spri %d len %zu",			   \
+			net_if_get_by_iface(net_pkt_iface(pkt)),	   \
+			net_pkt_iface(pkt), out,			   \
+			net_sprint_ll_addr((dst)->addr,			   \
+				   sizeof(struct net_eth_addr)),	   \
 			type, net_eth_vlan_get_vid(tci),		   \
+			tagstrip ? "(stripped) " : "",			   \
 			net_eth_vlan_get_pcp(tci), (size_t)len);	   \
 	}
 #else
@@ -91,7 +121,15 @@ void net_eth_ipv6_mcast_to_mac_addr(const struct in6_addr *ipv6_addr,
 static inline void ethernet_update_length(struct net_if *iface,
 					  struct net_pkt *pkt)
 {
-	u16_t len;
+	uint16_t len;
+#ifdef CONFIG_NET_VLAN
+	const uint16_t min_len =
+		NET_ETH_MINIMAL_FRAME_SIZE - (net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_UNSPEC
+						      ? sizeof(struct net_eth_vlan_hdr)
+						      : sizeof(struct net_eth_hdr));
+#else
+	const uint16_t min_len = NET_ETH_MINIMAL_FRAME_SIZE - sizeof(struct net_eth_hdr);
+#endif
 
 	/* Let's check IP payload's length. If it's smaller than 46 bytes,
 	 * i.e. smaller than minimal Ethernet frame size minus ethernet
@@ -99,13 +137,15 @@ static inline void ethernet_update_length(struct net_if *iface,
 	 * frame size of 60 bytes. In that case, we need to get rid of it.
 	 */
 
-	if (net_pkt_family(pkt) == AF_INET) {
-		len = ntohs(NET_IPV4_HDR(pkt)->len);
+	if (net_pkt_family(pkt) == NET_AF_INET) {
+		len = net_ntohs(NET_IPV4_HDR(pkt)->len);
+	} else if (net_pkt_family(pkt) == NET_AF_INET6) {
+		len = net_ntohs(NET_IPV6_HDR(pkt)->len) + NET_IPV6H_LEN;
 	} else {
-		len = ntohs(NET_IPV6_HDR(pkt)->len) + NET_IPV6H_LEN;
+		return;
 	}
 
-	if (len < NET_ETH_MINIMAL_FRAME_SIZE - sizeof(struct net_eth_hdr)) {
+	if (len < min_len) {
 		struct net_buf *frag;
 
 		for (frag = pkt->frags; frag; frag = frag->frags) {
@@ -119,150 +159,621 @@ static inline void ethernet_update_length(struct net_if *iface,
 	}
 }
 
-static void ethernet_update_rx_stats(struct net_if *iface,
-				     struct net_pkt *pkt, size_t length)
+static void ethernet_update_rx_stats(struct net_if *iface __maybe_unused,
+				     size_t length __maybe_unused,
+				     bool dst_broadcast __maybe_unused,
+				     bool dst_eth_multicast __maybe_unused)
 {
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
-	struct net_eth_hdr *hdr = NET_ETH_HDR(pkt);
+	struct net_stats_eth *stats = eth_stats_get_common(iface);
 
-	eth_stats_update_bytes_rx(iface, length);
-	eth_stats_update_pkts_rx(iface);
+	if (stats == NULL) {
+		return;
+	}
 
-	if (net_eth_is_addr_broadcast(&hdr->dst)) {
-		eth_stats_update_broadcast_rx(iface);
-	} else if (net_eth_is_addr_multicast(&hdr->dst)) {
-		eth_stats_update_multicast_rx(iface);
+	stats->bytes.received += length;
+	stats->pkts.rx++;
+
+	if (dst_broadcast) {
+		stats->broadcast.rx++;
+	} else if (dst_eth_multicast) {
+		stats->multicast.rx++;
+	} else {
+		/* Unicast frame */
 	}
 #endif /* CONFIG_NET_STATISTICS_ETHERNET */
 }
+
+static inline bool eth_is_vlan_tag_stripped(struct net_if *iface)
+{
+	return (net_eth_get_hw_capabilities(iface) & ETHERNET_HW_VLAN_TAG_STRIP);
+}
+
+/* A priority-tagged frame carries the null VLAN ID (VID 0): its tag holds only
+ * priority information and no VLAN identifier (IEEE 802.1Q, Table 9-2), so
+ * the frame belongs to the interface itself. It is received and sent even
+ * when no VLAN is enabled on that interface.
+ */
+static bool eth_is_priority_tagged(struct net_pkt *pkt)
+{
+	struct net_eth_vlan_hdr *hdr_vlan = (struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
+
+	if (pkt->buffer->len < sizeof(struct net_eth_vlan_hdr)) {
+		return false;
+	}
+
+	return net_eth_vlan_get_vid(net_ntohs(hdr_vlan->vlan.tci)) == NET_VLAN_TAG_PRIORITY;
+}
+
+#if defined(CONFIG_NET_IPV4) || defined(CONFIG_NET_IPV6)
+/* Drop packet if it has broadcast destination MAC address but the IP
+ * address is not multicast or broadcast address. See RFC 1122 ch 3.3.6
+ *
+ * This runs after the Ethernet header has been pulled off the packet, so the
+ * destination MAC address is read from the link address stored in the packet
+ * and the IPv4 header is fetched through the cursor.
+ */
+static enum net_verdict ethernet_check_ipv4_bcast_addr(struct net_pkt *pkt)
+{
+	NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(ipv4_access, struct net_ipv4_hdr);
+	struct net_linkaddr *lladdr = net_pkt_lladdr_dst(pkt);
+	enum net_verdict verdict = NET_OK;
+	struct net_pkt_cursor cur;
+	struct net_ipv4_hdr *hdr;
+
+	if (IS_ENABLED(CONFIG_NET_L2_ETHERNET_ACCEPT_MISMATCH_L3_L2_ADDR)) {
+		return NET_OK;
+	}
+
+	if (lladdr->len != sizeof(struct net_eth_addr) ||
+	    !net_eth_is_addr_broadcast((struct net_eth_addr *)lladdr->addr)) {
+		return NET_OK;
+	}
+
+	net_pkt_cursor_backup(pkt, &cur);
+	net_pkt_cursor_init(pkt);
+
+	hdr = (struct net_ipv4_hdr *)net_pkt_get_data(pkt, &ipv4_access);
+	if (hdr == NULL ||
+	    !(net_ipv4_is_addr_mcast_raw(hdr->dst) ||
+	      net_ipv4_is_addr_bcast_raw(net_pkt_iface(pkt), hdr->dst))) {
+		verdict = NET_DROP;
+	}
+
+	net_pkt_cursor_restore(pkt, &cur);
+
+	return verdict;
+}
+#endif
+
+#if defined(NET_ETH_MCAST_FILTER_SUPPORTED)
+BUILD_ASSERT(NET_ETH_MCAST_FILTER_COUNT > 0,
+	     "No room for the L2 multicast addresses, increase "
+	     "CONFIG_NET_L2_ETHERNET_MCAST_FILTER_COUNT");
+
+/* Program the multicast address to the receive filter of the device. */
+static int ethernet_mcast_filter_set(struct net_if *iface,
+				     const struct net_eth_addr *mac_addr,
+				     bool is_joined)
+{
+	struct ethernet_config cfg = {
+		.filter = {
+			.set = is_joined,
+			.type = ETHERNET_FILTER_TYPE_DST_MAC_ADDRESS,
+		},
+	};
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *api;
+
+	NET_ASSERT(dev != NULL);
+
+	api = dev->api;
+
+	/* Make sure we're an ethernet device */
+	if (net_if_l2(iface) != &NET_L2_GET_NAME(ETHERNET)) {
+		return -ENOTSUP;
+	}
+
+	if (!(net_eth_get_hw_capabilities(iface) & ETHERNET_HW_FILTERING)) {
+		return -ENOTSUP;
+	}
+
+	if (api->set_config == NULL) {
+		return -ENOTSUP;
+	}
+
+	memcpy(&cfg.filter.mac_address, mac_addr, sizeof(cfg.filter.mac_address));
+
+	return api->set_config(dev, iface, ETHERNET_CONFIG_TYPE_FILTER, &cfg);
+}
+
+/* Protects the L2 multicast addresses of every interface. The interface lock
+ * is not used for this, as the addresses of a VLAN interface belong to the
+ * Ethernet interface it is attached to, and the lock of that interface would
+ * have to be taken with the lock of the VLAN interface held.
+ */
+static K_MUTEX_DEFINE(mcast_lock);
+
+/* A VLAN interface has no receive filter of its own, the groups belong to
+ * the Ethernet interface it is attached to.
+ */
+static struct net_if *ethernet_mcast_iface(struct net_if *iface)
+{
+	if (IS_ENABLED(CONFIG_NET_VLAN) && net_eth_is_vlan_interface(iface)) {
+		return net_eth_get_vlan_main(iface);
+	}
+
+	return iface;
+}
+
+/* Return the interface context if the L2 multicast addresses of the
+ * interface are tracked, NULL otherwise.
+ */
+static struct ethernet_context *ethernet_mcast_ctx(struct net_if *iface)
+{
+	if (net_if_l2(iface) != &NET_L2_GET_NAME(ETHERNET)) {
+		return NULL;
+	}
+
+	return net_if_l2_data(iface);
+}
+
+static struct net_eth_mcast_addr *ethernet_mcast_addr_find(
+	struct ethernet_context *ctx, const struct net_eth_addr *addr)
+{
+	ARRAY_FOR_EACH_PTR(ctx->mcast_addrs, maddr) {
+		if (maddr->is_used &&
+		    memcmp(&maddr->addr, addr, sizeof(*addr)) == 0) {
+			return maddr;
+		}
+	}
+
+	return NULL;
+}
+
+int net_eth_mcast_addr_add(struct net_if *iface, const struct net_eth_addr *addr)
+{
+	struct net_eth_mcast_addr *maddr, *free_slot = NULL;
+	struct ethernet_context *ctx;
+	bool program = false;
+	int ret = 0;
+
+	if (iface == NULL || addr == NULL) {
+		return -EINVAL;
+	}
+
+	iface = ethernet_mcast_iface(iface);
+	if (iface == NULL) {
+		return -ENOTSUP;
+	}
+
+	ctx = ethernet_mcast_ctx(iface);
+	if (ctx == NULL) {
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&mcast_lock, K_FOREVER);
+
+	maddr = ethernet_mcast_addr_find(ctx, addr);
+	if (maddr != NULL) {
+		atomic_inc(&maddr->atomic_ref);
+
+		NET_DBG("iface %d (%p) address %s already joined (ref %ld)",
+			net_if_get_by_iface(iface), iface,
+			net_sprint_ll_addr(addr->addr, sizeof(*addr)),
+			atomic_get(&maddr->atomic_ref));
+		goto out;
+	}
+
+	ARRAY_FOR_EACH_PTR(ctx->mcast_addrs, entry) {
+		if (!entry->is_used) {
+			free_slot = entry;
+			break;
+		}
+	}
+
+	if (free_slot == NULL) {
+		/* The address cannot be tracked, so it is not given to the
+		 * device either. Programming it without tracking it would
+		 * break the drivers that reprogram their whole filter from
+		 * net_eth_mcast_addr_foreach(), and the group would be lost
+		 * anyway as soon as another user of the same address leaves.
+		 */
+		NET_ERR("iface %d (%p) out of L2 multicast addresses (%d), "
+			"address %s not joined. Increase "
+			"CONFIG_NET_L2_ETHERNET_MCAST_FILTER_COUNT.",
+			net_if_get_by_iface(iface), iface,
+			NET_ETH_MCAST_FILTER_COUNT,
+			net_sprint_ll_addr(addr->addr, sizeof(*addr)));
+
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	free_slot->is_used = true;
+	free_slot->addr = *addr;
+	atomic_set(&free_slot->atomic_ref, 1);
+	program = true;
+
+	NET_DBG("iface %d (%p) address %s joined", net_if_get_by_iface(iface),
+		iface, net_sprint_ll_addr(addr->addr, sizeof(*addr)));
+
+out:
+	k_mutex_unlock(&mcast_lock);
+
+	/* The device is told about the group only when it is joined by the
+	 * first user, and the filter is programmed with the lock released as
+	 * the driver may block and may want to read the addresses back.
+	 *
+	 * A controller that has no receive filter passes the group up anyway,
+	 * so -ENOTSUP means that there was nothing to program and not that
+	 * the group was not joined. The address is tracked in either case,
+	 * which keeps net_eth_mcast_addr_foreach() telling the truth if the
+	 * device later reprograms its filter from it.
+	 */
+	if (program) {
+		ret = ethernet_mcast_filter_set(iface, addr, true);
+		if (ret == -ENOTSUP) {
+			return 0;
+		}
+
+		if (ret < 0) {
+			(void)net_eth_mcast_addr_rm(iface, addr);
+		}
+	}
+
+	return ret;
+}
+
+int net_eth_mcast_addr_rm(struct net_if *iface, const struct net_eth_addr *addr)
+{
+	struct net_eth_mcast_addr *maddr;
+	struct ethernet_context *ctx;
+	bool program = false;
+	int ret = 0;
+
+	if (iface == NULL || addr == NULL) {
+		return -EINVAL;
+	}
+
+	iface = ethernet_mcast_iface(iface);
+	if (iface == NULL) {
+		return -ENOTSUP;
+	}
+
+	ctx = ethernet_mcast_ctx(iface);
+	if (ctx == NULL) {
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&mcast_lock, K_FOREVER);
+
+	maddr = ethernet_mcast_addr_find(ctx, addr);
+	if (maddr == NULL) {
+		/* The group was never joined, so the device was never told
+		 * about it either and there is nothing to unset.
+		 */
+		ret = -ENOENT;
+		goto out;
+	}
+
+	if (atomic_dec(&maddr->atomic_ref) > 1) {
+		NET_DBG("iface %d (%p) address %s still in use (ref %ld)",
+			net_if_get_by_iface(iface), iface,
+			net_sprint_ll_addr(addr->addr, sizeof(*addr)),
+			atomic_get(&maddr->atomic_ref));
+		goto out;
+	}
+
+	maddr->is_used = false;
+	program = true;
+
+	NET_DBG("iface %d (%p) address %s left", net_if_get_by_iface(iface),
+		iface, net_sprint_ll_addr(addr->addr, sizeof(*addr)));
+
+out:
+	k_mutex_unlock(&mcast_lock);
+
+	/* Like when joining, a device that cannot filter has nothing to unset
+	 * and that is not a failure to leave the group.
+	 */
+	if (program) {
+		ret = ethernet_mcast_filter_set(iface, addr, false);
+		if (ret == -ENOTSUP) {
+			ret = 0;
+		}
+	}
+
+	return ret;
+}
+
+void net_eth_mcast_addr_foreach(struct net_if *iface,
+				net_eth_mcast_addr_cb_t cb, void *user_data)
+{
+	struct ethernet_context *ctx;
+
+	if (iface == NULL || cb == NULL) {
+		return;
+	}
+
+	iface = ethernet_mcast_iface(iface);
+	if (iface == NULL) {
+		return;
+	}
+
+	ctx = ethernet_mcast_ctx(iface);
+	if (ctx == NULL) {
+		return;
+	}
+
+	k_mutex_lock(&mcast_lock, K_FOREVER);
+
+	ARRAY_FOR_EACH_PTR(ctx->mcast_addrs, maddr) {
+		if (maddr->is_used) {
+			cb(iface, maddr, user_data);
+		}
+	}
+
+	k_mutex_unlock(&mcast_lock);
+}
+
+int net_eth_mcast_ip_addr_update(struct net_if *iface, const struct net_addr *addr, bool add)
+{
+	struct net_eth_addr mac_addr;
+
+	NET_ASSERT(iface != NULL);
+	NET_ASSERT(addr != NULL);
+
+	switch (addr->family) {
+#if defined(CONFIG_NET_IPV4)
+	case NET_AF_INET:
+		net_eth_ipv4_mcast_to_mac_addr(&addr->in_addr, &mac_addr);
+		break;
+#endif /* CONFIG_NET_IPV4 */
+#if defined(CONFIG_NET_IPV6)
+	case NET_AF_INET6:
+		net_eth_ipv6_mcast_to_mac_addr(&addr->in6_addr, &mac_addr);
+		break;
+#endif /* CONFIG_NET_IPV6 */
+	default:
+		return -EINVAL;
+	}
+
+	/* Several IP multicast addresses can map to the same link layer
+	 * address, so the group is tracked by the L2 to know when the device
+	 * really has to start or stop listening to it.
+	 */
+	if (add) {
+		return net_eth_mcast_addr_add(iface, &mac_addr);
+	}
+
+	return net_eth_mcast_addr_rm(iface, &mac_addr);
+}
+#endif /* NET_ETH_MCAST_FILTER_SUPPORTED */
 
 static enum net_verdict ethernet_recv(struct net_if *iface,
 				      struct net_pkt *pkt)
 {
 	struct ethernet_context *ctx = net_if_l2_data(iface);
+	uint8_t hdr_len = sizeof(struct net_eth_hdr);
+	size_t body_len;
 	struct net_eth_hdr *hdr = NET_ETH_HDR(pkt);
-	u8_t hdr_len = sizeof(struct net_eth_hdr);
-	u16_t type = ntohs(hdr->type);
+	enum net_verdict verdict = NET_CONTINUE;
+	bool is_vlan_pkt = false;
+	bool handled = false;
 	struct net_linkaddr *lladdr;
-	sa_family_t family;
+	struct net_linkaddr *mac_addr;
+	uint16_t type;
+	bool dst_broadcast, dst_eth_multicast, dst_iface_addr;
+	struct net_if *iface_eth = iface;
 
-	if (net_eth_is_vlan_enabled(ctx, iface) &&
-	    type == NET_ETH_PTYPE_VLAN) {
-		struct net_eth_vlan_hdr *hdr_vlan =
-			(struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
-
-		net_pkt_set_vlan_tci(pkt, ntohs(hdr_vlan->vlan.tci));
-		type = ntohs(hdr_vlan->type);
-		hdr_len = sizeof(struct net_eth_vlan_hdr);
-	}
-
-	switch (type) {
-	case NET_ETH_PTYPE_IP:
-	case NET_ETH_PTYPE_ARP:
-		net_pkt_set_family(pkt, AF_INET);
-		family = AF_INET;
-		break;
-	case NET_ETH_PTYPE_IPV6:
-		net_pkt_set_family(pkt, AF_INET6);
-		family = AF_INET6;
-		break;
-#if defined(CONFIG_NET_GPTP)
-	case NET_ETH_PTYPE_PTP:
-		family = AF_UNSPEC;
-		break;
-#endif
-	case NET_ETH_PTYPE_LLDP:
-#if defined(CONFIG_NET_LLDP)
-		net_buf_pull(pkt->frags, hdr_len);
-		return net_lldp_recv(iface, pkt);
-#else
-		NET_DBG("LLDP Rx agent not enabled");
-		goto drop;
-#endif
-	default:
-		NET_DBG("Unknown hdr type 0x%04x iface %p", type, iface);
+	/* This expects that the Ethernet header is in the first net_buf
+	 * fragment. This is a safe expectation here as it would not make
+	 * any sense to split the Ethernet header to two net_buf's by the
+	 * Ethernet driver.
+	 */
+	if (hdr == NULL || pkt->buffer->len < hdr_len) {
 		goto drop;
 	}
 
 	/* Set the pointers to ll src and dst addresses */
-	lladdr = net_pkt_lladdr_src(pkt);
-	lladdr->addr = hdr->src.addr;
-	lladdr->len = sizeof(struct net_eth_addr);
-	lladdr->type = NET_LINK_ETHERNET;
+	(void)net_linkaddr_create(net_pkt_lladdr_src(pkt), hdr->src.addr,
+				  sizeof(struct net_eth_addr), NET_LINK_ETHERNET);
+
+	(void)net_linkaddr_create(net_pkt_lladdr_dst(pkt), hdr->dst.addr,
+				  sizeof(struct net_eth_addr), NET_LINK_ETHERNET);
+
+	if (IS_ENABLED(CONFIG_NET_ETHERNET_BRIDGE) && net_eth_iface_is_bridged(ctx)) {
+		verdict = eth_bridge_input_process(iface, pkt, &iface);
+		if (verdict == NET_DROP) {
+			goto drop;
+		}
+	}
+
+	type = net_ntohs(hdr->type);
+
+	if (IS_ENABLED(CONFIG_NET_VLAN) && type == NET_ETH_PTYPE_VLAN) {
+		if ((net_eth_is_vlan_enabled(ctx, iface) || eth_is_priority_tagged(pkt)) &&
+		    !eth_is_vlan_tag_stripped(iface)) {
+			struct net_eth_vlan_hdr *hdr_vlan =
+				(struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
+			struct net_if *vlan_iface;
+
+			/* The frame was only checked to hold a non-tagged
+			 * Ethernet header so far. Make sure the larger VLAN
+			 * header is fully present before reading the tag out
+			 * of it and before pulling it below.
+			 */
+			if (pkt->buffer->len < sizeof(struct net_eth_vlan_hdr)) {
+				NET_DBG("Dropping frame, truncated VLAN header");
+				goto drop;
+			}
+
+			net_pkt_set_vlan_tci(pkt, net_ntohs(hdr_vlan->vlan.tci));
+			type = net_ntohs(hdr_vlan->type);
+			hdr_len = sizeof(struct net_eth_vlan_hdr);
+			is_vlan_pkt = true;
+
+			/* If we receive a packet with a VLAN tag, for that we don't
+			 * have a VLAN interface, drop the packet.
+			 */
+			vlan_iface = net_eth_get_vlan_iface(iface,
+							    net_pkt_vlan_tag(pkt));
+			if (vlan_iface == NULL) {
+				NET_DBG("Dropping frame, no VLAN interface for tag %d",
+					net_pkt_vlan_tag(pkt));
+				goto drop;
+			}
+
+			net_pkt_set_iface(pkt, vlan_iface);
+
+			if (net_if_l2(net_pkt_iface(pkt)) == NULL) {
+				goto drop;
+			}
+
+			if (net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_PRIORITY) {
+				/* We could call VLAN interface directly but then the
+				 * interface statistics would not get updated so route
+				 * the call via Virtual L2 layer.
+				 */
+				if (net_if_l2(net_pkt_iface(pkt))->recv != NULL) {
+					verdict = net_if_l2(net_pkt_iface(pkt))->recv(iface, pkt);
+					if (verdict == NET_DROP) {
+						goto drop;
+					}
+				}
+			}
+		}
+	}
 
 	lladdr = net_pkt_lladdr_dst(pkt);
-	lladdr->addr = hdr->dst.addr;
-	lladdr->len = sizeof(struct net_eth_addr);
-	lladdr->type = NET_LINK_ETHERNET;
+	mac_addr = net_if_get_link_addr(iface);
 
-	if (net_eth_is_vlan_enabled(ctx, iface)) {
-		struct net_eth_vlan_hdr *hdr_vlan __unused =
-			(struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
+	NET_ASSERT(mac_addr != NULL);
 
-		print_vlan_ll_addrs(pkt, type, ntohs(hdr_vlan->vlan.tci),
+	net_pkt_set_ll_proto_type(pkt, type);
+	dst_broadcast = net_eth_is_addr_broadcast((struct net_eth_addr *)lladdr->addr);
+	dst_eth_multicast = net_eth_is_addr_multicast((struct net_eth_addr *)lladdr->addr);
+	dst_iface_addr = net_linkaddr_cmp(mac_addr, lladdr);
+
+	if (is_vlan_pkt) {
+		print_vlan_ll_addrs(pkt, type, net_pkt_vlan_tci(pkt),
 				    net_pkt_get_len(pkt),
 				    net_pkt_lladdr_src(pkt),
-				    net_pkt_lladdr_dst(pkt));
+				    net_pkt_lladdr_dst(pkt),
+				    eth_is_vlan_tag_stripped(iface));
 	} else {
 		print_ll_addrs(pkt, type, net_pkt_get_len(pkt),
 			       net_pkt_lladdr_src(pkt),
 			       net_pkt_lladdr_dst(pkt));
 	}
 
-	if (!net_eth_is_addr_broadcast((struct net_eth_addr *)lladdr->addr) &&
-	    !net_eth_is_addr_multicast((struct net_eth_addr *)lladdr->addr) &&
-	    !net_eth_is_addr_lldp_multicast(
-		    (struct net_eth_addr *)lladdr->addr) &&
-	    !net_linkaddr_cmp(net_if_get_link_addr(iface), lladdr)) {
+	if (!(dst_broadcast || dst_eth_multicast || dst_iface_addr)) {
 		/* The ethernet frame is not for me as the link addresses
 		 * are different.
 		 */
 		NET_DBG("Dropping frame, not for me [%s]",
-			log_strdup(net_sprint_ll_addr(
-					   net_if_get_link_addr(iface)->addr,
-					   sizeof(struct net_eth_addr))));
+			net_sprint_ll_addr(mac_addr->addr,
+					   sizeof(struct net_eth_addr)));
 		goto drop;
 	}
 
-	ethernet_update_rx_stats(iface, pkt, net_pkt_get_len(pkt));
-
+	/* Get rid of the Ethernet header. */
 	net_buf_pull(pkt->frags, hdr_len);
 
-#ifdef CONFIG_NET_ARP
-	if (family == AF_INET && type == NET_ETH_PTYPE_ARP) {
-		NET_DBG("ARP packet from %s received",
-			log_strdup(net_sprint_ll_addr(
-					   (u8_t *)hdr->src.addr,
-					   sizeof(struct net_eth_addr))));
-#ifdef CONFIG_NET_IPV4_AUTO
-		if (net_ipv4_autoconf_input(iface, pkt) == NET_DROP) {
-			return NET_DROP;
+	body_len = net_pkt_get_len(pkt);
+
+	STRUCT_SECTION_FOREACH(net_l3_register, l3) {
+		if (l3->ptype != type || l3->l2 != &NET_L2_GET_NAME(ETHERNET) ||
+		    l3->handler == NULL) {
+			continue;
 		}
-#endif
-		return net_arp_input(pkt, hdr);
+
+		NET_DBG("Calling L3 %s handler for type 0x%04x iface %d (%p)",
+			l3->name, type, net_if_get_by_iface(iface), iface);
+
+		verdict = l3->handler(iface, type, pkt);
+		if (verdict == NET_OK) {
+			/* the packet was consumed by the l3-handler */
+			goto out;
+		} else if (verdict == NET_DROP) {
+			NET_DBG("Dropping frame, packet rejected by %s", l3->name);
+			goto drop;
+		}
+
+		/* The packet will be processed further by IP-stack
+		 * when NET_CONTINUE is returned
+		 */
+		handled = true;
+		break;
 	}
-#endif
 
-#if defined(CONFIG_NET_GPTP)
-	if (type == NET_ETH_PTYPE_PTP) {
-		return net_gptp_recv(iface, pkt);
+	if (!handled) {
+		if (IS_ENABLED(CONFIG_NET_ETHERNET_FORWARD_UNRECOGNISED_ETHERTYPE)) {
+			net_pkt_set_family(pkt, NET_AF_UNSPEC);
+		} else {
+			NET_DBG("Unknown hdr type 0x%04x iface %d (%p)", type,
+				net_if_get_by_iface(iface), iface);
+			eth_stats_update_unknown_protocol(iface_eth);
+
+			/* The frame is valid, there is only no handler for its
+			 * type, and unknown_protocol counts it. Consume it here,
+			 * as NET_DROP would also count it as a processing error.
+			 */
+			net_pkt_unref(pkt);
+			return NET_OK;
+		}
 	}
-#endif
 
-	ethernet_update_length(iface, pkt);
+	if (type != NET_ETH_PTYPE_EAPOL) {
+		ethernet_update_length(iface, pkt);
+	}
 
-	return NET_CONTINUE;
+out:
+	ethernet_update_rx_stats(iface_eth, body_len + hdr_len, dst_broadcast, dst_eth_multicast);
+	return verdict;
 drop:
-	eth_stats_update_errors_rx(iface);
+	eth_stats_update_errors_rx(iface_eth);
 	return NET_DROP;
 }
 
+#if defined(CONFIG_NET_IPV4) || defined(CONFIG_NET_IPV6)
+static enum net_verdict ethernet_ip_recv(struct net_if *iface,
+					 uint16_t ptype,
+					 struct net_pkt *pkt)
+{
+	ARG_UNUSED(iface);
+
+	if (ptype == NET_ETH_PTYPE_IP) {
+		if (ethernet_check_ipv4_bcast_addr(pkt) == NET_DROP) {
+			return NET_DROP;
+		}
+
+		net_pkt_set_family(pkt, NET_AF_INET);
+	} else if (ptype == NET_ETH_PTYPE_IPV6) {
+		net_pkt_set_family(pkt, NET_AF_INET6);
+	} else {
+		return NET_DROP;
+	}
+
+	return NET_CONTINUE;
+}
+#endif /* CONFIG_NET_IPV4 || CONFIG_NET_IPV6 */
+
 #ifdef CONFIG_NET_IPV4
+ETH_NET_L3_REGISTER(IPv4, NET_ETH_PTYPE_IP, ethernet_ip_recv);
+#endif
+
+#if defined(CONFIG_NET_IPV6)
+ETH_NET_L3_REGISTER(IPv6, NET_ETH_PTYPE_IPV6, ethernet_ip_recv);
+#endif /* CONFIG_NET_IPV6 */
+
+#if defined(CONFIG_NET_IPV4)
 static inline bool ethernet_ipv4_dst_is_broadcast_or_mcast(struct net_pkt *pkt)
 {
-	if (net_ipv4_is_addr_bcast(net_pkt_iface(pkt),
-				   &NET_IPV4_HDR(pkt)->dst) ||
-	    NET_IPV4_HDR(pkt)->dst.s4_addr[0] == 224U) {
+	if (net_ipv4_is_addr_bcast_raw(net_pkt_iface(pkt),
+				       NET_IPV4_HDR(pkt)->dst) ||
+	    net_ipv4_is_addr_mcast_raw(NET_IPV4_HDR(pkt)->dst)) {
 		return true;
 	}
 
@@ -272,17 +783,11 @@ static inline bool ethernet_ipv4_dst_is_broadcast_or_mcast(struct net_pkt *pkt)
 static bool ethernet_fill_in_dst_on_ipv4_mcast(struct net_pkt *pkt,
 					       struct net_eth_addr *dst)
 {
-	if (net_pkt_family(pkt) == AF_INET &&
-	    NET_IPV4_HDR(pkt)->dst.s4_addr[0] == 224U) {
+	if (net_pkt_family(pkt) == NET_AF_INET &&
+	    net_ipv4_is_addr_mcast_raw(NET_IPV4_HDR(pkt)->dst)) {
 		/* Multicast address */
-		dst->addr[0] = 0x01;
-		dst->addr[1] = 0x00;
-		dst->addr[2] = 0x5e;
-		dst->addr[3] = NET_IPV4_HDR(pkt)->dst.s4_addr[1];
-		dst->addr[4] = NET_IPV4_HDR(pkt)->dst.s4_addr[2];
-		dst->addr[5] = NET_IPV4_HDR(pkt)->dst.s4_addr[3];
-
-		dst->addr[3] &= 0x7f;
+		net_eth_ipv4_mcast_to_mac_addr(
+			(struct net_in_addr *)NET_IPV4_HDR(pkt)->dst, dst);
 
 		return true;
 	}
@@ -290,54 +795,58 @@ static bool ethernet_fill_in_dst_on_ipv4_mcast(struct net_pkt *pkt,
 	return false;
 }
 
-static struct net_pkt *ethernet_ll_prepare_on_ipv4(struct net_if *iface,
-						   struct net_pkt *pkt)
+static int ethernet_ll_prepare_on_ipv4(struct net_if *iface,
+				       struct net_pkt *pkt,
+				       struct net_pkt **out)
 {
-	if (net_pkt_ipv4_auto(pkt)) {
-		return pkt;
+	struct ethernet_context *ctx = net_if_l2_data(iface);
+	__maybe_unused const struct net_in_addr *request_ip = net_pkt_ipv4_ll_resolve_addr(pkt);
+
+	if (IS_ENABLED(CONFIG_NET_VLAN) &&
+	    net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_UNSPEC &&
+	    net_eth_is_vlan_enabled(ctx, net_pkt_iface(pkt))) {
+		iface = net_eth_get_vlan_iface(iface,
+					       net_pkt_vlan_tag(pkt));
+		net_pkt_set_iface(pkt, iface);
+	}
+
+	if (net_pkt_lladdr_dst(pkt)->len > 0U) {
+		return NET_ARP_COMPLETE;
 	}
 
 	if (ethernet_ipv4_dst_is_broadcast_or_mcast(pkt)) {
-		return pkt;
+		return NET_ARP_COMPLETE;
 	}
 
 	if (IS_ENABLED(CONFIG_NET_ARP)) {
-		struct net_pkt *arp_pkt;
+		struct net_in_addr addr;
 
-		arp_pkt = net_arp_prepare(pkt, &NET_IPV4_HDR(pkt)->dst, NULL);
-		if (!arp_pkt) {
-			return NULL;
+		if (request_ip == NULL) {
+			net_ipv4_addr_copy_raw((uint8_t *)&addr, NET_IPV4_HDR(pkt)->dst);
+			request_ip = &addr;
 		}
 
-		if (pkt != arp_pkt) {
-			NET_DBG("Sending arp pkt %p (orig %p) to iface %p",
-				arp_pkt, pkt, iface);
-			net_pkt_unref(pkt);
-			return arp_pkt;
-		}
-
-		NET_DBG("Found ARP entry, sending pkt %p to iface %p",
-			pkt, iface);
+		return net_arp_prepare(pkt, (struct net_in_addr *)request_ip, NULL, out);
 	}
 
-	return pkt;
+	return NET_ARP_COMPLETE;
 }
 #else
 #define ethernet_ipv4_dst_is_broadcast_or_mcast(...) false
 #define ethernet_fill_in_dst_on_ipv4_mcast(...) false
-#define ethernet_ll_prepare_on_ipv4(...) NULL
+#define ethernet_ll_prepare_on_ipv4(...) NET_ARP_COMPLETE
 #endif /* CONFIG_NET_IPV4 */
 
 #ifdef CONFIG_NET_IPV6
 static bool ethernet_fill_in_dst_on_ipv6_mcast(struct net_pkt *pkt,
 					       struct net_eth_addr *dst)
 {
-	if (net_pkt_family(pkt) == AF_INET6 &&
-	    net_ipv6_is_addr_mcast(&NET_IPV6_HDR(pkt)->dst)) {
-		memcpy(dst, (u8_t *)multicast_eth_addr.addr,
+	if (net_pkt_family(pkt) == NET_AF_INET6 &&
+	    net_ipv6_is_addr_mcast_raw(NET_IPV6_HDR(pkt)->dst)) {
+		memcpy(dst, (uint8_t *)multicast_eth_addr.addr,
 		       sizeof(struct net_eth_addr) - 4);
-		memcpy((u8_t *)dst + 2,
-		       (u8_t *)(&NET_IPV6_HDR(pkt)->dst) + 12,
+		memcpy((uint8_t *)dst + 2,
+		       NET_IPV6_HDR(pkt)->dst + 12,
 		       sizeof(struct net_eth_addr) - 2);
 
 		return true;
@@ -349,98 +858,68 @@ static bool ethernet_fill_in_dst_on_ipv6_mcast(struct net_pkt *pkt,
 #define ethernet_fill_in_dst_on_ipv6_mcast(...) false
 #endif /* CONFIG_NET_IPV6 */
 
-#if defined(CONFIG_NET_VLAN)
-static enum net_verdict set_vlan_tag(struct ethernet_context *ctx,
-				     struct net_if *iface,
-				     struct net_pkt *pkt)
+static inline size_t get_reserve_ll_header_size(bool is_vlan)
 {
-	int i;
-
-	if (net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_UNSPEC) {
-		return NET_OK;
+	if (!IS_ENABLED(CONFIG_NET_L2_ETHERNET_RESERVE_HEADER)) {
+		return 0U;
 	}
 
-#if defined(CONFIG_NET_IPV6)
-	if (net_pkt_family(pkt) == AF_INET6) {
-		struct net_if *target;
-
-		if (net_if_ipv6_addr_lookup(&NET_IPV6_HDR(pkt)->src,
-					    &target)) {
-			if (target != iface) {
-				NET_DBG("Iface %p should be %p", iface,
-					target);
-
-				iface = target;
-			}
-		}
-	}
-#endif
-
-#if defined(CONFIG_NET_IPV4)
-	if (net_pkt_family(pkt) == AF_INET) {
-		struct net_if *target;
-
-		if (net_if_ipv4_addr_lookup(&NET_IPV4_HDR(pkt)->src,
-					    &target)) {
-			if (target != iface) {
-				NET_DBG("Iface %p should be %p", iface,
-					target);
-				iface = target;
-			}
-		}
-	}
-#endif
-
-	for (i = 0; i < CONFIG_NET_VLAN_COUNT; i++) {
-		if (ctx->vlan[i].tag == NET_VLAN_TAG_UNSPEC ||
-		    ctx->vlan[i].iface != iface) {
-			continue;
-		}
-
-		/* Depending on source address, use the proper network
-		 * interface when sending.
-		 */
-		net_pkt_set_vlan_tag(pkt, ctx->vlan[i].tag);
-
-		return NET_OK;
-	}
-
-	return NET_DROP;
+	return is_vlan ? sizeof(struct net_eth_vlan_hdr) : sizeof(struct net_eth_hdr);
 }
-
-static void set_vlan_priority(struct ethernet_context *ctx,
-			      struct net_pkt *pkt)
-{
-	u8_t vlan_priority;
-
-	vlan_priority = net_priority2vlan(net_pkt_priority(pkt));
-	net_pkt_set_vlan_priority(pkt, vlan_priority);
-}
-#else
-#define set_vlan_tag(...) NET_DROP
-#define set_vlan_priority(...)
-#endif /* CONFIG_NET_VLAN */
 
 static struct net_buf *ethernet_fill_header(struct ethernet_context *ctx,
+					    struct net_if *iface,
 					    struct net_pkt *pkt,
-					    u32_t ptype)
+					    uint32_t ptype)
 {
 	struct net_buf *hdr_frag;
-	struct net_eth_hdr *hdr;
+	size_t reserve_ll_header;
+	size_t hdr_len;
+	bool is_vlan;
 
-	hdr_frag = net_pkt_get_frag(pkt, NET_BUF_TIMEOUT);
-	if (!hdr_frag) {
-		return NULL;
+	is_vlan = IS_ENABLED(CONFIG_NET_VLAN) && (net_pkt_vlan_tag(pkt) != NET_VLAN_TAG_UNSPEC) &&
+		  (net_eth_is_vlan_enabled(ctx, iface) ||
+		   (net_pkt_vlan_tag(pkt) == NET_VLAN_TAG_PRIORITY));
+
+	reserve_ll_header = get_reserve_ll_header_size(is_vlan);
+	if ((reserve_ll_header > 0) && (reserve_ll_header <= net_buf_headroom(pkt->buffer))) {
+		hdr_len = reserve_ll_header;
+		hdr_frag = pkt->buffer;
+	} else {
+		/*
+		 * Packets can be allocated by a different L2 and forwarded to
+		 * Ethernet. Such packets do not have the Ethernet header space
+		 * reserved by ethernet_l2_alloc(), so use a separate fragment.
+		 */
+		reserve_ll_header = 0U;
+		hdr_len = IS_ENABLED(CONFIG_NET_VLAN) ?
+			sizeof(struct net_eth_vlan_hdr) :
+			sizeof(struct net_eth_hdr);
+
+		hdr_frag = net_pkt_get_frag(pkt, hdr_len, NET_BUF_TIMEOUT);
+		if (!hdr_frag) {
+			return NULL;
+		}
 	}
 
-	if (IS_ENABLED(CONFIG_NET_VLAN) &&
-	    net_eth_is_vlan_enabled(ctx, net_pkt_iface(pkt))) {
+	if (is_vlan) {
 		struct net_eth_vlan_hdr *hdr_vlan;
+
+		NET_ASSERT(hdr_len >= sizeof(struct net_eth_vlan_hdr));
+		hdr_len = sizeof(struct net_eth_vlan_hdr);
+
+		if (reserve_ll_header == 0U) {
+			net_buf_add(hdr_frag, hdr_len);
+		} else {
+			/* Make room for the header */
+			net_buf_push(pkt->buffer, hdr_len);
+		}
 
 		hdr_vlan = (struct net_eth_vlan_hdr *)(hdr_frag->data);
 
-		if (!ethernet_fill_in_dst_on_ipv4_mcast(pkt, &hdr_vlan->dst) &&
-		    !ethernet_fill_in_dst_on_ipv6_mcast(pkt, &hdr_vlan->dst)) {
+		if (ptype == net_htons(NET_ETH_PTYPE_ARP) ||
+		    (!ethernet_fill_in_dst_on_ipv4_mcast(pkt, &hdr_vlan->dst) &&
+		     !ethernet_fill_in_dst_on_ipv6_mcast(pkt, &hdr_vlan->dst))) {
 			memcpy(&hdr_vlan->dst, net_pkt_lladdr_dst(pkt)->addr,
 			       sizeof(struct net_eth_addr));
 		}
@@ -449,18 +928,31 @@ static struct net_buf *ethernet_fill_header(struct ethernet_context *ctx,
 		       sizeof(struct net_eth_addr));
 
 		hdr_vlan->type = ptype;
-		hdr_vlan->vlan.tpid = htons(NET_ETH_PTYPE_VLAN);
-		hdr_vlan->vlan.tci = htons(net_pkt_vlan_tci(pkt));
+		hdr_vlan->vlan.tpid = net_htons(NET_ETH_PTYPE_VLAN);
+		hdr_vlan->vlan.tci = net_htons(net_pkt_vlan_tci(pkt));
 
-		print_vlan_ll_addrs(pkt, ntohs(hdr_vlan->type),
+		print_vlan_ll_addrs(pkt, net_ntohs(hdr_vlan->type),
 				    net_pkt_vlan_tci(pkt),
-				    hdr_frag->len,
-				    &hdr_vlan->src, &hdr_vlan->dst);
+				    hdr_len,
+				    &hdr_vlan->src, &hdr_vlan->dst, false);
 	} else {
+		struct net_eth_hdr *hdr;
+
+		NET_ASSERT(hdr_len >= sizeof(struct net_eth_hdr));
+		hdr_len = sizeof(struct net_eth_hdr);
+
+		if (reserve_ll_header == 0U) {
+			net_buf_add(hdr_frag, hdr_len);
+		} else {
+			/* Make room for the header */
+			net_buf_push(pkt->buffer, hdr_len);
+		}
+
 		hdr = (struct net_eth_hdr *)(hdr_frag->data);
 
-		if (!ethernet_fill_in_dst_on_ipv4_mcast(pkt, &hdr->dst) &&
-		    !ethernet_fill_in_dst_on_ipv6_mcast(pkt, &hdr->dst)) {
+		if (ptype == net_htons(NET_ETH_PTYPE_ARP) ||
+		    (!ethernet_fill_in_dst_on_ipv4_mcast(pkt, &hdr->dst) &&
+		     !ethernet_fill_in_dst_on_ipv6_mcast(pkt, &hdr->dst))) {
 			memcpy(&hdr->dst, net_pkt_lladdr_dst(pkt)->addr,
 			       sizeof(struct net_eth_addr));
 		}
@@ -469,151 +961,230 @@ static struct net_buf *ethernet_fill_header(struct ethernet_context *ctx,
 		       sizeof(struct net_eth_addr));
 
 		hdr->type = ptype;
-		net_buf_add(hdr_frag, sizeof(struct net_eth_hdr));
 
-		print_ll_addrs(pkt, ntohs(hdr->type),
-			       hdr_frag->len, &hdr->src, &hdr->dst);
+		print_ll_addrs(pkt, net_ntohs(hdr->type),
+			       hdr_len, &hdr->src, &hdr->dst);
 	}
 
-	net_pkt_frag_insert(pkt, hdr_frag);
+	if (reserve_ll_header == 0U) {
+		net_pkt_frag_insert(pkt, hdr_frag);
+	}
 
 	return hdr_frag;
 }
 
+static void ethernet_update_tx_stats(struct net_if *iface __maybe_unused,
+				     struct net_pkt *pkt __maybe_unused)
+{
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
-static void ethernet_update_tx_stats(struct net_if *iface, struct net_pkt *pkt)
-{
 	struct net_eth_hdr *hdr = NET_ETH_HDR(pkt);
+	struct net_stats_eth *stats = eth_stats_get_common(iface);
 
-	eth_stats_update_bytes_tx(iface, net_pkt_get_len(pkt));
-	eth_stats_update_pkts_tx(iface);
-
-	if (net_eth_is_addr_multicast(&hdr->dst)) {
-		eth_stats_update_multicast_tx(iface);
-	} else if (net_eth_is_addr_broadcast(&hdr->dst)) {
-		eth_stats_update_broadcast_tx(iface);
+	if (stats == NULL) {
+		return;
 	}
-}
+
+	stats->bytes.sent += net_pkt_get_len(pkt);
+	stats->pkts.tx++;
+
+	if (net_eth_is_addr_broadcast(&hdr->dst)) {
+		stats->broadcast.tx++;
+	} else if (net_eth_is_addr_multicast(&hdr->dst)) {
+		stats->multicast.tx++;
+	} else {
+		/* Unicast frame */
+	}
 #endif /* CONFIG_NET_STATISTICS_ETHERNET */
-
-static void ethernet_remove_l2_header(struct net_pkt *pkt)
-{
-	struct net_buf *buf;
-
-	/* Remove the buffer added in ethernet_fill_header() */
-	buf = pkt->buffer;
-	pkt->buffer = buf->frags;
-	buf->frags = NULL;
-
-	net_pkt_frag_unref(buf);
 }
 
 static int ethernet_send(struct net_if *iface, struct net_pkt *pkt)
 {
-	const struct ethernet_api *api = net_if_get_device(iface)->driver_api;
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *api;
 	struct ethernet_context *ctx = net_if_l2_data(iface);
-	u16_t ptype;
+	uint16_t ptype = net_htons(net_pkt_ll_proto_type(pkt));
+	struct net_pkt *orig_pkt = pkt;
+#if defined(CONFIG_NET_ARP) && defined(CONFIG_NET_NATIVE)
+	struct net_in_addr arp_dst = {0};
+#endif
 	int ret;
 
-	if (IS_ENABLED(CONFIG_NET_IPV4) &&
-	    net_pkt_family(pkt) == AF_INET) {
-		struct net_pkt *tmp;
+	NET_ASSERT(dev != NULL);
 
-		tmp = ethernet_ll_prepare_on_ipv4(iface, pkt);
-		if (!tmp) {
-			ret = -ENOMEM;
-			goto error;
-		} else if (IS_ENABLED(CONFIG_NET_ARP) && tmp != pkt) {
-			/* Original pkt got queued and is replaced
-			 * by an ARP request packet.
-			 */
-			pkt = tmp;
-			ptype = htons(NET_ETH_PTYPE_ARP);
-			net_pkt_set_family(pkt, AF_INET);
-		} else {
-			ptype = htons(NET_ETH_PTYPE_IP);
-		}
-	} else if (IS_ENABLED(CONFIG_NET_IPV6) &&
-		   net_pkt_family(pkt) == AF_INET6) {
-		ptype = htons(NET_ETH_PTYPE_IPV6);
-	} else if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET) &&
-		   net_pkt_family(pkt) == AF_PACKET) {
+	api = dev->api;
+
+	NET_ASSERT(api != NULL);
+	NET_ASSERT(api->send != NULL);
+
+	/* We are trying to send a packet that is from bridge interface,
+	 * so all the bits and pieces should be there (like Ethernet header etc)
+	 * so just send it.
+	 */
+	if (IS_ENABLED(CONFIG_NET_ETHERNET_BRIDGE) && net_pkt_is_l2_bridged(pkt)) {
 		goto send;
-	} else if (IS_ENABLED(CONFIG_NET_GPTP) && net_pkt_is_gptp(pkt)) {
-		ptype = htons(NET_ETH_PTYPE_PTP);
-	} else if (IS_ENABLED(CONFIG_NET_LLDP) && net_pkt_is_lldp(pkt)) {
-		ptype = htons(NET_ETH_PTYPE_LLDP);
-	} else if (IS_ENABLED(CONFIG_NET_ARP)) {
-		/* Unktown type: Unqueued pkt is an ARP reply.
-		 */
-		ptype = htons(NET_ETH_PTYPE_ARP);
-		net_pkt_set_family(pkt, AF_INET);
-	} else {
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV4) && net_pkt_family(pkt) == NET_AF_INET &&
+	    net_pkt_ll_proto_type(pkt) == NET_ETH_PTYPE_IP) {
+		if (!net_pkt_ipv4_acd(pkt)) {
+			struct net_pkt *arp;
+
+			ret = ethernet_ll_prepare_on_ipv4(iface, pkt, &arp);
+			if (ret == NET_ARP_COMPLETE) {
+				/* ARP resolution complete, packet ready to send */
+				NET_DBG("Found ARP entry, sending pkt %p to iface %d (%p)",
+					pkt, net_if_get_by_iface(iface), iface);
+			} else if (ret == NET_ARP_PKT_REPLACED) {
+				/* pkt is replaced by an ARP request. ARP holds
+				 * its own reference on pkt only if it queued it,
+				 * so the caller's reference is kept until the
+				 * request has been sent.
+				 */
+				NET_DBG("Sending arp pkt %p (orig %p) to iface %d (%p)",
+					arp, pkt, net_if_get_by_iface(iface), iface);
+#if defined(CONFIG_NET_ARP) && defined(CONFIG_NET_NATIVE)
+				/* Saved before the Ethernet header is added. */
+				memcpy(&arp_dst, NET_ARP_HDR(arp)->dst_ipaddr, sizeof(arp_dst));
+#endif
+				pkt = arp;
+				ptype = net_htons(net_pkt_ll_proto_type(pkt));
+			} else if (ret == NET_ARP_PKT_QUEUED) {
+				/* Original pkt got queued, pending resolution
+				 * of an ongoing ARP request.
+				 */
+				NET_DBG("Pending ARP request, pkt %p queued", pkt);
+				net_pkt_unref(pkt);
+				ret = 0;
+				goto error;
+			} else {
+				__ASSERT_NO_MSG(ret < 0);
+				goto error;
+			}
+		}
+	} else if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET) &&
+		   net_pkt_family(pkt) == NET_AF_PACKET) {
+		struct net_context *context = net_pkt_context(pkt);
+
+		if (!(context && net_context_get_type(context) == NET_SOCK_DGRAM)) {
+			/* Raw packet, just send it */
+			goto send;
+		}
+	}
+
+	if (ptype == 0) {
+		/* Caller of this function has not set the ptype */
+		NET_ERR("No protocol set for pkt %p", pkt);
 		ret = -ENOTSUP;
 		goto error;
 	}
 
 	/* If the ll dst addr has not been set before, let's assume
-	 * temporarly it's a broadcast one. When filling the header,
+	 * temporarily it's a broadcast one. When filling the header,
 	 * it might detect this should be multicast and act accordingly.
 	 */
-	if (!net_pkt_lladdr_dst(pkt)->addr) {
-		net_pkt_lladdr_dst(pkt)->addr = (u8_t *)broadcast_eth_addr.addr;
-		net_pkt_lladdr_dst(pkt)->len = sizeof(struct net_eth_addr);
+	if (net_pkt_lladdr_dst(pkt)->len == 0) {
+		(void)net_linkaddr_set(net_pkt_lladdr_dst(pkt),
+				       broadcast_eth_addr.addr,
+				       sizeof(struct net_eth_addr));
 	}
 
-	if (IS_ENABLED(CONFIG_NET_VLAN) &&
-	    net_eth_is_vlan_enabled(ctx, iface)) {
-		if (set_vlan_tag(ctx, iface, pkt) == NET_DROP) {
-			ret = -EINVAL;
-			goto error;
-		}
-
-		set_vlan_priority(ctx, pkt);
-	}
-
-	/* Then set the ethernet header.
+	/* Then set the ethernet header. Note that the iface parameter tells
+	 * where we are actually sending the packet. The interface in net_pkt
+	 * is used to determine if the VLAN header is added to Ethernet frame.
 	 */
-	if (!ethernet_fill_header(ctx, pkt, ptype)) {
+	if (!ethernet_fill_header(ctx, iface, pkt, ptype)) {
 		ret = -ENOMEM;
-		goto error;
+		goto arp_error;
 	}
 
 	net_pkt_cursor_init(pkt);
 
 send:
-	ret = api->send(net_if_get_device(iface), pkt);
+	ret = net_l2_send(api->send, dev, iface, pkt);
 	if (ret != 0) {
 		eth_stats_update_errors_tx(iface);
-		ethernet_remove_l2_header(pkt);
-		goto error;
+		goto arp_error;
 	}
-#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+
 	ethernet_update_tx_stats(iface, pkt);
-#endif
+
 	ret = net_pkt_get_len(pkt);
-	ethernet_remove_l2_header(pkt);
+
+	if (pkt != orig_pkt) {
+		/* ARP request sent, drop the caller's reference on the
+		 * packet it replaced.
+		 */
+		net_pkt_unref(orig_pkt);
+	}
 
 	net_pkt_unref(pkt);
 error:
+	return ret;
+
+arp_error:
+	if (IS_ENABLED(CONFIG_NET_ARP) && pkt != orig_pkt) {
+		/* The caller's reference on orig_pkt is still held and
+		 * net_if releases it on error. Clearing the pending entry
+		 * releases the reference ARP took when it queued orig_pkt.
+		 * The entry is keyed on the packet's interface, which may
+		 * be a VLAN interface on top of this one.
+		 */
+		if (net_arp_clear_pending(net_pkt_iface(orig_pkt), &arp_dst)) {
+			NET_DBG("Could not find pending ARP entry");
+		}
+		/* Free the ARP request */
+		net_pkt_unref(pkt);
+	}
+
 	return ret;
 }
 
 static inline int ethernet_enable(struct net_if *iface, bool state)
 {
-	const struct ethernet_api *eth =
-		net_if_get_device(iface)->driver_api;
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *eth;
+	struct net_linkaddr *mac_addr;
+	int ret;
+
+	NET_ASSERT(dev != NULL);
+
+	eth = dev->api;
+
+	NET_ASSERT(eth != NULL);
 
 	if (!state) {
 		net_arp_clear_cache(iface);
 
 		if (eth->stop) {
-			eth->stop(net_if_get_device(iface));
+			return eth->stop(dev, iface);
 		}
-	} else {
-		if (eth->start) {
-			eth->start(net_if_get_device(iface));
+
+		return 0;
+	}
+
+	if (eth->start) {
+		ret = eth->start(dev, iface);
+		if (ret < 0) {
+			return ret;
 		}
+	}
+
+	/* Validate the MAC address after the driver has started so that
+	 * companion chipsets which fetch their address from firmware/OTP
+	 * during bring-up have a valid link address by this point. A failure
+	 * here is terminal: net_if_up() fails and the interface is left
+	 * unusable, the same as if eth->start() itself had failed, so there
+	 * is no need to roll back with eth->stop() (which not every driver
+	 * implements).
+	 */
+	mac_addr = net_if_get_link_addr(iface);
+
+	NET_ASSERT(mac_addr != NULL);
+
+	if ((mac_addr->len != NET_ETH_ADDR_LEN) ||
+	    !net_eth_is_addr_valid((struct net_eth_addr *)mac_addr->addr)) {
+		NET_ERR("Invalid MAC address for iface %d (%p)", net_if_get_by_iface(iface), iface);
+		return -EINVAL;
 	}
 
 	return 0;
@@ -623,379 +1194,234 @@ enum net_l2_flags ethernet_flags(struct net_if *iface)
 {
 	struct ethernet_context *ctx = net_if_l2_data(iface);
 
+	NET_ASSERT(ctx != NULL);
+
 	return ctx->ethernet_l2_flags;
 }
 
-#if defined(CONFIG_NET_VLAN)
-struct net_if *net_eth_get_vlan_iface(struct net_if *iface, u16_t tag)
+#if defined(CONFIG_NET_L2_ETHERNET_RESERVE_HEADER)
+static int ethernet_l2_alloc(struct net_if *iface, struct net_pkt *pkt,
+			     size_t size, enum net_ip_protocol proto,
+			     k_timeout_t timeout)
 {
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-	struct net_if *first_non_vlan_iface = NULL;
-	int i;
+	/* Any packet of the main Ethernet interface can be sent
+	 * priority-tagged, so leave room for a VLAN header.
+	 */
+	size_t reserve = get_reserve_ll_header_size(IS_ENABLED(CONFIG_NET_VLAN));
+	struct ethernet_config config;
 
-	for (i = 0; i < CONFIG_NET_VLAN_COUNT; i++) {
-		if (ctx->vlan[i].tag == NET_VLAN_TAG_UNSPEC) {
-			if (!first_non_vlan_iface) {
-				first_non_vlan_iface = ctx->vlan[i].iface;
-			}
-
-			continue;
-		}
-
-		if (ctx->vlan[i].tag != tag) {
-			continue;
-		}
-
-		NET_DBG("[%d] vlan tag %d -> iface %p", i, tag,
-			ctx->vlan[i].iface);
-
-		return ctx->vlan[i].iface;
+	if (IS_ENABLED(CONFIG_NET_L2_ETHERNET_EXTRA_TX_PKT_HEADROOM) &&
+	    net_eth_get_hw_config(iface,
+				  ETHERNET_CONFIG_TYPE_EXTRA_TX_PKT_HEADROOM, &config) == 0) {
+		reserve += config.extra_tx_pkt_headroom;
 	}
 
-	return first_non_vlan_iface;
+	return net_pkt_alloc_buffer_with_reserve(pkt, size, reserve,
+						 proto, timeout);
 }
-
-static bool enable_vlan_iface(struct ethernet_context *ctx,
-			      struct net_if *iface)
-{
-	int iface_idx = net_if_get_by_iface(iface);
-
-	if (iface_idx < 0) {
-		return false;
-	}
-
-	atomic_set_bit(ctx->interfaces, iface_idx);
-
-	return true;
-}
-
-static bool disable_vlan_iface(struct ethernet_context *ctx,
-			       struct net_if *iface)
-{
-	int iface_idx = net_if_get_by_iface(iface);
-
-	if (iface_idx < 0) {
-		return false;
-	}
-
-	atomic_clear_bit(ctx->interfaces, iface_idx);
-
-	return true;
-}
-
-static bool is_vlan_enabled_for_iface(struct ethernet_context *ctx,
-				      struct net_if *iface)
-{
-	int iface_idx = net_if_get_by_iface(iface);
-
-	if (iface_idx < 0) {
-		return false;
-	}
-
-	return !!atomic_test_bit(ctx->interfaces, iface_idx);
-}
-
-bool net_eth_is_vlan_enabled(struct ethernet_context *ctx,
-			     struct net_if *iface)
-{
-	if (ctx->vlan_enabled) {
-		if (ctx->vlan_enabled == NET_VLAN_MAX_COUNT) {
-			/* All network interface are using VLAN, no need
-			 * to check further.
-			 */
-			return true;
-		}
-
-		if (is_vlan_enabled_for_iface(ctx, iface)) {
-			return true;
-		}
-	}
-
-	return false;
-}
-
-u16_t net_eth_get_vlan_tag(struct net_if *iface)
-{
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-	int i;
-
-	for (i = 0; i < CONFIG_NET_VLAN_COUNT; i++) {
-		if (ctx->vlan[i].iface == iface) {
-			return ctx->vlan[i].tag;
-		}
-	}
-
-	return NET_VLAN_TAG_UNSPEC;
-}
-
-bool net_eth_get_vlan_status(struct net_if *iface)
-{
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-
-	if (ctx->vlan_enabled &&
-	    net_eth_get_vlan_tag(iface) != NET_VLAN_TAG_UNSPEC) {
-		return true;
-	}
-
-	return false;
-}
-
-static struct ethernet_vlan *get_vlan(struct ethernet_context *ctx,
-				      struct net_if *iface,
-				      u16_t vlan_tag)
-{
-	int i;
-
-	for (i = 0; i < CONFIG_NET_VLAN_COUNT; i++) {
-		if (ctx->vlan[i].iface == iface &&
-		    ctx->vlan[i].tag == vlan_tag) {
-			return &ctx->vlan[i];
-		}
-	}
-
-	return NULL;
-}
-
-int net_eth_vlan_enable(struct net_if *iface, u16_t tag)
-{
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-	const struct ethernet_api *eth =
-		net_if_get_device(iface)->driver_api;
-	struct ethernet_vlan *vlan;
-	int i;
-
-	if (net_if_l2(iface) != &NET_L2_GET_NAME(ETHERNET)) {
-		return -EINVAL;
-	}
-
-	if (!ctx->is_init) {
-		return -EPERM;
-	}
-
-	if (tag == NET_VLAN_TAG_UNSPEC) {
-		return -EBADF;
-	}
-
-	vlan = get_vlan(ctx, iface, tag);
-	if (vlan) {
-		return -EALREADY;
-	}
-
-	for (i = 0; i < CONFIG_NET_VLAN_COUNT; i++) {
-		if (ctx->vlan[i].iface != iface) {
-			continue;
-		}
-
-		if (ctx->vlan[i].tag != NET_VLAN_TAG_UNSPEC) {
-			continue;
-		}
-
-		NET_DBG("[%d] Adding vlan tag %d to iface %p", i, tag, iface);
-
-		ctx->vlan[i].tag = tag;
-
-		enable_vlan_iface(ctx, iface);
-
-		if (eth->vlan_setup) {
-			eth->vlan_setup(net_if_get_device(iface),
-					iface, tag, true);
-		}
-
-		ctx->vlan_enabled++;
-		if (ctx->vlan_enabled > NET_VLAN_MAX_COUNT) {
-			ctx->vlan_enabled = NET_VLAN_MAX_COUNT;
-		}
-
-		ethernet_mgmt_raise_vlan_enabled_event(iface, tag);
-
-		return 0;
-	}
-
-	return -ENOSPC;
-}
-
-int net_eth_vlan_disable(struct net_if *iface, u16_t tag)
-{
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-	const struct ethernet_api *eth =
-		net_if_get_device(iface)->driver_api;
-	struct ethernet_vlan *vlan;
-
-	if (net_if_l2(iface) != &NET_L2_GET_NAME(ETHERNET)) {
-		return -EINVAL;
-	}
-
-	if (tag == NET_VLAN_TAG_UNSPEC) {
-		return -EBADF;
-	}
-
-	vlan = get_vlan(ctx, iface, tag);
-	if (!vlan) {
-		return -ESRCH;
-	}
-
-	NET_DBG("Removing vlan tag %d from iface %p", vlan->tag, vlan->iface);
-
-	vlan->tag = NET_VLAN_TAG_UNSPEC;
-
-	disable_vlan_iface(ctx, iface);
-
-	if (eth->vlan_setup) {
-		eth->vlan_setup(net_if_get_device(iface), iface, tag, false);
-	}
-
-	ethernet_mgmt_raise_vlan_disabled_event(iface, tag);
-
-	ctx->vlan_enabled--;
-	if (ctx->vlan_enabled < 0) {
-		ctx->vlan_enabled = 0;
-	}
-
-	return 0;
-}
+#else
+#define ethernet_l2_alloc NULL
 #endif
 
 NET_L2_INIT(ETHERNET_L2, ethernet_recv, ethernet_send, ethernet_enable,
-	    ethernet_flags);
+	    ethernet_flags, ethernet_l2_alloc);
 
-static void carrier_on(struct k_work *work)
+static void carrier_on_off(struct k_work *work)
 {
-	struct ethernet_context *ctx = CONTAINER_OF(work,
-						    struct ethernet_context,
-						    carrier_mgmt.work);
+	struct ethernet_context *ctx = CONTAINER_OF(work, struct ethernet_context,
+						    carrier_work);
+	bool eth_carrier_up;
 
-	NET_DBG("Carrier ON for interface %p", ctx->carrier_mgmt.iface);
+	NET_ASSERT(ctx->iface != NULL);
 
-	ethernet_mgmt_raise_carrier_on_event(ctx->carrier_mgmt.iface);
+	eth_carrier_up = atomic_test_bit(&ctx->flags, ETH_CARRIER_UP);
 
-	net_if_up(ctx->carrier_mgmt.iface);
+	if (eth_carrier_up == ctx->is_net_carrier_up) {
+		return;
+	}
+
+	ctx->is_net_carrier_up = eth_carrier_up;
+
+	NET_DBG("Carrier %s for interface %p", eth_carrier_up ? "ON" : "OFF",
+		ctx->iface);
+
+	if (eth_carrier_up) {
+		ethernet_mgmt_raise_carrier_on_event(ctx->iface);
+		net_if_carrier_on(ctx->iface);
+	} else {
+		ethernet_mgmt_raise_carrier_off_event(ctx->iface);
+		net_if_carrier_off(ctx->iface);
+	}
 }
 
-static void carrier_off(struct k_work *work)
-{
-	struct ethernet_context *ctx = CONTAINER_OF(work,
-						    struct ethernet_context,
-						    carrier_mgmt.work);
-
-	NET_DBG("Carrier OFF for interface %p", ctx->carrier_mgmt.iface);
-
-	ethernet_mgmt_raise_carrier_off_event(ctx->carrier_mgmt.iface);
-
-	net_if_carrier_down(ctx->carrier_mgmt.iface);
-}
-
-static void handle_carrier(struct ethernet_context *ctx,
-			   struct net_if *iface,
-			   k_work_handler_t handler)
-{
-	k_work_init(&ctx->carrier_mgmt.work, handler);
-
-	ctx->carrier_mgmt.iface = iface;
-
-	k_work_submit(&ctx->carrier_mgmt.work);
-}
-
-void net_eth_carrier_on(struct net_if *iface)
+void net_eth_carrier_set(struct net_if *iface, bool carrier_up)
 {
 	struct ethernet_context *ctx = net_if_l2_data(iface);
 
-	handle_carrier(ctx, iface, carrier_on);
+	NET_ASSERT(ctx != NULL);
+
+	if (atomic_test_and_set_bit_to(&ctx->flags, ETH_CARRIER_UP, carrier_up)) {
+		net_work_submit(&ctx->carrier_work);
+	}
 }
 
-void net_eth_carrier_off(struct net_if *iface)
+const struct device *net_eth_get_phy(struct net_if *iface)
 {
-	struct ethernet_context *ctx = net_if_l2_data(iface);
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *api;
 
-	handle_carrier(ctx, iface, carrier_off);
-}
+	NET_ASSERT(dev != NULL);
 
-struct device *net_eth_get_ptp_clock(struct net_if *iface)
-{
-#if defined(CONFIG_PTP_CLOCK)
-	struct device *dev = net_if_get_device(iface);
-	const struct ethernet_api *api = dev->driver_api;
+	api = dev->api;
+
+	NET_ASSERT(api != NULL);
 
 	if (net_if_l2(iface) != &NET_L2_GET_NAME(ETHERNET)) {
 		return NULL;
 	}
 
-	if (!(api->get_capabilities(dev) & ETHERNET_PTP)) {
+	if (!api->get_phy) {
 		return NULL;
 	}
 
-	return api->get_ptp_clock(net_if_get_device(iface));
-#else
+	return api->get_phy(dev, iface);
+}
+
+#if defined(CONFIG_PTP_CLOCK)
+const struct device *net_eth_get_ptp_clock(struct net_if *iface)
+{
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *api;
+
+	NET_ASSERT(dev != NULL);
+
+	api = dev->api;
+
+	NET_ASSERT(api != NULL);
+
+	if (net_if_l2(iface) != &NET_L2_GET_NAME(ETHERNET)) {
+		return NULL;
+	}
+
+	if (!api->get_ptp_clock) {
+		return NULL;
+	}
+
+	return api->get_ptp_clock(dev, iface);
+}
+#endif /* CONFIG_PTP_CLOCK */
+
+#if defined(CONFIG_PTP_CLOCK)
+const struct device *z_impl_net_eth_get_ptp_clock_by_index(int index)
+{
+	struct net_if *iface;
+
+	iface = net_if_get_by_index(index);
+	if (!iface) {
+		return NULL;
+	}
+
+	return net_eth_get_ptp_clock(iface);
+}
+#else /* CONFIG_PTP_CLOCK */
+const struct device *z_impl_net_eth_get_ptp_clock_by_index(int index)
+{
+	ARG_UNUSED(index);
+
 	return NULL;
-#endif
 }
+#endif /* CONFIG_PTP_CLOCK */
 
-#if defined(CONFIG_NET_GPTP)
-int net_eth_get_ptp_port(struct net_if *iface)
+#ifdef CONFIG_USERSPACE
+static inline const struct device *z_vrfy_net_eth_get_ptp_clock_by_index(int index)
 {
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-
-	return ctx->port;
+	return z_impl_net_eth_get_ptp_clock_by_index(index);
 }
+#include <zephyr/syscalls/net_eth_get_ptp_clock_by_index_mrsh.c>
+#endif /* CONFIG_USERSPACE */
 
-void net_eth_set_ptp_port(struct net_if *iface, int port)
-{
-	struct ethernet_context *ctx = net_if_l2_data(iface);
-
-	ctx->port = port;
-}
-#endif /* CONFIG_NET_GPTP */
-
+#if defined(CONFIG_NET_PROMISCUOUS_MODE)
 int net_eth_promisc_mode(struct net_if *iface, bool enable)
 {
 	struct ethernet_req_params params;
-
-	if (!(net_eth_get_hw_capabilities(iface) & ETHERNET_PROMISC_MODE)) {
-		return -ENOTSUP;
-	}
 
 	params.promisc_mode = enable;
 
 	return net_mgmt(NET_REQUEST_ETHERNET_SET_PROMISC_MODE, iface,
 			&params, sizeof(struct ethernet_req_params));
 }
+#endif/* CONFIG_NET_PROMISCUOUS_MODE */
+
+int net_eth_txinjection_mode(struct net_if *iface, bool enable)
+{
+#ifdef CONFIG_NET_L2_ETHERNET_MGMT
+	struct ethernet_req_params params;
+
+	params.txinjection_mode = enable;
+
+	return net_mgmt(NET_REQUEST_ETHERNET_SET_TXINJECTION_MODE, iface,
+			&params, sizeof(struct ethernet_req_params));
+#else
+	ARG_UNUSED(iface);
+	ARG_UNUSED(enable);
+
+	return -ENOTSUP;
+#endif
+}
+
+int net_eth_mac_filter(struct net_if *iface, struct net_eth_addr *mac,
+		       enum ethernet_filter_type type, bool enable)
+{
+#ifdef CONFIG_NET_L2_ETHERNET_MGMT
+	struct ethernet_req_params params;
+
+	memcpy(&params.filter.mac_address, mac, sizeof(struct net_eth_addr));
+	params.filter.type = type;
+	params.filter.set = enable;
+
+	return net_mgmt(NET_REQUEST_ETHERNET_SET_MAC_FILTER, iface, &params,
+			sizeof(struct ethernet_req_params));
+#else
+	ARG_UNUSED(iface);
+	ARG_UNUSED(mac);
+	ARG_UNUSED(type);
+	ARG_UNUSED(enable);
+
+	return -ENOTSUP;
+#endif
+}
 
 void ethernet_init(struct net_if *iface)
 {
 	struct ethernet_context *ctx = net_if_l2_data(iface);
+	enum ethernet_hw_caps caps;
 
-#if defined(CONFIG_NET_VLAN)
-	int i;
-#endif
+	NET_ASSERT(ctx != NULL);
 
-	NET_DBG("Initializing Ethernet L2 %p for iface %p", ctx, iface);
+	NET_DBG("Initializing Ethernet L2 %p for iface %d (%p)", ctx,
+		net_if_get_by_iface(iface), iface);
+
+	if (IS_ENABLED(CONFIG_ETH_NET_IF_NO_AUTO_START)) {
+		/* Do not start Ethernet interface automatically */
+		net_if_flag_set(iface, NET_IF_NO_AUTO_START);
+	}
 
 	ctx->ethernet_l2_flags = NET_L2_MULTICAST;
+	ctx->iface = iface;
+	k_work_init(&ctx->carrier_work, carrier_on_off);
 
-	if (net_eth_get_hw_capabilities(iface) & ETHERNET_PROMISC_MODE) {
+	caps = net_eth_get_hw_capabilities(iface);
+
+	if ((caps & ETHERNET_PROMISC_MODE) != 0) {
 		ctx->ethernet_l2_flags |= NET_L2_PROMISC_MODE;
 	}
 
-#if defined(CONFIG_NET_VLAN)
-	if (!(net_eth_get_hw_capabilities(iface) & ETHERNET_HW_VLAN)) {
-		return;
-	}
-
-	for (i = 0; i < CONFIG_NET_VLAN_COUNT; i++) {
-		if (!ctx->vlan[i].iface) {
-			NET_DBG("[%d] alloc ctx %p iface %p", i, ctx, iface);
-			ctx->vlan[i].tag = NET_VLAN_TAG_UNSPEC;
-			ctx->vlan[i].iface = iface;
-
-			if (!ctx->is_init) {
-				atomic_clear(ctx->interfaces);
-			}
-
-			break;
-		}
-	}
+#if defined(CONFIG_NET_DSA)
+	/* DSA port may need to handle flags */
+	dsa_eth_init(iface);
 #endif
 
-	net_arp_init();
+	net_lldp_set_lldpdu(iface);
 
 	ctx->is_init = true;
 }

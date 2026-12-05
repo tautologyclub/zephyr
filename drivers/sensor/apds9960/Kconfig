@@ -1,13 +1,12 @@
-#
 # Copyright (c) 2017 Intel Corporation
 # Copyright (c) 2018 Phytec Messtechnik GmbH
-#
 # SPDX-License-Identifier: Apache-2.0
-#
 
 menuconfig APDS9960
 	bool "APDS9960 Sensor"
-	depends on I2C && HAS_DTS_I2C && HAS_DTS_GPIO
+	default y
+	depends on DT_HAS_AVAGO_APDS9960_ENABLED
+	select I2C
 	help
 	  Enable driver for APDS9960 sensors.
 
@@ -25,11 +24,43 @@ config APDS9960_TRIGGER_NONE
 config APDS9960_TRIGGER_GLOBAL_THREAD
 	bool "Use global thread"
 	depends on GPIO
+	depends on $(dt_compat_any_has_prop,$(DT_COMPAT_AVAGO_APDS9960),int-gpios)
 	select APDS9960_TRIGGER
 
 endchoice
 
 config APDS9960_TRIGGER
 	bool
+
+choice APDS9960_FETCH_MODE
+	prompt "Fetching Mode"
+	default APDS9960_FETCH_MODE_INTERRUPT
+	help
+	  Specify whether to wait for interrupt
+
+config APDS9960_FETCH_MODE_POLL
+	bool "Poll without interrupt pin"
+	help
+	  Uses I2C to check sample
+
+config APDS9960_FETCH_MODE_INTERRUPT
+	bool "Wait for interrupt"
+	depends on GPIO
+	depends on $(dt_compat_any_has_prop,$(DT_COMPAT_AVAGO_APDS9960),int-gpios)
+	help
+	  Wait for interrupt before reading
+
+endchoice
+
+config APDS9960_ENABLE_ALS
+	bool "Ambient Light Sense"
+	default y
+	help
+	  Enable Ambient Light Sense (ALS).
+
+config APDS9960_ENABLE_GESTURE
+	bool "Gesture Sense"
+	help
+	  Enable Gesture Sense.
 
 endif # APDS9960

@@ -11,24 +11,31 @@
  * System workqueue.
  */
 
-#include <kernel.h>
-#include <init.h>
+#include <zephyr/kernel.h>
+#include <kernel_internal.h>
 
-K_THREAD_STACK_DEFINE(sys_work_q_stack, CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE);
+static K_KERNEL_STACK_DEFINE(sys_work_q_stack,
+			     CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE);
 
 struct k_work_q k_sys_work_q;
 
-static int k_sys_work_q_init(struct device *dev)
+static void sys_work_q_init(void)
 {
-	ARG_UNUSED(dev);
+	static const struct k_work_queue_config cfg = {
+		.name = "sysworkq",
+		.no_yield = IS_ENABLED(CONFIG_SYSTEM_WORKQUEUE_NO_YIELD),
+		.essential = true,
+		.work_timeout_ms = CONFIG_SYSTEM_WORKQUEUE_WORK_TIMEOUT_MS,
+	};
 
-	k_work_q_start(&k_sys_work_q,
-		       sys_work_q_stack,
-		       K_THREAD_STACK_SIZEOF(sys_work_q_stack),
-		       CONFIG_SYSTEM_WORKQUEUE_PRIORITY);
-	k_thread_name_set(&k_sys_work_q.thread, "sysworkq");
-
-	return 0;
+	k_work_queue_start(&k_sys_work_q,
+			    sys_work_q_stack,
+			    K_KERNEL_STACK_SIZEOF(sys_work_q_stack),
+			    CONFIG_SYSTEM_WORKQUEUE_PRIORITY, &cfg);
 }
 
-SYS_INIT(k_sys_work_q_init, POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT);
+/* Registered into the kernel post-init section. The entry lives in this TU,
+ * so it (and this init) is linked only when something references the system
+ * work queue (e.g. k_sys_work_q), preserving pay-per-use linkage.
+ */
+K_KERNEL_INIT_POST(sys_work_q_init);

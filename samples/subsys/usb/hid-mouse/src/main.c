@@ -1,286 +1,219 @@
 /*
  * Copyright (c) 2018 qianfan Zhao
- * Copyright (c) 2018 Nordic Semiconductor ASA
+ * Copyright (c) 2018, 2023 Nordic Semiconductor ASA
  *
  * SPDX-License-Identifier: Apache-2.0
  */
-#include <zephyr.h>
-#include <device.h>
-#include <gpio.h>
 
-#include <usb/usb_device.h>
-#include <usb/class/usb_hid.h>
+#include <sample_usbd.h>
 
-#define LOG_LEVEL LOG_LEVEL_DBG
-LOG_MODULE_REGISTER(main);
+#include <string.h>
 
-/* change this to use another GPIO port */
-#ifdef SW0_GPIO_CONTROLLER
-#define PORT0 SW0_GPIO_CONTROLLER
-#else
-#error SW0_GPIO_CONTROLLER needs to be set
-#endif
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/usb/usb_bc12.h>
+#include <zephyr/input/input.h>
+#include <zephyr/sys/util.h>
 
-/* change this to use another GPIO pin */
-#ifdef SW0_GPIO_PIN
-#define PIN0     SW0_GPIO_PIN
-#else
-#error SW0_GPIO_PIN needs to be set
-#endif
+#include <zephyr/usb/usbd.h>
+#include <zephyr/usb/class/usbd_hid.h>
 
-/* The switch pin pull-up/down flags */
-#ifdef SW0_GPIO_FLAGS
-#define PIN0_FLAGS SW0_GPIO_FLAGS
-#else
-#error SW0_GPIO_FLAGS needs to be set
-#endif
+#include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
-/* If second button exists, use it as right-click. */
-#ifdef SW1_GPIO_PIN
-#define PIN1	SW1_GPIO_PIN
-#endif
+static const struct device *bc12_dev = DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_usb_bc12));
+static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+static const uint8_t hid_report_desc[] = HID_MOUSE_REPORT_DESC(2);
 
-#ifdef SW1_GPIO_CONTROLLER
-#define PORT1	SW1_GPIO_CONTROLLER
-#endif
+#define MOUSE_BTN_LEFT		0
+#define MOUSE_BTN_RIGHT		1
 
-#ifdef SW1_GPIO_FLAGS
-#define PIN1_FLAGS SW1_GPIO_FLAGS
-#endif
+enum mouse_report_idx {
+	MOUSE_BTN_REPORT_IDX = 0,
+	MOUSE_X_REPORT_IDX = 1,
+	MOUSE_Y_REPORT_IDX = 2,
+	MOUSE_WHEEL_REPORT_IDX = 3,
+	MOUSE_REPORT_COUNT = 4,
+};
 
-/* If third button exists, use it as X axis movement. */
-#ifdef SW2_GPIO_PIN
-#define PIN2	SW2_GPIO_PIN
-#endif
+K_MSGQ_DEFINE(mouse_msgq, MOUSE_REPORT_COUNT, 2, 1);
+static bool mouse_ready;
 
-#ifdef SW2_GPIO_CONTROLLER
-#define PORT2	SW2_GPIO_CONTROLLER
-#endif
-
-#ifdef SW2_GPIO_FLAGS
-#define PIN2_FLAGS SW2_GPIO_FLAGS
-#endif
-
-/* If fourth button exists, use it as Y axis movement. */
-#ifdef SW3_GPIO_PIN
-#define PIN3	SW3_GPIO_PIN
-#endif
-
-#ifdef SW3_GPIO_CONTROLLER
-#define PORT3	SW3_GPIO_CONTROLLER
-#endif
-
-#ifdef SW3_GPIO_FLAGS
-#define PIN3_FLAGS SW3_GPIO_FLAGS
-#endif
-
-#define LED_PORT	LED0_GPIO_CONTROLLER
-#define LED		LED0_GPIO_PIN
-
-static const u8_t hid_report_desc[] = HID_MOUSE_REPORT_DESC(2);
-
-static u32_t def_val[4];
-static volatile u8_t status[4];
-static K_SEM_DEFINE(sem, 0, 1);	/* starts off "not available" */
-static struct gpio_callback callback[4];
-static enum usb_dc_status_code usb_status;
-
-#define MOUSE_BTN_REPORT_POS	0
-#define MOUSE_X_REPORT_POS	1
-#define MOUSE_Y_REPORT_POS	2
-
-#define MOUSE_BTN_LEFT		BIT(0)
-#define MOUSE_BTN_RIGHT		BIT(1)
-#define MOUSE_BTN_MIDDLE	BIT(2)
-
-
-
-static void status_cb(enum usb_dc_status_code status, const u8_t *param)
+static void input_cb(struct input_event *evt, void *user_data)
 {
-	usb_status = status;
-}
+	static uint8_t tmp[MOUSE_REPORT_COUNT];
 
-static void left_button(struct device *gpio, struct gpio_callback *cb,
-			u32_t pins)
-{
-	u32_t cur_val;
-	u8_t state = status[MOUSE_BTN_REPORT_POS];
+	ARG_UNUSED(user_data);
 
-	if (IS_ENABLED(CONFIG_USB_DEVICE_REMOTE_WAKEUP)) {
-		if (usb_status == USB_DC_SUSPEND) {
-			usb_wakeup_request();
-			return;
+	switch (evt->code) {
+	case INPUT_KEY_0:
+		WRITE_BIT(tmp[MOUSE_BTN_REPORT_IDX], MOUSE_BTN_LEFT, evt->value);
+		break;
+	case INPUT_KEY_1:
+		WRITE_BIT(tmp[MOUSE_BTN_REPORT_IDX], MOUSE_BTN_RIGHT, evt->value);
+		break;
+	case INPUT_KEY_2:
+		if (evt->value) {
+			tmp[MOUSE_X_REPORT_IDX] += 10U;
 		}
-	}
 
-	gpio_pin_read(gpio, PIN0, &cur_val);
-	if (def_val[0] != cur_val) {
-		state |= MOUSE_BTN_LEFT;
-	} else {
-		state &= ~MOUSE_BTN_LEFT;
-	}
-
-	if (status[MOUSE_BTN_REPORT_POS] != state) {
-		status[MOUSE_BTN_REPORT_POS] = state;
-		k_sem_give(&sem);
-	}
-}
-
-#ifdef SW1_GPIO_PIN
-static void right_button(struct device *gpio, struct gpio_callback *cb,
-			 u32_t pins)
-{
-	u32_t cur_val;
-	u8_t state = status[MOUSE_BTN_REPORT_POS];
-
-	if (IS_ENABLED(CONFIG_USB_DEVICE_REMOTE_WAKEUP)) {
-		if (usb_status == USB_DC_SUSPEND) {
-			usb_wakeup_request();
-			return;
+		break;
+	case INPUT_KEY_3:
+		if (evt->value) {
+			tmp[MOUSE_Y_REPORT_IDX] += 10U;
 		}
+
+		break;
+	default:
+		LOG_INF("Unrecognized input code %u value %d",
+			evt->code, evt->value);
+		return;
 	}
 
-	gpio_pin_read(gpio, PIN1, &cur_val);
-	if (def_val[0] != cur_val) {
-		state |= MOUSE_BTN_RIGHT;
-	} else {
-		state &= ~MOUSE_BTN_RIGHT;
+	if (k_msgq_put(&mouse_msgq, tmp, K_NO_WAIT) != 0) {
+		LOG_ERR("Failed to put new input event");
 	}
 
-	if (status[MOUSE_BTN_REPORT_POS] != state) {
-		status[MOUSE_BTN_REPORT_POS] = state;
-		k_sem_give(&sem);
-	}
+	tmp[MOUSE_X_REPORT_IDX] = 0U;
+	tmp[MOUSE_Y_REPORT_IDX] = 0U;
+
 }
-#endif
 
-#ifdef SW2_GPIO_PIN
-static void x_move(struct device *gpio, struct gpio_callback *cb, u32_t pins)
+INPUT_CALLBACK_DEFINE(NULL, input_cb, NULL);
+
+static void mouse_iface_ready(const struct device *dev, const bool ready)
 {
-	u32_t cur_val;
-	u8_t state = status[MOUSE_X_REPORT_POS];
-
-	gpio_pin_read(gpio, PIN2, &cur_val);
-
-	if (def_val[2] != cur_val) {
-		state += 10U;
-	}
-
-	if (status[MOUSE_X_REPORT_POS] != state) {
-		status[MOUSE_X_REPORT_POS] = state;
-		k_sem_give(&sem);
-	}
+	LOG_INF("HID device %s interface is %s",
+		dev->name, ready ? "ready" : "not ready");
+	mouse_ready = ready;
 }
-#endif
 
-#ifdef SW3_GPIO_PIN
-static void y_move(struct device *gpio, struct gpio_callback *cb, u32_t pins)
+static int mouse_get_report(const struct device *dev,
+			 const uint8_t type, const uint8_t id, const uint16_t len,
+			 uint8_t *const buf)
 {
-	u32_t cur_val;
-	u8_t state = status[MOUSE_Y_REPORT_POS];
+	LOG_WRN("Get Report not implemented, Type %u ID %u", type, id);
 
-	gpio_pin_read(gpio, PIN3, &cur_val);
-
-	if (def_val[3] != cur_val) {
-		state += 10U;
-	}
-
-	if (status[MOUSE_Y_REPORT_POS] != state) {
-		status[MOUSE_Y_REPORT_POS] = state;
-		k_sem_give(&sem);
-	}
-}
-#endif
-
-int callbacks_configure(struct device *gpio, u32_t pin, int flags,
-			void (*handler)(struct device*, struct gpio_callback*,
-			u32_t), struct gpio_callback *callback, u32_t *val)
-{
-	if (!gpio) {
-		LOG_ERR("Could not find PORT");
-		return -ENXIO;
-	}
-	gpio_pin_configure(gpio, pin,
-			   GPIO_DIR_IN | GPIO_INT |
-			   GPIO_INT_EDGE | GPIO_INT_DOUBLE_EDGE |
-			   flags);
-	gpio_pin_read(gpio, pin, val);
-	gpio_init_callback(callback, handler, BIT(pin));
-	gpio_add_callback(gpio, callback);
-	gpio_pin_enable_callback(gpio, pin);
 	return 0;
 }
 
-void main(void)
+struct hid_device_ops mouse_ops = {
+	.iface_ready = mouse_iface_ready,
+	.get_report = mouse_get_report,
+};
+
+static const char *bc12type_to_str(const enum bc12_type type)
 {
-	u8_t report[4] = { 0x00 };
-	u8_t toggle = 0U;
-	struct device *led_dev, *hid_dev;
+	switch (type) {
+	case BC12_TYPE_NONE:
+		return "NONE";
+	case BC12_TYPE_SDP:
+		return "SDP";
+	case BC12_TYPE_DCP:
+		return "DCP";
+	case BC12_TYPE_CDP:
+		return "CDP";
+	case BC12_TYPE_PROPRIETARY:
+		return "PROPRIETARY";
+	case BC12_TYPE_UNKNOWN:
+		return "UNKNOWN";
+	default:
+		return "ERROR";
+	}
+}
 
-	led_dev = device_get_binding(LED_PORT);
-	if (led_dev == NULL) {
-		LOG_ERR("Cannot get LED");
+static void bc12_result_cb(const struct device *dev,
+			   struct bc12_partner_state *const state,
+			   void *const user_data)
+{
+	if (state->bc12_role != BC12_PORTABLE_DEVICE) {
+		LOG_ERR("Unexpected BC role");
 		return;
 	}
 
-	hid_dev = device_get_binding(CONFIG_USB_HID_DEVICE_NAME_0);
-	if (hid_dev == NULL) {
-		LOG_ERR("Cannot get USB HID Device");
-		return;
+	LOG_INF("New BC state %s (%d uV %d uA)",
+		bc12type_to_str(state->type), state->voltage_uv, state->current_ua);
+
+}
+
+int main(void)
+{
+	struct usbd_context *sample_usbd;
+	const struct device *hid_dev;
+	int ret;
+
+	if (!gpio_is_ready_dt(&led0)) {
+		LOG_ERR("LED device %s is not ready", led0.port->name);
+		return 0;
 	}
 
-	gpio_pin_configure(led_dev, LED, GPIO_DIR_OUT);
-
-	if (callbacks_configure(device_get_binding(PORT0), PIN0, PIN0_FLAGS,
-				&left_button, &callback[0], &def_val[0])) {
-		LOG_ERR("Failed configuring left button callback.");
-		return;
+	ret = gpio_pin_configure_dt(&led0, GPIO_OUTPUT);
+	if (ret != 0) {
+		LOG_ERR("Failed to configure the LED pin, error: %d", ret);
+		return 0;
 	}
 
-#ifdef SW1_GPIO_PIN
-	if (callbacks_configure(device_get_binding(PORT1), PIN1, PIN1_FLAGS,
-				&right_button, &callback[1], &def_val[1])) {
-		LOG_ERR("Failed configuring right button callback.");
-		return;
+	hid_dev = DEVICE_DT_GET_ONE(zephyr_hid_device);
+	if (!device_is_ready(hid_dev)) {
+		LOG_ERR("HID Device is not ready");
+		return -EIO;
 	}
-#endif
 
-#ifdef SW2_GPIO_PIN
-	if (callbacks_configure(device_get_binding(PORT2), PIN2, PIN2_FLAGS,
-				&x_move, &callback[2], &def_val[2])) {
-		LOG_ERR("Failed configuring X axis movement callback.");
-		return;
+	ret = hid_device_register(hid_dev,
+				  hid_report_desc, sizeof(hid_report_desc),
+				  &mouse_ops);
+	if (ret != 0) {
+		LOG_ERR("Failed to register HID Device, %d", ret);
+		return ret;
 	}
-#endif
 
-#ifdef SW3_GPIO_PIN
-	if (callbacks_configure(device_get_binding(PORT3), PIN3, PIN3_FLAGS,
-				&y_move, &callback[3], &def_val[3])) {
-		LOG_ERR("Failed configuring Y axis movement callback.");
-		return;
+	if (IS_ENABLED(CONFIG_USB_BC12)) {
+		if (!device_is_ready(bc12_dev)) {
+			LOG_ERR("USB BC1.2 device %s is not ready", bc12_dev->name);
+			return -EIO;
+		}
+
+		bc12_set_result_cb(bc12_dev, &bc12_result_cb, NULL);
+		ret = bc12_set_role(bc12_dev, BC12_PORTABLE_DEVICE);
+		if (ret != 0) {
+			LOG_ERR("Failed to set BC12 role");
+			return -EIO;
+		}
 	}
-#endif
 
-	static const struct hid_ops ops = {
-			.status_cb = status_cb
-	};
-	usb_hid_register_device(hid_dev,
-				hid_report_desc, sizeof(hid_report_desc),
-				&ops);
-	usb_hid_init(hid_dev);
+	sample_usbd = sample_usbd_init_device(NULL);
+	if (sample_usbd == NULL) {
+		LOG_ERR("Failed to initialize USB device");
+		return -ENODEV;
+	}
+
+	ret = usbd_enable(sample_usbd);
+	if (ret != 0) {
+		LOG_ERR("Failed to enable device support");
+		return ret;
+	}
+
+	LOG_DBG("USB device support enabled");
 
 	while (true) {
-		k_sem_take(&sem, K_FOREVER);
+		UDC_STATIC_BUF_DEFINE(report, MOUSE_REPORT_COUNT);
 
-		report[MOUSE_BTN_REPORT_POS] = status[MOUSE_BTN_REPORT_POS];
-		report[MOUSE_X_REPORT_POS] = status[MOUSE_X_REPORT_POS];
-		status[MOUSE_X_REPORT_POS] = 0U;
-		report[MOUSE_Y_REPORT_POS] = status[MOUSE_Y_REPORT_POS];
-		status[MOUSE_Y_REPORT_POS] = 0U;
-		hid_int_ep_write(hid_dev, report, sizeof(report), NULL);
+		k_msgq_get(&mouse_msgq, &report, K_FOREVER);
 
-		/* Toggle LED on sent report */
-		gpio_pin_write(led_dev, LED, toggle);
-		toggle = !toggle;
+		if (!mouse_ready) {
+			LOG_INF("USB HID device is not ready");
+			continue;
+		}
+
+		ret = hid_device_submit_report(hid_dev, MOUSE_REPORT_COUNT, report);
+		if (ret) {
+			LOG_ERR("HID submit report error, %d", ret);
+		} else {
+			/* Toggle LED on sent report */
+			(void)gpio_pin_toggle(led0.port, led0.pin);
+		}
 	}
+
+	return 0;
 }

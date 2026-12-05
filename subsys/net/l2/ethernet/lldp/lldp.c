@@ -8,85 +8,50 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_lldp, CONFIG_NET_LLDP_LOG_LEVEL);
 
 #include <errno.h>
 #include <stdlib.h>
 
-#include <net/net_core.h>
-#include <net/ethernet.h>
-#include <net/net_mgmt.h>
-#include <net/lldp.h>
+#include <zephyr/net/net_core.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/lldp.h>
 
-static struct net_mgmt_event_callback cb;
+static void iface_event_handler(uint64_t mgmt_event, struct net_if *iface, void *info,
+				size_t info_length, void *user_data);
 
+NET_MGMT_REGISTER_EVENT_HANDLER(lldp_events, NET_EVENT_IF_UP | NET_EVENT_IF_DOWN,
+				iface_event_handler, NULL);
+
+static void lldp_tx_timeout(struct k_work *work);
 /* Have only one timer in order to save memory */
-static struct k_delayed_work lldp_tx_timer;
+static K_WORK_DELAYABLE_DEFINE(lldp_tx_timer, lldp_tx_timeout);
 
 /* Track currently active timers */
 static sys_slist_t lldp_ifaces;
 
 #define BUF_ALLOC_TIMEOUT K_MSEC(50)
 
-static int lldp_find(struct ethernet_context *ctx, struct net_if *iface)
+static void lldp_submit_work(k_timeout_t timeout)
 {
-	int i, found = -1;
+	k_work_reschedule(&lldp_tx_timer, timeout);
 
-	for (i = 0; i < ARRAY_SIZE(ctx->lldp); i++) {
-		if (ctx->lldp[i].iface == iface) {
-			return i;
-		}
-
-		if (found < 0 && ctx->lldp[i].iface == NULL) {
-			found = i;
-		}
-	}
-
-	if (found >= 0) {
-		ctx->lldp[found].iface = iface;
-		return found;
-	}
-
-	return -ENOENT;
+	NET_DBG("Next wakeup in %d ms",
+		k_ticks_to_ms_ceil32(
+			k_work_delayable_remaining_get(&lldp_tx_timer)));
 }
 
-static void lldp_submit_work(u32_t timeout)
+/* The nearest bridge group address of IEEE 802.1AB */
+static const struct net_eth_addr lldp_multicast_eth_addr = {
+	{ 0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e }
+};
+
+static void lldp_send(struct ethernet_lldp *lldp)
 {
-	if (!k_delayed_work_remaining_get(&lldp_tx_timer) ||
-	    timeout < k_delayed_work_remaining_get(&lldp_tx_timer)) {
-		k_delayed_work_cancel(&lldp_tx_timer);
-		k_delayed_work_submit(&lldp_tx_timer, timeout);
-
-		NET_DBG("Next wakeup in %d ms",
-			k_delayed_work_remaining_get(&lldp_tx_timer));
-	}
-}
-
-static bool lldp_check_timeout(s64_t start, u32_t time, s64_t timeout)
-{
-	start += time;
-	start = abs(start);
-
-	if (start > timeout) {
-		return false;
-	}
-
-	return true;
-}
-
-static bool lldp_timedout(struct ethernet_lldp *lldp, s64_t timeout)
-{
-	return lldp_check_timeout(lldp->tx_timer_start,
-				  lldp->tx_timer_timeout,
-				  timeout);
-}
-
-static int lldp_send(struct ethernet_lldp *lldp)
-{
-	static const struct net_eth_addr lldp_multicast_eth_addr = {
-		{ 0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e }
-	};
+	struct ethernet_context *ctx = CONTAINER_OF(lldp, struct ethernet_context, lldp);
 	int ret = 0;
 	struct net_pkt *pkt;
 	size_t len;
@@ -94,8 +59,7 @@ static int lldp_send(struct ethernet_lldp *lldp)
 	if (!lldp->lldpdu) {
 		/* The ethernet driver has not set the lldpdu pointer */
 		NET_DBG("The LLDPDU is not set for lldp %p", lldp);
-		ret = -EINVAL;
-		goto out;
+		return;
 	}
 
 	if (lldp->optional_du && lldp->optional_len) {
@@ -104,106 +68,103 @@ static int lldp_send(struct ethernet_lldp *lldp)
 		len = sizeof(struct net_lldpdu);
 	}
 
-	pkt = net_pkt_alloc_with_buffer(lldp->iface, len, AF_UNSPEC, 0,
-					BUF_ALLOC_TIMEOUT);
-	if (!pkt) {
-		ret = -ENOMEM;
-		goto out;
+	if (IS_ENABLED(CONFIG_NET_LLDP_END_LLDPDU_TLV_ENABLED)) {
+		len += sizeof(uint16_t);
 	}
 
-	if (net_pkt_write(pkt, (u8_t *)lldp->lldpdu,
-			  sizeof(struct net_lldpdu))) {
+	pkt = net_pkt_alloc_with_buffer(ctx->iface, len, NET_AF_UNSPEC, 0,
+					BUF_ALLOC_TIMEOUT);
+	if (!pkt) {
+		return;
+	}
+
+	net_pkt_set_ll_proto_type(pkt, NET_ETH_PTYPE_LLDP);
+
+	ret = net_pkt_write(pkt, (uint8_t *)lldp->lldpdu,
+			    sizeof(struct net_lldpdu));
+	if (ret < 0) {
 		net_pkt_unref(pkt);
-		ret = -ENOMEM;
-		goto out;
+		return;
 	}
 
 	if (lldp->optional_du && lldp->optional_len) {
-		if (!net_pkt_write(pkt, (u8_t *)lldp->optional_du,
-				   lldp->optional_len)) {
+		ret = net_pkt_write(pkt, (uint8_t *)lldp->optional_du,
+				    lldp->optional_len);
+		if (ret < 0) {
 			net_pkt_unref(pkt);
-			ret = -ENOMEM;
-			goto out;
+			return;
 		}
 	}
 
 	if (IS_ENABLED(CONFIG_NET_LLDP_END_LLDPDU_TLV_ENABLED)) {
-		u16_t tlv_end = htons(NET_LLDP_END_LLDPDU_VALUE);
+		uint16_t tlv_end = net_htons(NET_LLDP_END_LLDPDU_VALUE);
 
-		if (!net_pkt_write(pkt, (u8_t *)&tlv_end, sizeof(tlv_end))) {
+		ret = net_pkt_write(pkt, (uint8_t *)&tlv_end, sizeof(tlv_end));
+		if (ret < 0) {
 			net_pkt_unref(pkt);
-			ret = -ENOMEM;
-			goto out;
+			return;
 		}
 	}
 
-	net_pkt_lladdr_src(pkt)->addr = net_if_get_link_addr(lldp->iface)->addr;
-	net_pkt_lladdr_src(pkt)->len = sizeof(struct net_eth_addr);
-	net_pkt_lladdr_dst(pkt)->addr = (u8_t *)lldp_multicast_eth_addr.addr;
-	net_pkt_lladdr_dst(pkt)->len = sizeof(struct net_eth_addr);
+	(void)net_linkaddr_copy(net_pkt_lladdr_src(pkt),
+				net_if_get_link_addr(ctx->iface));
 
-	if (net_if_send_data(lldp->iface, pkt) == NET_DROP) {
+	(void)net_linkaddr_set(net_pkt_lladdr_dst(pkt),
+			       (uint8_t *)lldp_multicast_eth_addr.addr,
+			       sizeof(struct net_eth_addr));
+
+	/* send without timeout, so we do not risk being blocked by tx when
+	 * being flooded
+	 */
+	if (net_if_try_send_data(ctx->iface, pkt, K_NO_WAIT) == NET_DROP) {
 		net_pkt_unref(pkt);
-		ret = -EIO;
+		return;
 	}
 
-out:
-	lldp->tx_timer_start = k_uptime_get();
+	NET_DBG("LLDP packet sent from iface %p", ctx->iface);
 
-	return ret;
+	return;
 }
 
-static u32_t lldp_manage_timeouts(struct ethernet_lldp *lldp, s64_t timeout)
+static void lldp_tx_timeout(struct k_work *work __unused)
 {
-	s32_t next_timeout;
-
-	if (lldp_timedout(lldp, timeout)) {
-		lldp_send(lldp);
-	}
-
-	next_timeout = timeout - (lldp->tx_timer_start +
-				  lldp->tx_timer_timeout);
-
-	return abs(next_timeout);
-}
-
-static void lldp_tx_timeout(struct k_work *work)
-{
-	u32_t timeout_update = UINT32_MAX - 1;
-	s64_t timeout = k_uptime_get();
+	k_timepoint_t timeout_update = sys_timepoint_calc(K_FOREVER);
+	k_timeout_t timeout;
 	struct ethernet_lldp *current, *next;
 
-	ARG_UNUSED(work);
-
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&lldp_ifaces, current, next, node) {
-		u32_t next_timeout;
+		if (sys_timepoint_expired(current->tx_timer_timeout)) {
+			lldp_send(current);
 
-		next_timeout = lldp_manage_timeouts(current, timeout);
-		if (next_timeout < timeout_update) {
-			timeout_update = next_timeout;
+			current->tx_timer_timeout =
+				sys_timepoint_calc(K_SECONDS(CONFIG_NET_LLDP_TX_INTERVAL));
+		}
+
+		if (sys_timepoint_cmp(current->tx_timer_timeout, timeout_update) < 0) {
+			timeout_update = current->tx_timer_timeout;
 		}
 	}
 
-	if (timeout_update < (UINT32_MAX - 1)) {
-		NET_DBG("Waiting for %u ms", timeout_update);
-
-		k_delayed_work_submit(&lldp_tx_timer, timeout_update);
+	timeout = sys_timepoint_timeout(timeout_update);
+	if (!K_TIMEOUT_EQ(timeout, K_FOREVER)) {
+		lldp_submit_work(timeout);
 	}
 }
 
-static void lldp_start_timer(struct ethernet_context *ctx,
-			     struct net_if *iface,
-			     int slot)
+static void lldp_start_timer(struct ethernet_context *ctx)
 {
-	ctx->lldp[slot].iface = iface;
+	k_timeout_t timeout = K_NO_WAIT;
 
-	sys_slist_append(&lldp_ifaces, &ctx->lldp[slot].node);
+	/* exit if started */
+	if (sys_slist_find(&lldp_ifaces, &(ctx->lldp.node), NULL)) {
+		return;
+	}
 
-	ctx->lldp[slot].tx_timer_start = k_uptime_get();
-	ctx->lldp[slot].tx_timer_timeout =
-		K_SECONDS(CONFIG_NET_LLDP_TX_INTERVAL);
+	ctx->lldp.tx_timer_timeout = sys_timepoint_calc(timeout);
 
-	lldp_submit_work(ctx->lldp[slot].tx_timer_timeout);
+	sys_slist_append(&lldp_ifaces, &(ctx->lldp.node));
+
+	lldp_submit_work(timeout);
 }
 
 static int lldp_check_iface(struct net_if *iface)
@@ -212,52 +173,46 @@ static int lldp_check_iface(struct net_if *iface)
 		return -ENOENT;
 	}
 
-	if (!(net_eth_get_hw_capabilities(iface) & ETHERNET_LLDP)) {
-		return -ESRCH;
-	}
-
 	return 0;
 }
 
-static int lldp_start(struct net_if *iface, u32_t mgmt_event)
+static void lldp_start(struct net_if *iface, uint64_t mgmt_event)
 {
 	struct ethernet_context *ctx;
-	int ret, slot;
 
-	ret = lldp_check_iface(iface);
-	if (ret < 0) {
-		return ret;
+	if (lldp_check_iface(iface) < 0) {
+		return;
 	}
 
 	ctx = net_if_l2_data(iface);
 
-	ret = lldp_find(ctx, iface);
-	if (ret < 0) {
-		return ret;
-	}
-
-	slot = ret;
-
 	if (mgmt_event == NET_EVENT_IF_DOWN) {
-		sys_slist_find_and_remove(&lldp_ifaces,
-					  &ctx->lldp[slot].node);
+		NET_DBG("Stopping timer for iface %p", iface);
+		(void)sys_slist_find_and_remove(&lldp_ifaces, &(ctx->lldp.node));
 
 		if (sys_slist_is_empty(&lldp_ifaces)) {
-			k_delayed_work_cancel(&lldp_tx_timer);
+			k_work_cancel_delayable(&lldp_tx_timer);
 		}
 	} else if (mgmt_event == NET_EVENT_IF_UP) {
 		NET_DBG("Starting timer for iface %p", iface);
-		lldp_start_timer(ctx, iface, slot);
+		lldp_start_timer(ctx);
 	}
 
-	return 0;
+	return;
 }
 
-enum net_verdict net_lldp_recv(struct net_if *iface, struct net_pkt *pkt)
+static enum net_verdict net_lldp_recv(struct net_if *iface, uint16_t ptype, struct net_pkt *pkt)
 {
 	struct ethernet_context *ctx;
-	net_lldp_recv_cb_t cb;
+	net_lldp_recv_cb_t recv_cb;
 	int ret;
+
+	ARG_UNUSED(ptype);
+
+	if (!net_eth_is_addr_lldp_multicast(
+		    (struct net_eth_addr *)net_pkt_lladdr_dst(pkt)->addr)) {
+		return NET_DROP;
+	}
 
 	ret = lldp_check_iface(iface);
 	if (ret < 0) {
@@ -266,20 +221,17 @@ enum net_verdict net_lldp_recv(struct net_if *iface, struct net_pkt *pkt)
 
 	ctx = net_if_l2_data(iface);
 
-	ret = lldp_find(ctx, iface);
-	if (ret < 0) {
-		return NET_DROP;
-	}
-
-	cb = ctx->lldp[ret].cb;
-	if (cb) {
-		return cb(iface, pkt);
+	recv_cb = ctx->lldp.cb;
+	if (recv_cb) {
+		return recv_cb(iface, pkt);
 	}
 
 	return NET_DROP;
 }
 
-int net_lldp_register_callback(struct net_if *iface, net_lldp_recv_cb_t cb)
+ETH_NET_L3_REGISTER(LLDP, NET_ETH_PTYPE_LLDP, net_lldp_recv);
+
+int net_lldp_register_callback(struct net_if *iface, net_lldp_recv_cb_t recv_cb)
 {
 	struct ethernet_context *ctx;
 	int ret;
@@ -291,81 +243,68 @@ int net_lldp_register_callback(struct net_if *iface, net_lldp_recv_cb_t cb)
 
 	ctx = net_if_l2_data(iface);
 
-	ret = lldp_find(ctx, iface);
-	if (ret < 0) {
-		return ret;
+	/* Received frames are only useful with a callback, so a device that
+	 * filters multicast frames in hardware is told to listen to the
+	 * group address while one is registered.
+	 */
+	if (recv_cb != NULL && ctx->lldp.cb == NULL) {
+		ret = net_eth_mcast_addr_add(iface, &lldp_multicast_eth_addr);
+		if (ret < 0) {
+			return ret;
+		}
+	} else if (recv_cb == NULL && ctx->lldp.cb != NULL) {
+		(void)net_eth_mcast_addr_rm(iface, &lldp_multicast_eth_addr);
+	} else {
+		/* No change, do not touch the multicast group */
 	}
 
-	ctx->lldp[ret].cb = cb;
+	ctx->lldp.cb = recv_cb;
 
 	return 0;
 }
 
-static void iface_event_handler(struct net_mgmt_event_callback *cb,
-				u32_t mgmt_event, struct net_if *iface)
+static void iface_event_handler(uint64_t mgmt_event, struct net_if *iface, void *info __unused,
+				size_t info_length __unused, void *user_data __unused)
 {
 	lldp_start(iface, mgmt_event);
-}
-
-static void iface_cb(struct net_if *iface, void *user_data)
-{
-	/* If the network interface is already up, then call the sender
-	 * immediately. If the interface is not ethernet one, then
-	 * lldp_start() will return immediately.
-	 */
-	if (atomic_test_bit(iface->if_dev->flags, NET_IF_UP)) {
-		lldp_start(iface, NET_EVENT_IF_UP);
-	}
 }
 
 int net_lldp_config(struct net_if *iface, const struct net_lldpdu *lldpdu)
 {
 	struct ethernet_context *ctx = net_if_l2_data(iface);
-	int i;
 
-	i = lldp_find(ctx, iface);
-	if (i < 0) {
-		return i;
-	}
-
-	ctx->lldp[i].lldpdu = lldpdu;
+	ctx->lldp.lldpdu = lldpdu;
 
 	return 0;
 }
 
-int net_lldp_config_optional(struct net_if *iface, const u8_t *tlv, size_t len)
+int net_lldp_config_optional(struct net_if *iface, const uint8_t *tlv, size_t len)
 {
 	struct ethernet_context *ctx = net_if_l2_data(iface);
-	int i;
 
-	i = lldp_find(ctx, iface);
-	if (i < 0) {
-		return i;
-	}
-
-	ctx->lldp[i].optional_du = tlv;
-	ctx->lldp[i].optional_len = len;
+	ctx->lldp.optional_du = tlv;
+	ctx->lldp.optional_len = len;
 
 	return 0;
 }
 
 static const struct net_lldpdu lldpdu = {
 	.chassis_id = {
-		.type_length = htons((LLDP_TLV_CHASSIS_ID << 9) |
+		.type_length = net_htons((LLDP_TLV_CHASSIS_ID << 9) |
 			NET_LLDP_CHASSIS_ID_TLV_LEN),
 		.subtype = CONFIG_NET_LLDP_CHASSIS_ID_SUBTYPE,
 		.value = NET_LLDP_CHASSIS_ID_VALUE
 	},
 	.port_id = {
-		.type_length = htons((LLDP_TLV_PORT_ID << 9) |
+		.type_length = net_htons((LLDP_TLV_PORT_ID << 9) |
 			NET_LLDP_PORT_ID_TLV_LEN),
 		.subtype = CONFIG_NET_LLDP_PORT_ID_SUBTYPE,
 		.value = NET_LLDP_PORT_ID_VALUE
 	},
 	.ttl = {
-		.type_length = htons((LLDP_TLV_TTL << 9) |
+		.type_length = net_htons((LLDP_TLV_TTL << 9) |
 			NET_LLDP_TTL_TLV_LEN),
-		.ttl = htons(NET_LLDP_TTL)
+		.ttl = net_htons(NET_LLDP_TTL)
 	},
 };
 
@@ -378,15 +317,4 @@ void net_lldp_unset_lldpdu(struct net_if *iface)
 {
 	net_lldp_config(iface, NULL);
 	net_lldp_config_optional(iface, NULL, 0);
-}
-
-void net_lldp_init(void)
-{
-	k_delayed_work_init(&lldp_tx_timer, lldp_tx_timeout);
-
-	net_if_foreach(iface_cb, NULL);
-
-	net_mgmt_init_event_callback(&cb, iface_event_handler,
-				     NET_EVENT_IF_UP | NET_EVENT_IF_DOWN);
-	net_mgmt_add_event_callback(&cb);
 }

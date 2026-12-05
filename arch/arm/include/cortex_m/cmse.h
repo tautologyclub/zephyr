@@ -11,12 +11,8 @@
  * CMSE API for Cortex-M23/M33 CPUs.
  */
 
-#ifndef ZEPHYR_ARCH_ARM_INCLUDE_CORTEX_M_CMSE_H_
-#define ZEPHYR_ARCH_ARM_INCLUDE_CORTEX_M_CMSE_H_
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#ifndef ZEPHYR_ARCH_ARM_INCLUDE_AARCH32_CORTEX_M_CMSE_H_
+#define ZEPHYR_ARCH_ARM_INCLUDE_AARCH32_CORTEX_M_CMSE_H_
 
 #ifdef _ASMLANGUAGE
 
@@ -27,6 +23,9 @@ extern "C" {
 #include <arm_cmse.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /*
  * Address information retrieval based on the TT instructions.
@@ -51,7 +50,7 @@ extern "C" {
  *
  * @return a valid MPU region number or -EINVAL
  */
-int arm_cmse_mpu_region_get(u32_t addr);
+int arm_cmse_mpu_region_get(uint32_t addr);
 
 /**
  * @brief Read accessibility of an address
@@ -70,7 +69,7 @@ int arm_cmse_mpu_region_get(u32_t addr);
  *
  * @return 1 if address is readable, 0 otherwise.
  */
-int arm_cmse_addr_read_ok(u32_t addr, int force_npriv);
+int arm_cmse_addr_read_ok(uint32_t addr, int force_npriv);
 
 /**
  * @brief Read and Write accessibility of an address
@@ -90,7 +89,7 @@ int arm_cmse_addr_read_ok(u32_t addr, int force_npriv);
  *
  * @return 1 if address is Read and Writable, 0 otherwise.
  */
-int arm_cmse_addr_readwrite_ok(u32_t addr, int force_npriv);
+int arm_cmse_addr_readwrite_ok(uint32_t addr, int force_npriv);
 
 /**
  * @brief Read accessibility of an address range
@@ -112,7 +111,7 @@ int arm_cmse_addr_readwrite_ok(u32_t addr, int force_npriv);
  *
  * @return 1 if address range is readable, 0 otherwise.
  */
-int arm_cmse_addr_range_read_ok(u32_t addr, u32_t size, int force_npriv);
+int arm_cmse_addr_range_read_ok(uint32_t addr, uint32_t size, int force_npriv);
 
 /**
  * @brief Read and Write accessibility of an address range
@@ -134,11 +133,13 @@ int arm_cmse_addr_range_read_ok(u32_t addr, u32_t size, int force_npriv);
  *
  * @return 1 if address range is Read and Writable, 0 otherwise.
  */
-int arm_cmse_addr_range_readwrite_ok(u32_t addr, u32_t size, int force_npriv);
+int arm_cmse_addr_range_readwrite_ok(uint32_t addr, uint32_t size, int force_npriv);
 
-/* Required for C99 compilation */
+/* Required for C99 compilation (required for GCC-8.x version,
+ * where typeof is used instead of __typeof__)
+ */
 #ifndef typeof
-#define typeof  __typeof__
+#define typeof __typeof__
 #endif
 
 /**
@@ -156,8 +157,7 @@ int arm_cmse_addr_range_readwrite_ok(u32_t addr, u32_t size, int force_npriv);
  *
  * @return p_obj if object is readable, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_READ_OK(p_obj) \
-	cmse_check_pointed_object(p_obj, CMSE_MPU_READ)
+#define ARM_CMSE_OBJECT_READ_OK(p_obj) cmse_check_pointed_object(p_obj, CMSE_MPU_READ)
 
 /**
  * @brief Read accessibility of an object (nPRIV mode)
@@ -174,7 +174,7 @@ int arm_cmse_addr_range_readwrite_ok(u32_t addr, u32_t size, int force_npriv);
  *
  * @return p_obj if object is readable, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_UNPRIV_READ_OK(p_obj) \
+#define ARM_CMSE_OBJECT_UNPRIV_READ_OK(p_obj)                                                      \
 	cmse_check_pointed_object(p_obj, CMSE_MPU_UNPRIV | CMSE_MPU_READ)
 
 /**
@@ -192,8 +192,7 @@ int arm_cmse_addr_range_readwrite_ok(u32_t addr, u32_t size, int force_npriv);
  *
  * @return p_obj if object is Read and Writable, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_READWRITE_OK(p_obj) \
-	cmse_check_pointed_object(p_obj, CMSE_MPU_READWRITE)
+#define ARM_CMSE_OBJECT_READWRITE_OK(p_obj) cmse_check_pointed_object(p_obj, CMSE_MPU_READWRITE)
 
 /**
  * @brief Read and Write accessibility of an object (nPRIV mode)
@@ -210,7 +209,7 @@ int arm_cmse_addr_range_readwrite_ok(u32_t addr, u32_t size, int force_npriv);
  *
  * @return p_obj if object is Read and Writable, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_UNPRIV_READWRITE_OK(p_obj) \
+#define ARM_CMSE_OBJECT_UNPRIV_READWRITE_OK(p_obj)                                                 \
 	cmse_check_pointed_object(p_obj, CMSE_MPU_UNPRIV | CMSE_MPU_READWRITE)
 
 #if defined(CONFIG_ARM_SECURE_FIRMWARE)
@@ -230,8 +229,8 @@ int arm_cmse_addr_range_readwrite_ok(u32_t addr, u32_t size, int force_npriv);
  * @param addr The address for which the MPU region is requested
  *
  * @return a valid MPU region number or -EINVAL
-  */
-int arm_cmse_mpu_nonsecure_region_get(u32_t addr);
+ */
+int arm_cmse_mpu_nonsecure_region_get(uint32_t addr);
 
 /**
  * @brief Get the SAU region number of an address
@@ -248,8 +247,8 @@ int arm_cmse_mpu_nonsecure_region_get(u32_t addr);
  * @param addr The address for which the SAU region is requested
  *
  * @return a valid SAU region number or -EINVAL
-  */
-int arm_cmse_sau_region_get(u32_t addr);
+ */
+int arm_cmse_sau_region_get(uint32_t addr);
 
 /**
  * @brief Get the IDAU region number of an address
@@ -266,8 +265,8 @@ int arm_cmse_sau_region_get(u32_t addr);
  * @param addr The address for which the IDAU region is requested
  *
  * @return a valid IDAU region number or -EINVAL
-  */
-int arm_cmse_idau_region_get(u32_t addr);
+ */
+int arm_cmse_idau_region_get(uint32_t addr);
 
 /**
  * @brief Security attribution of an address
@@ -279,7 +278,7 @@ int arm_cmse_idau_region_get(u32_t addr);
  *
  * @return 1 if address is Secure, 0 otherwise.
  */
-int arm_cmse_addr_is_secure(u32_t addr);
+int arm_cmse_addr_is_secure(uint32_t addr);
 
 /**
  * @brief Non-Secure Read accessibility of an address
@@ -299,7 +298,7 @@ int arm_cmse_addr_is_secure(u32_t addr);
  *
  * @return 1 if address is readable from Non-Secure state, 0 otherwise.
  */
-int arm_cmse_addr_nonsecure_read_ok(u32_t addr, int force_npriv);
+int arm_cmse_addr_nonsecure_read_ok(uint32_t addr, int force_npriv);
 
 /**
  * @brief Non-Secure Read and Write accessibility of an address
@@ -319,7 +318,7 @@ int arm_cmse_addr_nonsecure_read_ok(u32_t addr, int force_npriv);
  *
  * @return 1 if address is Read and Writable from Non-Secure state, 0 otherwise
  */
-int arm_cmse_addr_nonsecure_readwrite_ok(u32_t addr, int force_npriv);
+int arm_cmse_addr_nonsecure_readwrite_ok(uint32_t addr, int force_npriv);
 
 /**
  * @brief Non-Secure Read accessibility of an address range
@@ -341,8 +340,7 @@ int arm_cmse_addr_nonsecure_readwrite_ok(u32_t addr, int force_npriv);
  *
  * @return 1 if address range is readable, 0 otherwise.
  */
-int arm_cmse_addr_range_nonsecure_read_ok(u32_t addr, u32_t size,
-	int force_npriv);
+int arm_cmse_addr_range_nonsecure_read_ok(uint32_t addr, uint32_t size, int force_npriv);
 
 /**
  * @brief Non-Secure Read and Write accessibility of an address range
@@ -364,8 +362,7 @@ int arm_cmse_addr_range_nonsecure_read_ok(u32_t addr, u32_t size,
  *
  * @return 1 if address range is readable, 0 otherwise.
  */
-int arm_cmse_addr_range_nonsecure_readwrite_ok(u32_t addr, u32_t size,
-	int force_npriv);
+int arm_cmse_addr_range_nonsecure_readwrite_ok(uint32_t addr, uint32_t size, int force_npriv);
 
 /**
  * @brief Non-Secure Read accessibility of an object
@@ -382,7 +379,7 @@ int arm_cmse_addr_range_nonsecure_readwrite_ok(u32_t addr, u32_t size,
  *
  * @return p_obj if object is readable from Non-Secure state, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_NONSECURE_READ_OK(p_obj) \
+#define ARM_CMSE_OBJECT_NONSECURE_READ_OK(p_obj)                                                   \
 	cmse_check_pointed_object(p_obj, CMSE_NONSECURE | CMSE_MPU_READ)
 
 /**
@@ -400,9 +397,8 @@ int arm_cmse_addr_range_nonsecure_readwrite_ok(u32_t addr, u32_t size,
  *
  * @return p_obj if object is readable from Non-Secure state, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_NONSECURE_UNPRIV_READ_OK(p_obj) \
-	cmse_check_pointed_object(p_obj, \
-		CMSE_NONSECURE | CMSE_MPU_UNPRIV | CMSE_MPU_READ)
+#define ARM_CMSE_OBJECT_NONSECURE_UNPRIV_READ_OK(p_obj)                                            \
+	cmse_check_pointed_object(p_obj, CMSE_NONSECURE | CMSE_MPU_UNPRIV | CMSE_MPU_READ)
 
 /**
  * @brief Non-Secure Read and Write accessibility of an object
@@ -419,7 +415,7 @@ int arm_cmse_addr_range_nonsecure_readwrite_ok(u32_t addr, u32_t size,
  *
  * @return p_obj if object is Non-Secure Read and Writable, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_NONSECURE_READWRITE_OK(p_obj) \
+#define ARM_CMSE_OBJECT_NONSECURE_READWRITE_OK(p_obj)                                              \
 	cmse_check_pointed_object(p_obj, CMSE_NONSECURE | CMSE_MPU_READWRITE)
 
 /**
@@ -437,16 +433,15 @@ int arm_cmse_addr_range_nonsecure_readwrite_ok(u32_t addr, u32_t size,
  *
  * @return p_obj if object is Non-Secure Read and Writable, NULL otherwise.
  */
-#define ARM_CMSE_OBJECT_NON_SECURE_UNPRIV_READWRITE_OK(p_obj) \
-	cmse_check_pointed_object(p_obj, \
-			CMSE_NONSECURE | CMSE_MPU_UNPRIV | CMSE_MPU_READWRITE)
+#define ARM_CMSE_OBJECT_NON_SECURE_UNPRIV_READWRITE_OK(p_obj)                                      \
+	cmse_check_pointed_object(p_obj, CMSE_NONSECURE | CMSE_MPU_UNPRIV | CMSE_MPU_READWRITE)
 
 #endif /* CONFIG_ARM_SECURE_FIRMWARE */
-
-#endif /* _ASMLANGUAGE */
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* ZEPHYR_ARCH_ARM_INCLUDE_CORTEX_M_CMSE_H_ */
+#endif /* _ASMLANGUAGE */
+
+#endif /* ZEPHYR_ARCH_ARM_INCLUDE_AARCH32_CORTEX_M_CMSE_H_ */

@@ -78,16 +78,16 @@
 	#else
 		typedef struct {
 			struct k_stack stack;
-			u32_t stack_mem[1];
+			uint32_t stack_mem[1];
 		} fork_obj_t;
 		#define fork_init(x) do { \
-			k_stack_init(x, (u32_t *)((x) + 1), 1); \
+			k_stack_init(x, (stack_data_t *)((x) + 1), 1); \
 			k_stack_push(x, MAGIC); \
 		} while ((0))
 	#endif
 	#define take(x) do { \
-		u32_t data; k_stack_pop(x, &data, K_FOREVER); \
-		__ASSERT(data == MAGIC, "data was %x\n", data); \
+		stack_data_t data; k_stack_pop(x, &data, K_FOREVER); \
+		__ASSERT(data == MAGIC, "data was %lx\n", data); \
 	} while ((0))
 	#define drop(x) k_stack_push(x, MAGIC)
 	#define fork_type_str "stacks"
@@ -146,7 +146,7 @@
 	fork_obj_t fork_objs[NUM_PHIL];
 #endif
 
-static fork_t forks[NUM_PHIL] = {
+static fork_t const forks[NUM_PHIL] = {
 #if STATIC_OBJS
 	&fork0, &fork1, &fork2,
 	&fork3, &fork4, &fork5,

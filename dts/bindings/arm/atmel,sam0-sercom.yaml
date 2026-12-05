@@ -1,27 +1,20 @@
----
-title: Atmel SERCOM binding
-version: 0.1
+# Copyright (c) 2024, Gerson Fernando Budke <nandojve@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
 
-description: >
-    Binding for the Atmel SAM0 multi-protocol (UART, SPI, I2C) SERCOM unit.
+description: Atmel SAM0 multi-protocol (UART, SPI, I2C) SERCOM unit
+
+compatible: "atmel,sam0-sercom"
+
+include:
+  - name: base.yaml
+  - name: atmel,assigned-clocks.yaml
 
 properties:
-    compatible:
-      type: string
-      category: required
-      description: compatible strings
-      constraint: "atmel,sam0-sercom"
-      generation: define
+  reg:
+    required: true
 
-    reg:
-      type: array
-      description: mmio register space
-      generation: define
-      category: required
+  interrupts:
+    required: true
 
-    interrupts:
-      type: array
-      category: required
-      description: required interrupts
-      generation: define
-...
+  clocks:
+    required: true

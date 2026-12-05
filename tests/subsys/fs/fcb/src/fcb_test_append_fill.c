@@ -7,13 +7,13 @@
 
 #include "fcb_test.h"
 
-void fcb_test_append_fill(void)
+ZTEST(fcb_test_with_2sectors_set, test_fcb_append_fill)
 {
 	struct fcb *fcb;
 	int rc;
 	int i;
 	struct fcb_entry loc;
-	u8_t test_data[128];
+	uint8_t test_data[128];
 	int elem_cnts[2] = {0, 0};
 	int aa_together_cnts[2];
 	struct append_arg aa_together = {
@@ -32,7 +32,7 @@ void fcb_test_append_fill(void)
 
 	while (1) {
 		rc = fcb_append(fcb, sizeof(test_data), &loc);
-		if (rc == FCB_ERR_NOSPACE) {
+		if (rc == -ENOSPC) {
 			break;
 		}
 		if (loc.fe_sector == &test_fcb_sector[0]) {
@@ -52,9 +52,9 @@ void fcb_test_append_fill(void)
 		zassert_true(rc == 0, "fcb_append_finish call failure");
 	}
 	zassert_true(elem_cnts[0] > 0,
-		     "appendend count should be greater than zero");
+		     "appended count should be greater than zero");
 	zassert_true(elem_cnts[0] == elem_cnts[1],
-		     "appendend counts should equal to each other");
+		     "appended counts should equal to each other");
 
 	(void)memset(&aa_together_cnts, 0, sizeof(aa_together_cnts));
 	rc = fcb_walk(fcb, NULL, fcb_test_cnt_elems_cb, &aa_together);

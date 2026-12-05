@@ -1,121 +1,164 @@
 /*
  * Copyright (c) 2018 Nordic Semiconductor ASA
+ * Copyright 2025 NXP
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_l2_openthread, CONFIG_OPENTHREAD_L2_LOG_LEVEL);
 
-#include <net/net_core.h>
-#include <net/net_pkt.h>
-#include <net/net_mgmt.h>
-#include <net/openthread.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/net_core.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/openthread.h>
 
 #include <net_private.h>
 
-#include <init.h>
-#include <misc/util.h>
-#include <misc/__assert.h>
+#include <zephyr/init.h>
+#include <zephyr/sys/check.h>
+#include <zephyr/sys/slist.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/sys/__assert.h>
 
-#include <openthread/cli.h>
-#include <openthread/ip6.h>
-#include <openthread/link.h>
-#include <openthread/message.h>
-#include <openthread/tasklet.h>
 #include <openthread/thread.h>
-#include <openthread/dataset.h>
-#include <openthread/joiner.h>
-#include <openthread-system.h>
-#include <openthread-config-generic.h>
 
 #include <platform-zephyr.h>
 
 #include "openthread_utils.h"
 
-#define OT_STACK_SIZE (CONFIG_OPENTHREAD_THREAD_STACK_SIZE)
-#define OT_PRIORITY K_PRIO_COOP(CONFIG_OPENTHREAD_THREAD_PRIORITY)
+#if defined(CONFIG_OPENTHREAD_NAT64_TRANSLATOR)
+#include <openthread/nat64.h>
+#endif /* CONFIG_OPENTHREAD_NAT64_TRANSLATOR */
 
-extern void platformShellInit(otInstance *aInstance);
+#if defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER)
+#include "openthread_border_router.h"
+#endif /* CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER */
 
-K_SEM_DEFINE(ot_sem, 0, 1);
-
-K_THREAD_STACK_DEFINE(ot_stack_area, OT_STACK_SIZE);
-static struct k_thread ot_thread_data;
-static k_tid_t ot_tid;
 static struct net_linkaddr *ll_addr;
+static struct openthread_state_changed_callback ot_l2_state_changed_cb;
 
-static struct net_mgmt_event_callback ip6_addr_cb;
+#define PKT_IS_IPv4(_p) ((NET_IPV6_HDR(_p)->vtc & 0xf0) == 0x40)
 
-static void ipv6_addr_event_handler(struct net_mgmt_event_callback *cb,
-				    u32_t mgmt_event, struct net_if *iface)
+#if defined(CONFIG_NET_MGMT_EVENT) && !defined(CONFIG_OPENTHREAD_COPROCESSOR) &&                   \
+	!defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER)
+static void ipv6_addr_event_handler(uint64_t mgmt_event __maybe_unused, struct net_if *iface,
+				    void *info __maybe_unused, size_t info_length __maybe_unused,
+				    void *user_data __unused)
 {
+	if (net_if_l2(iface) != &NET_L2_GET_NAME(OPENTHREAD)) {
+		return;
+	}
+
+#ifdef CONFIG_NET_MGMT_EVENT_INFO
 	struct openthread_context *ot_context = net_if_l2_data(iface);
 
-	if (mgmt_event == NET_EVENT_IPV6_ADDR_ADD) {
-		add_ipv6_addr_to_ot(ot_context);
-	} else if (mgmt_event == NET_EVENT_IPV6_MADDR_ADD) {
-		add_ipv6_maddr_to_ot(ot_context);
+	if (info == NULL || info_length != sizeof(struct net_in6_addr)) {
+		return;
 	}
+
+	if (mgmt_event == NET_EVENT_IPV6_ADDR_ADD) {
+		add_ipv6_addr_to_ot(ot_context, (const struct net_in6_addr *)info);
+	} else if (mgmt_event == NET_EVENT_IPV6_MADDR_ADD) {
+		add_ipv6_maddr_to_ot(ot_context, (const struct net_in6_addr *)info);
+	}
+#else
+	NET_WARN("No address info provided with event, "
+		 "please enable CONFIG_NET_MGMT_EVENT_INFO");
+#endif /* CONFIG_NET_MGMT_EVENT_INFO */
 }
 
+NET_MGMT_REGISTER_EVENT_HANDLER(ot_ipv6_addr_events,
+				NET_EVENT_IPV6_ADDR_ADD | NET_EVENT_IPV6_MADDR_ADD,
+				ipv6_addr_event_handler, NULL);
+#endif /* CONFIG_NET_MGMT_EVENT */
+
+#ifndef CONFIG_HDLC_RCP_IF
 void otPlatRadioGetIeeeEui64(otInstance *instance, uint8_t *ieee_eui64)
 {
 	ARG_UNUSED(instance);
 
 	memcpy(ieee_eui64, ll_addr->addr, ll_addr->len);
 }
+#endif /* CONFIG_HDLC_RCP_IF */
 
-void otTaskletsSignalPending(otInstance *instance)
-{
-	k_sem_give(&ot_sem);
-}
-
-void otSysEventSignalPending(void)
-{
-	k_sem_give(&ot_sem);
-}
-
-void ot_state_changed_handler(uint32_t flags, void *context)
+static void ot_l2_state_changed_handler(uint32_t flags, void *context)
 {
 	struct openthread_context *ot_context = context;
 
-	NET_INFO("State changed! Flags: 0x%08" PRIx32 " Current role: %d",
-		    flags, otThreadGetDeviceRole(ot_context->instance));
+#if defined(CONFIG_OPENTHREAD_INTERFACE_EARLY_UP)
+	bool is_up = otIp6IsEnabled(openthread_get_default_instance());
+
+	if (is_up) {
+		net_if_dormant_off(ot_context->iface);
+	} else {
+		net_if_dormant_on(ot_context->iface);
+	}
+#else
+	if (flags & OT_CHANGED_THREAD_ROLE) {
+		switch (otThreadGetDeviceRole(openthread_get_default_instance())) {
+		case OT_DEVICE_ROLE_CHILD:
+		case OT_DEVICE_ROLE_ROUTER:
+		case OT_DEVICE_ROLE_LEADER:
+			net_if_dormant_off(ot_context->iface);
+			break;
+
+		case OT_DEVICE_ROLE_DISABLED:
+		case OT_DEVICE_ROLE_DETACHED:
+		default:
+			net_if_dormant_on(ot_context->iface);
+			break;
+		}
+	}
+#endif
 
 	if (flags & OT_CHANGED_IP6_ADDRESS_REMOVED) {
-		NET_DBG("Ipv6 address removed");
 		rm_ipv6_addr_from_zephyr(ot_context);
+		NET_DBG("Ipv6 address removed");
 	}
 
 	if (flags & OT_CHANGED_IP6_ADDRESS_ADDED) {
-		NET_DBG("Ipv6 address added");
 		add_ipv6_addr_to_zephyr(ot_context);
+		NET_DBG("Ipv6 address added");
 	}
 
-	if (flags & OT_CHANGED_IP6_MULTICAST_UNSUBSRCRIBED) {
-		NET_DBG("Ipv6 multicast address removed");
+	if (flags & (OT_CHANGED_THREAD_ML_ADDR | OT_CHANGED_IP6_ADDRESS_ADDED)) {
+		update_ml_prefix_onlink(ot_context);
+	}
+
+	if (flags & OT_CHANGED_IP6_MULTICAST_UNSUBSCRIBED) {
 		rm_ipv6_maddr_from_zephyr(ot_context);
+		NET_DBG("Ipv6 multicast address removed");
 	}
 
-	if (flags & OT_CHANGED_IP6_MULTICAST_SUBSRCRIBED) {
-		NET_DBG("Ipv6 multicast address added");
+	if (flags & OT_CHANGED_IP6_MULTICAST_SUBSCRIBED) {
 		add_ipv6_maddr_to_zephyr(ot_context);
+		NET_DBG("Ipv6 multicast address added");
 	}
+
+#if defined(CONFIG_OPENTHREAD_NAT64_TRANSLATOR)
+
+	if (flags & OT_CHANGED_NAT64_TRANSLATOR_STATE) {
+		NET_DBG("Nat64 translator state changed to %x",
+			otNat64GetTranslatorState(openthread_get_default_instance()));
+	}
+
+#endif /* CONFIG_OPENTHREAD_NAT64_TRANSLATOR */
 }
 
-void ot_receive_handler(otMessage *aMessage, void *context)
+static void ot_receive_handler(otMessage *message, void *context)
 {
 	struct openthread_context *ot_context = context;
 
-	u16_t offset = 0U;
-	u16_t read_len;
+	uint16_t offset = 0U;
+	uint16_t read_len;
 	struct net_pkt *pkt;
 	struct net_buf *pkt_buf;
 
-	pkt = net_pkt_rx_alloc_with_buffer(ot_context->iface,
-					   otMessageGetLength(aMessage),
-					   AF_UNSPEC, 0, K_NO_WAIT);
+	pkt = net_pkt_rx_alloc_with_buffer(ot_context->iface, otMessageGetLength(message),
+					   NET_AF_UNSPEC, 0, K_NO_WAIT);
 	if (!pkt) {
 		NET_ERR("Failed to reserve net pkt");
 		goto out;
@@ -124,10 +167,7 @@ void ot_receive_handler(otMessage *aMessage, void *context)
 	pkt_buf = pkt->buffer;
 
 	while (1) {
-		read_len = otMessageRead(aMessage,
-					 offset,
-					 pkt_buf->data,
-					 net_buf_tailroom(pkt_buf));
+		read_len = otMessageRead(message, offset, pkt_buf->data, net_buf_tailroom(pkt_buf));
 		if (!read_len) {
 			break;
 		}
@@ -144,254 +184,235 @@ void ot_receive_handler(otMessage *aMessage, void *context)
 		}
 	}
 
-	NET_DBG("Injecting Ip6 packet to Zephyr net stack");
+#if defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER)
+	if (!openthread_border_router_check_packet_forwarding_rules(pkt)) {
+		NET_DBG("Not injecting packet to Zephyr net stack "
+			"Packet not compliant with forwarding rules!");
+		goto out;
+	}
+#endif /* CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER */
 
-#if defined(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)
-	net_pkt_hexdump(pkt, "Received IPv6 packet");
-#endif
+	NET_DBG("Injecting IPv6 packet to Zephyr net stack");
+
+	if (IS_ENABLED(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)) {
+		net_pkt_hexdump(pkt, "Received IPv6 packet");
+	}
+
+	net_pkt_set_ll_proto_type(pkt, ETH_P_IPV6);
 
 	if (!pkt_list_is_full(ot_context)) {
-		if (net_recv_data(ot_context->iface, pkt) < 0) {
-			NET_ERR("net_recv_data failed");
+		if (pkt_list_add(ot_context, pkt) != 0) {
+			NET_ERR("pkt_list_add failed");
 			goto out;
 		}
 
-		pkt_list_add(ot_context, pkt);
+		if (net_recv_data(ot_context->iface, pkt) < 0) {
+			NET_ERR("net_recv_data failed");
+			pkt_list_remove_first(ot_context);
+			goto out;
+		}
+
 		pkt = NULL;
 	} else {
-		NET_INFO("Pacet list is full");
+		NET_INFO("Packet list is full");
 	}
 out:
 	if (pkt) {
 		net_pkt_unref(pkt);
 	}
 
-	otMessageFree(aMessage);
+	otMessageFree(message);
 }
 
-void ot_joiner_start_handler(otError error, void *context)
+#if defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER_NAT64_TRANSLATOR)
+static void ot_receive_nat64_handler(otMessage *message, void *context)
 {
-	struct openthread_context *ot_context = context;
+	struct otbr_msg_ctx *req = NULL;
+	uint16_t len = otMessageGetLength(message);
 
-	switch (error) {
-	case OT_ERROR_NONE:
-		NET_INFO("Join success");
-		otThreadSetEnabled(ot_context->instance, true);
-		break;
-	default:
-		NET_ERR("Join failed [%d]", error);
-		break;
+	NET_DBG("Injecting IPv4 packet to Zephyr net stack");
+
+	if (openthread_border_router_allocate_message((void **)&req) != 0) {
+		goto out;
 	}
-}
+	if (otMessageRead(message, 0, req->buffer, len) != len) {
+		goto out;
+	}
 
-static void openthread_process(void *context, void *arg2, void *arg3)
+	infra_if_send_raw_message(req->buffer, len);
+
+out:
+	if (req != NULL) {
+		openthread_border_router_deallocate_message((void *)req);
+	}
+
+	otMessageFree(message);
+}
+#endif /* CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER_NAT64_TRANSLATOR */
+
+static bool is_ipv6_frag(struct net_pkt *pkt)
 {
-	struct openthread_context *ot_context = context;
+	NET_PKT_DATA_ACCESS_CONTIGUOUS_DEFINE(ipv6_access, struct net_ipv6_hdr);
+	struct net_ipv6_hdr *hdr;
 
-	while (1) {
-		while (otTaskletsArePending(ot_context->instance)) {
-			otTaskletsProcess(ot_context->instance);
-		}
-
-		otSysProcessDrivers(ot_context->instance);
-
-		k_sem_take(&ot_sem, K_FOREVER);
+	hdr = (struct net_ipv6_hdr *)net_pkt_get_data(pkt, &ipv6_access);
+	if (!hdr) {
+		return false;
 	}
+
+	return hdr->nexthdr == NET_IPV6_NEXTHDR_FRAG ? true : false;
 }
 
-static enum net_verdict openthread_recv(struct net_if *iface,
-					struct net_pkt *pkt)
+static enum net_verdict openthread_recv(struct net_if *iface, struct net_pkt *pkt)
 {
 	struct openthread_context *ot_context = net_if_l2_data(iface);
 
 	if (pkt_list_peek(ot_context) == pkt) {
 		pkt_list_remove_last(ot_context);
-		NET_DBG("Got injected Ip6 packet, "
-			    "sending to upper layers");
-#if defined(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)
-		net_pkt_hexdump(pkt, "Injected IPv6 packet");
-#endif
+		NET_DBG("Got injected Ip6 packet, sending to upper layers");
+
+		if (IS_ENABLED(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)) {
+			net_pkt_hexdump(pkt, "Injected IPv6 packet");
+		}
+
+		if (IS_ENABLED(CONFIG_OPENTHREAD_IP6_FRAGM) && is_ipv6_frag(pkt)) {
+			return NET_DROP;
+		}
+
 		return NET_CONTINUE;
 	}
 
 	NET_DBG("Got 802.15.4 packet, sending to OT");
 
-	otRadioFrame recv_frame;
-
-	recv_frame.mPsdu = net_buf_frag_last(pkt->buffer)->data;
-	/* Length inc. CRC. */
-	recv_frame.mLength = net_buf_frags_len(pkt->buffer);
-	recv_frame.mChannel = platformRadioChannelGet(ot_context->instance);
-	recv_frame.mInfo.mRxInfo.mLqi = net_pkt_ieee802154_lqi(pkt);
-	recv_frame.mInfo.mRxInfo.mRssi = net_pkt_ieee802154_rssi(pkt);
-
-#if defined(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_15_4)
-	net_pkt_hexdump(pkt, "Received 802.15.4 frame");
-#endif
-
-#if OPENTHREAD_ENABLE_DIAG
-	if (otPlatDiagModeGet()) {
-		otPlatDiagRadioReceiveDone(ot_context->instance,
-					   &recv_frame, OT_ERROR_NONE);
-	} else
-#endif
-	{
-		otPlatRadioReceiveDone(ot_context->instance,
-				       &recv_frame, OT_ERROR_NONE);
+	if (IS_ENABLED(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)) {
+		net_pkt_hexdump(pkt, "Received 802.15.4 frame");
 	}
 
-	net_pkt_unref(pkt);
+	if (notify_new_rx_frame(pkt) != 0) {
+		NET_ERR("Failed to queue RX packet for OpenThread");
+		return NET_DROP;
+	}
 
 	return NET_OK;
 }
 
 int openthread_send(struct net_if *iface, struct net_pkt *pkt)
 {
-	struct openthread_context *ot_context = net_if_l2_data(iface);
 	int len = net_pkt_get_len(pkt);
-	struct net_buf *buf;
-	otMessage *message;
-	otMessageSettings settings;
 
-	NET_DBG("Sending Ip6 packet to ot stack");
-
-	settings.mPriority = OT_MESSAGE_PRIORITY_NORMAL;
-	settings.mLinkSecurityEnabled = true;
-	message = otIp6NewMessage(ot_context->instance, &settings);
-	if (message == NULL) {
-		goto exit;
+	if (IS_ENABLED(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)) {
+		net_pkt_hexdump(pkt, "IPv6 packet to send");
 	}
 
-	for (buf = pkt->buffer; buf; buf = buf->frags) {
-		if (otMessageAppend(message, buf->data,
-				    buf->len) != OT_ERROR_NONE) {
+	net_capture_pkt(iface, pkt);
 
-			NET_ERR("Error while appending to otMessage");
-			otMessageFree(message);
-			goto exit;
-		}
+#if defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER)
+	if (!openthread_border_router_check_packet_forwarding_rules(pkt)) {
+		net_pkt_unref(pkt);
+		return len;
 	}
+#endif /* CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER */
 
-	if (otIp6Send(ot_context->instance, message) != OT_ERROR_NONE) {
-		NET_ERR("Error while calling otIp6Send");
-		goto exit;
+	if (notify_new_tx_frame(pkt) != 0) {
+		net_pkt_unref(pkt);
 	}
-
-#if defined(CONFIG_OPENTHREAD_L2_DEBUG_DUMP_IPV6)
-	net_pkt_hexdump(pkt, "Sent IPv6 packet");
-#endif
-
-exit:
-	net_pkt_unref(pkt);
 
 	return len;
 }
 
-enum net_verdict ieee802154_radio_handle_ack(struct net_if *iface,
-					     struct net_buf *buf)
+static int openthread_l2_init(struct net_if *iface)
 {
-	ARG_UNUSED(iface);
-	ARG_UNUSED(buf);
-	NET_DBG("");
+	struct openthread_context *ot_l2_context = net_if_l2_data(iface);
+	int error = 0;
 
-	return NET_CONTINUE;
-}
-
-#if defined(CONFIG_OPENTHREAD_JOINER_AUTOSTART)
-void openthread_joiner_autostart(struct net_if *iface)
-{
-	struct openthread_context *ot_context = net_if_l2_data(iface);
-	otError error;
-
-	if (!otDatasetIsCommissioned(ot_context->instance)) {
-		error = otJoinerStart(ot_context->instance,
-				CONFIG_OPENTHREAD_JOINER_PSKD, NULL,
-				PACKAGE_NAME, CONFIG_OPENTHREAD_PLATFORM_INFO,
-				PACKAGE_VERSION, NULL,
-				&ot_joiner_start_handler, ot_context);
-
-		if (error != OT_ERROR_NONE) {
-			NET_ERR("Failed to start joiner [%d]", error);
-		}
-	} else {
-		otThreadSetEnabled(ot_context->instance, true);
-	}
-}
-#endif
-
-static int openthread_init(struct net_if *iface)
-{
-	struct openthread_context *ot_context = net_if_l2_data(iface);
-	otExtendedPanId xpanid;
-
-	net_bytes_from_str(xpanid.m8, 8, (char *)CONFIG_OPENTHREAD_XPANID);
-
-	NET_DBG("openthread_init");
-
-	otSysInit(0, NULL);
-
-	ot_context->instance = otInstanceInitSingle();
-	ot_context->iface = iface;
-
-	__ASSERT(ot_context->instance, "OT instance is NULL");
-
-#if defined(CONFIG_OPENTHREAD_SHELL)
-	platformShellInit(ot_context->instance);
-#endif
-
-	NET_INFO("OpenThread version: %s",
-		    otGetVersionString());
-
-#if !defined(CONFIG_OPENTHREAD_JOINER_AUTOSTART)
-	otThreadSetNetworkName(ot_context->instance, CONFIG_OPENTHREAD_NETWORK_NAME);
-	NET_INFO("Network name:   %s",
-		 log_strdup(otThreadGetNetworkName(ot_context->instance)));
-
-	otLinkSetChannel(ot_context->instance, CONFIG_OPENTHREAD_CHANNEL);
-	otLinkSetPanId(ot_context->instance, CONFIG_OPENTHREAD_PANID);
-	otThreadSetExtendedPanId(ot_context->instance, &xpanid);
-#endif
-
-	otIp6SetEnabled(ot_context->instance, true);
-
-	otIp6SetReceiveFilterEnabled(ot_context->instance, true);
-	otIp6SetReceiveCallback(ot_context->instance,
-				ot_receive_handler, ot_context);
-	otSetStateChangedCallback(ot_context->instance,
-				  &ot_state_changed_handler, ot_context);
+	ot_l2_state_changed_cb.otCallback = ot_l2_state_changed_handler;
+	ot_l2_state_changed_cb.user_data = (void *)ot_l2_context;
 
 	ll_addr = net_if_get_link_addr(iface);
 
-	net_mgmt_init_event_callback(&ip6_addr_cb, ipv6_addr_event_handler,
-				     NET_EVENT_IPV6_ADDR_ADD |
-				     NET_EVENT_IPV6_MADDR_ADD);
-	net_mgmt_add_event_callback(&ip6_addr_cb);
+	error = openthread_init();
+	if (error) {
+		return error;
+	}
 
-	ot_tid = k_thread_create(&ot_thread_data, ot_stack_area,
-				 K_THREAD_STACK_SIZEOF(ot_stack_area),
-				 openthread_process,
-				 ot_context, NULL, NULL,
-				 OT_PRIORITY, 0, K_NO_WAIT);
-	k_thread_name_set(&ot_thread_data, "openthread");
+	ot_l2_context->iface = iface;
 
-#if !defined(CONFIG_OPENTHREAD_JOINER_AUTOSTART)
-	otThreadSetEnabled(ot_context->instance, true);
-#else
-	openthread_joiner_autostart(iface);
-#endif
+	if (!IS_ENABLED(CONFIG_OPENTHREAD_COPROCESSOR)) {
+		net_if_dormant_on(iface);
 
-	return 0;
+		openthread_set_receive_cb(ot_receive_handler, (void *)ot_l2_context);
+
+#if defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER)
+#if defined(CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER_NAT64_TRANSLATOR)
+		openthread_set_nat64_receive_cb(ot_receive_nat64_handler, (void *)ot_l2_context);
+#endif /* CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER_NAT64_TRANSLATOR*/
+		openthread_border_router_init(ot_l2_context);
+#endif /* CONFIG_OPENTHREAD_ZEPHYR_BORDER_ROUTER */
+
+		openthread_state_changed_callback_register(&ot_l2_state_changed_cb);
+	}
+
+	return error;
 }
 
 void ieee802154_init(struct net_if *iface)
 {
-	openthread_init(iface);
+	if (IS_ENABLED(CONFIG_IEEE802154_NET_IF_NO_AUTO_START)) {
+		net_if_flag_set(iface, NET_IF_NO_AUTO_START);
+	}
+
+	net_if_flag_set(iface, NET_IF_IPV6_NO_ND);
+	net_if_flag_set(iface, NET_IF_IPV6_NO_MLD);
+
+	int error = openthread_l2_init(iface);
+
+	if (error) {
+		NET_ERR("Failed to initialize OpenThread L2");
+	}
 }
 
 static enum net_l2_flags openthread_flags(struct net_if *iface)
 {
-	return NET_L2_MULTICAST;
+	/* TODO: Should report NET_L2_PROMISC_MODE if the radio driver
+	 *       reports the IEEE802154_HW_PROMISC capability.
+	 */
+	return NET_L2_MULTICAST | NET_L2_MULTICAST_SKIP_JOIN_SOLICIT_NODE;
 }
 
-NET_L2_INIT(OPENTHREAD_L2, openthread_recv, openthread_send,
-	    NULL, openthread_flags);
+static int openthread_enable(struct net_if *iface, bool state)
+{
+	LOG_DBG("iface %p %s", iface, state ? "up" : "down");
+
+	if (state) {
+		if (IS_ENABLED(CONFIG_OPENTHREAD_MANUAL_START)) {
+			return 0;
+		}
+
+		return openthread_run();
+	}
+
+	return openthread_stop();
+}
+
+struct openthread_context *openthread_get_default_context(void)
+{
+	struct net_if *iface;
+	struct openthread_context *ot_context = NULL;
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(OPENTHREAD));
+	if (!iface) {
+		NET_ERR("There is no net interface for OpenThread");
+		goto exit;
+	}
+
+	ot_context = net_if_l2_data(iface);
+	if (!ot_context) {
+		NET_ERR("There is no Openthread context in net interface data");
+		goto exit;
+	}
+
+exit:
+	return ot_context;
+}
+
+NET_L2_INIT(OPENTHREAD_L2, openthread_recv, openthread_send, openthread_enable, openthread_flags);

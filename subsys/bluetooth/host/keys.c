@@ -5,64 +5,194 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
-
-#include <zephyr.h>
-#include <string.h>
+#include <errno.h>
+#include <stdbool.h>
 #include <stdlib.h>
-#include <atomic.h>
-#include <misc/util.h>
+#include <stdint.h>
+#include <string.h>
 
-#include <settings/settings.h>
+#include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/buf.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/settings/settings.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/util_macro.h>
 
-#include <bluetooth/bluetooth.h>
-#include <bluetooth/conn.h>
-#include <bluetooth/hci.h>
-
-#define BT_DBG_ENABLED IS_ENABLED(CONFIG_BT_DEBUG_KEYS)
-#define LOG_MODULE_NAME bt_keys
-#include "common/log.h"
-
-#include "common/rpa.h"
+#include "common/bt_str.h"
+#include "conn_internal.h"
 #include "gatt_internal.h"
 #include "hci_core.h"
-#include "smp.h"
-#include "settings.h"
+#include "id.h"
 #include "keys.h"
+#include "settings.h"
+#include "smp.h"
+#include "sys/types.h"
+
+#define LOG_LEVEL CONFIG_BT_KEYS_LOG_LEVEL
+LOG_MODULE_REGISTER(bt_keys);
 
 static struct bt_keys key_pool[CONFIG_BT_MAX_PAIRED];
 
-struct bt_keys *bt_keys_get_addr(u8_t id, const bt_addr_le_t *addr)
+#define BT_KEYS_STORAGE_LEN_COMPAT (BT_KEYS_STORAGE_LEN - sizeof(uint32_t))
+
+/* Configuration version used to detect if the device has configuration flags present in the stored
+ * keys. Shall be higher than the maximum value of the `enc_size` field (16).
+ */
+#define STORAGE_CFG_VERSION_MIN		17U
+#define STORAGE_CFG_VERSION		17U
+BUILD_ASSERT(STORAGE_CFG_VERSION >= STORAGE_CFG_VERSION_MIN, "STORAGE_CFG_VERSION is too small");
+BUILD_ASSERT(STORAGE_CFG_VERSION <= UINT8_MAX, "STORAGE_CFG_VERSION is too large");
+/* Configuration flags for storage. Based on the bt_keys_cfg_flags enum. */
+#define STORAGE_CFG_FLAGS                                                                          \
+	((IS_ENABLED(CONFIG_BT_SMP_SC_PAIR_ONLY) ? BT_KEYS_CFG_SC_PAIR_ONLY : 0) |                 \
+	 (IS_ENABLED(CONFIG_BT_KEYS_OVERWRITE_OLDEST) ? BT_KEYS_CFG_OVERWRITE_OLDEST : 0))
+BUILD_ASSERT(STORAGE_CFG_FLAGS < BIT(24), "STORAGE_CFG_FLAGS is too large");
+
+#if defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST)
+static uint32_t aging_counter_val;
+static struct bt_keys *last_keys_updated;
+
+struct key_data {
+	bool in_use;
+	uint8_t id;
+};
+
+static void find_key_in_use(struct bt_conn *conn, void *data)
+{
+	struct key_data *kdata = data;
+	struct bt_keys *key;
+
+	__ASSERT_NO_MSG(conn != NULL);
+	__ASSERT_NO_MSG(data != NULL);
+
+	if (conn->state == BT_CONN_CONNECTED) {
+		key = bt_keys_find_addr(conn->id, bt_conn_get_dst(conn));
+		if (key == NULL) {
+			return;
+		}
+
+		/* Ensure that the reference returned matches the current pool item */
+		if (key == &key_pool[kdata->id]) {
+			kdata->in_use = true;
+			LOG_DBG("Connected device %s is using key_pool[%d]",
+				bt_conn_dst_str(conn), kdata->id);
+		}
+	}
+}
+
+static bool key_is_in_use(uint8_t id)
+{
+	struct key_data kdata = { false, id };
+
+	bt_conn_foreach(BT_CONN_TYPE_LE, find_key_in_use, &kdata);
+
+	return kdata.in_use;
+}
+#endif /* CONFIG_BT_KEYS_OVERWRITE_OLDEST */
+
+void bt_keys_reset(void)
+{
+	memset(key_pool, 0, sizeof(key_pool));
+}
+
+bool bt_keys_has_bond(uint8_t id)
+{
+	for (size_t i = 0U; i < ARRAY_SIZE(key_pool); i++) {
+		if ((key_pool[i].keys != 0U) && (key_pool[i].id == id)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+struct bt_keys *bt_keys_get_addr(uint8_t id, const bt_addr_le_t *addr)
 {
 	struct bt_keys *keys;
 	int i;
+	size_t first_free_slot = ARRAY_SIZE(key_pool);
 
-	BT_DBG("%s", bt_addr_le_str(addr));
+	__ASSERT_NO_MSG(addr != NULL);
+
+	LOG_DBG("%s", bt_addr_le_str(addr));
 
 	for (i = 0; i < ARRAY_SIZE(key_pool); i++) {
 		keys = &key_pool[i];
 
-		if (keys->id == id && !bt_addr_le_cmp(&keys->addr, addr)) {
+		if (keys->id == id && bt_addr_le_eq(&keys->addr, addr)) {
 			return keys;
 		}
-
-		if (!bt_addr_le_cmp(&keys->addr, BT_ADDR_LE_ANY)) {
-			keys->id = id;
-			bt_addr_le_copy(&keys->addr, addr);
-			BT_DBG("created %p for %s", keys, bt_addr_le_str(addr));
-			return keys;
+		if (first_free_slot == ARRAY_SIZE(key_pool) &&
+		    bt_addr_le_eq(&keys->addr, BT_ADDR_LE_ANY)) {
+			first_free_slot = i;
 		}
 	}
 
-	BT_DBG("unable to create keys for %s", bt_addr_le_str(addr));
+#if defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST)
+	if (first_free_slot == ARRAY_SIZE(key_pool)) {
+		struct bt_keys *oldest = NULL;
+		bt_addr_le_t oldest_addr;
+
+		for (i = 0; i < ARRAY_SIZE(key_pool); i++) {
+			struct bt_keys *current = &key_pool[i];
+			bool key_in_use = key_is_in_use(i);
+
+			if (key_in_use) {
+				continue;
+			}
+
+			if ((oldest == NULL) || (current->aging_counter < oldest->aging_counter)) {
+				oldest = current;
+			}
+		}
+
+		if (oldest == NULL) {
+			LOG_DBG("unable to create keys for %s", bt_addr_le_str(addr));
+			return NULL;
+		}
+
+		/* Use a copy as bt_unpair will clear the oldest key. */
+		bt_addr_le_copy(&oldest_addr, &oldest->addr);
+		bt_unpair(oldest->id, &oldest_addr);
+		if (bt_addr_le_eq(&oldest->addr, BT_ADDR_LE_ANY)) {
+			first_free_slot = oldest - &key_pool[0];
+		}
+	}
+
+#endif  /* CONFIG_BT_KEYS_OVERWRITE_OLDEST */
+	if (first_free_slot < ARRAY_SIZE(key_pool)) {
+		keys = &key_pool[first_free_slot];
+		keys->id = id;
+		bt_addr_le_copy(&keys->addr, addr);
+		keys->cfg_version = STORAGE_CFG_VERSION;
+		sys_put_le24(STORAGE_CFG_FLAGS, keys->cfg_flags);
+#if defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST)
+		keys->aging_counter = ++aging_counter_val;
+		last_keys_updated = keys;
+#endif  /* CONFIG_BT_KEYS_OVERWRITE_OLDEST */
+		LOG_DBG("created %p for %s", keys, bt_addr_le_str(addr));
+		return keys;
+	}
+
+	LOG_DBG("unable to create keys for %s", bt_addr_le_str(addr));
 
 	return NULL;
 }
 
-void bt_foreach_bond(u8_t id, void (*func)(const struct bt_bond_info *info,
+void bt_foreach_bond(uint8_t id, void (*func)(const struct bt_bond_info *info,
 					   void *user_data),
 		     void *user_data)
 {
 	int i;
+
+	__ASSERT_NO_MSG(func != NULL);
 
 	for (i = 0; i < ARRAY_SIZE(key_pool); i++) {
 		struct bt_keys *keys = &key_pool[i];
@@ -76,10 +206,37 @@ void bt_foreach_bond(u8_t id, void (*func)(const struct bt_bond_info *info,
 	}
 }
 
-void bt_keys_foreach(int type, void (*func)(struct bt_keys *keys, void *data),
-		     void *data)
+enum bt_le_addr_res_support bt_le_bond_addr_res_support(uint8_t id, const bt_addr_le_t *peer)
+{
+	struct bt_keys *keys;
+
+	__ASSERT_NO_MSG(peer != NULL);
+
+	if (!IS_ENABLED(CONFIG_BT_GATT_AUTO_READ_CENTRAL_ADDR_RES)) {
+		/* Also ignores an answer stored by a previous firmware that
+		 * had the option enabled.
+		 */
+		return BT_LE_ADDR_RES_SUPPORT_UNKNOWN;
+	}
+
+	keys = bt_keys_find_addr(id, peer);
+	if (keys == NULL || (keys->flags & BT_KEYS_CENTRAL_ADDR_RES_KNOWN) == 0) {
+		return BT_LE_ADDR_RES_SUPPORT_UNKNOWN;
+	}
+
+	if ((keys->flags & BT_KEYS_CENTRAL_ADDR_RES_SUPPORT) != 0) {
+		return BT_LE_ADDR_RES_SUPPORT_YES;
+	}
+
+	return BT_LE_ADDR_RES_SUPPORT_NO;
+}
+
+void bt_keys_foreach_type(enum bt_keys_type type, void (*func)(struct bt_keys *keys, void *data),
+			  void *data)
 {
 	int i;
+
+	__ASSERT_NO_MSG(func != NULL);
 
 	for (i = 0; i < ARRAY_SIZE(key_pool); i++) {
 		if ((key_pool[i].keys & type)) {
@@ -88,15 +245,17 @@ void bt_keys_foreach(int type, void (*func)(struct bt_keys *keys, void *data),
 	}
 }
 
-struct bt_keys *bt_keys_find(int type, u8_t id, const bt_addr_le_t *addr)
+struct bt_keys *bt_keys_find(enum bt_keys_type type, uint8_t id, const bt_addr_le_t *addr)
 {
 	int i;
 
-	BT_DBG("type %d %s", type, bt_addr_le_str(addr));
+	__ASSERT_NO_MSG(addr != NULL);
+
+	LOG_DBG("type %d %s", type, bt_addr_le_str(addr));
 
 	for (i = 0; i < ARRAY_SIZE(key_pool); i++) {
 		if ((key_pool[i].keys & type) && key_pool[i].id == id &&
-		    !bt_addr_le_cmp(&key_pool[i].addr, addr)) {
+		    bt_addr_le_eq(&key_pool[i].addr, addr)) {
 			return &key_pool[i];
 		}
 	}
@@ -104,11 +263,13 @@ struct bt_keys *bt_keys_find(int type, u8_t id, const bt_addr_le_t *addr)
 	return NULL;
 }
 
-struct bt_keys *bt_keys_get_type(int type, u8_t id, const bt_addr_le_t *addr)
+struct bt_keys *bt_keys_get_type(enum bt_keys_type type, uint8_t id, const bt_addr_le_t *addr)
 {
 	struct bt_keys *keys;
 
-	BT_DBG("type %d %s", type, bt_addr_le_str(addr));
+	__ASSERT_NO_MSG(addr != NULL);
+
+	LOG_DBG("type %d %s", type, bt_addr_le_str(addr));
 
 	keys = bt_keys_find(type, id, addr);
 	if (keys) {
@@ -125,11 +286,13 @@ struct bt_keys *bt_keys_get_type(int type, u8_t id, const bt_addr_le_t *addr)
 	return keys;
 }
 
-struct bt_keys *bt_keys_find_irk(u8_t id, const bt_addr_le_t *addr)
+struct bt_keys *bt_keys_find_irk(uint8_t id, const bt_addr_le_t *addr)
 {
 	int i;
 
-	BT_DBG("%s", bt_addr_le_str(addr));
+	__ASSERT_NO_MSG(addr != NULL);
+
+	LOG_DBG("%s", bt_addr_le_str(addr));
 
 	if (!bt_addr_le_is_rpa(addr)) {
 		return NULL;
@@ -141,10 +304,9 @@ struct bt_keys *bt_keys_find_irk(u8_t id, const bt_addr_le_t *addr)
 		}
 
 		if (key_pool[i].id == id &&
-		    !bt_addr_cmp(&addr->a, &key_pool[i].irk.rpa)) {
-			BT_DBG("cached RPA %s for %s",
-			       bt_addr_str(&key_pool[i].irk.rpa),
-			       bt_addr_le_str(&key_pool[i].addr));
+		    bt_addr_eq(&addr->a, &key_pool[i].irk.rpa)) {
+			LOG_DBG("cached RPA %s for %s", bt_addr_str(&key_pool[i].irk.rpa),
+				bt_addr_le_str(&key_pool[i].addr));
 			return &key_pool[i];
 		}
 	}
@@ -158,10 +320,9 @@ struct bt_keys *bt_keys_find_irk(u8_t id, const bt_addr_le_t *addr)
 			continue;
 		}
 
-		if (bt_rpa_irk_matches(key_pool[i].irk.val, &addr->a)) {
-			BT_DBG("RPA %s matches %s",
-			       bt_addr_str(&key_pool[i].irk.rpa),
-			       bt_addr_le_str(&key_pool[i].addr));
+		if (bt_addr_matches_irk(&addr->a, key_pool[i].irk.val)) {
+			LOG_DBG("RPA %s matches %s", bt_addr_str(&key_pool[i].irk.rpa),
+				bt_addr_le_str(&key_pool[i].addr));
 
 			bt_addr_copy(&key_pool[i].irk.rpa, &addr->a);
 
@@ -169,20 +330,22 @@ struct bt_keys *bt_keys_find_irk(u8_t id, const bt_addr_le_t *addr)
 		}
 	}
 
-	BT_DBG("No IRK for %s", bt_addr_le_str(addr));
+	LOG_DBG("No IRK for %s", bt_addr_le_str(addr));
 
 	return NULL;
 }
 
-struct bt_keys *bt_keys_find_addr(u8_t id, const bt_addr_le_t *addr)
+struct bt_keys *bt_keys_find_addr(uint8_t id, const bt_addr_le_t *addr)
 {
 	int i;
 
-	BT_DBG("%s", bt_addr_le_str(addr));
+	__ASSERT_NO_MSG(addr != NULL);
+
+	LOG_DBG("%s", bt_addr_le_str(addr));
 
 	for (i = 0; i < ARRAY_SIZE(key_pool); i++) {
 		if (key_pool[i].id == id &&
-		    !bt_addr_le_cmp(&key_pool[i].addr, addr)) {
+		    bt_addr_le_eq(&key_pool[i].addr, addr)) {
 			return &key_pool[i];
 		}
 	}
@@ -190,128 +353,102 @@ struct bt_keys *bt_keys_find_addr(u8_t id, const bt_addr_le_t *addr)
 	return NULL;
 }
 
-void bt_keys_add_type(struct bt_keys *keys, int type)
+void bt_keys_add_type(struct bt_keys *keys, enum bt_keys_type type)
 {
+	__ASSERT_NO_MSG(keys != NULL);
+
 	keys->keys |= type;
 }
 
 void bt_keys_clear(struct bt_keys *keys)
 {
-	BT_DBG("%s (keys 0x%04x)", bt_addr_le_str(&keys->addr), keys->keys);
+	__ASSERT_NO_MSG(keys != NULL);
 
-	if (keys->keys & BT_KEYS_IRK) {
+	LOG_DBG("%s (keys 0x%04x)", bt_addr_le_str(&keys->addr), keys->keys);
+
+	if (keys->state & BT_KEYS_ID_ADDED) {
 		bt_id_del(keys);
 	}
 
 	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
-		char key[BT_SETTINGS_KEY_MAX];
-
 		/* Delete stored keys from flash */
-		if (keys->id) {
-			char id[4];
-
-			snprintk(id, sizeof(id), "%u", keys->id);
-			bt_settings_encode_key(key, sizeof(key), "keys",
-					       &keys->addr, id);
-		} else {
-			bt_settings_encode_key(key, sizeof(key), "keys",
-					       &keys->addr, NULL);
-		}
-
-		BT_DBG("Deleting key %s", key);
-		settings_delete(key);
+		bt_settings_delete_keys(keys->id, &keys->addr);
 	}
 
 	(void)memset(keys, 0, sizeof(*keys));
 }
 
-static void keys_clear_id(struct bt_keys *keys, void *data)
-{
-	u8_t *id = data;
-
-	if (*id == keys->id) {
-		if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
-			bt_gatt_clear_ccc(*id, &keys->addr);
-		}
-
-		bt_keys_clear(keys);
-	}
-}
-
-void bt_keys_clear_all(u8_t id)
-{
-	bt_keys_foreach(BT_KEYS_ALL, keys_clear_id, &id);
-}
-
 #if defined(CONFIG_BT_SETTINGS)
 int bt_keys_store(struct bt_keys *keys)
 {
-	char key[BT_SETTINGS_KEY_MAX];
 	int err;
 
-	if (keys->id) {
-		char id[4];
+	__ASSERT_NO_MSG(keys != NULL);
 
-		snprintk(id, sizeof(id), "%u", keys->id);
-		bt_settings_encode_key(key, sizeof(key), "keys", &keys->addr,
-				       id);
-	} else {
-		bt_settings_encode_key(key, sizeof(key), "keys", &keys->addr,
-				       NULL);
-	}
-
-	err = settings_save_one(key, keys->storage_start, BT_KEYS_STORAGE_LEN);
+	err = bt_settings_store_keys(keys->id, &keys->addr, keys->storage_start,
+				     BT_KEYS_STORAGE_LEN);
 	if (err) {
-		BT_ERR("Failed to save keys (err %d)", err);
+		LOG_ERR("Failed to save keys (err %d)", err);
 		return err;
 	}
 
-	BT_DBG("Stored keys for %s (%s)", bt_addr_le_str(&keys->addr), log_strdup(key));
+	LOG_DBG("Stored keys for %s", bt_addr_le_str(&keys->addr));
 
 	return 0;
 }
 
-static int keys_set(int argc, char **argv, void *value_ctx)
+static int keys_set(const char *name, size_t len_rd, settings_read_cb read_cb,
+		    void *cb_arg)
 {
 	struct bt_keys *keys;
 	bt_addr_le_t addr;
-	u8_t id;
-	int len, err;
+	uint8_t id;
+	ssize_t len;
+	int err;
 	char val[BT_KEYS_STORAGE_LEN];
+	const char *next;
 
-	if (argc < 1) {
-		BT_ERR("Insufficient number of arguments");
+	if (!name) {
+		LOG_ERR("Insufficient number of arguments");
 		return -EINVAL;
 	}
 
-	len = settings_val_read_cb(value_ctx, val, sizeof(val));
+	len = read_cb(cb_arg, val, sizeof(val));
 	if (len < 0) {
-		BT_ERR("Failed to read value (err %d)", len);
+		LOG_ERR("Failed to read value (err %zd)", len);
 		return -EINVAL;
 	}
 
-	BT_DBG("argv[0] %s val %s", argv[0], (len) ? val : "(null)");
+	LOG_DBG("name %s val %s", name, (len) ? bt_hex(val, sizeof(val)) : "(null)");
 
-	err = bt_settings_decode_key(argv[0], &addr);
+	err = bt_settings_decode_key(name, &addr);
 	if (err) {
-		BT_ERR("Unable to decode address %s", argv[0]);
+		LOG_ERR("Unable to decode address %s", name);
 		return -EINVAL;
 	}
 
-	if (argc == 1) {
+	settings_name_next(name, &next);
+
+	if (!next) {
 		id = BT_ID_DEFAULT;
 	} else {
-		id = strtol(argv[1], NULL, 10);
+		unsigned long next_id = strtoul(next, NULL, 10);
+
+		if (next_id >= CONFIG_BT_ID_MAX) {
+			LOG_ERR("Invalid local identity %lu", next_id);
+			return -EINVAL;
+		}
+
+		id = (uint8_t)next_id;
 	}
 
 	if (!len) {
 		keys = bt_keys_find(BT_KEYS_ALL, id, &addr);
 		if (keys) {
 			(void)memset(keys, 0, sizeof(*keys));
-			BT_DBG("Cleared keys for %s", bt_addr_le_str(&addr));
+			LOG_DBG("Cleared keys for %s", bt_addr_le_str(&addr));
 		} else {
-			BT_WARN("Unable to find deleted keys for %s",
-				bt_addr_le_str(&addr));
+			LOG_WRN("Unable to find deleted keys for %s", bt_addr_le_str(&addr));
 		}
 
 		return 0;
@@ -319,39 +456,201 @@ static int keys_set(int argc, char **argv, void *value_ctx)
 
 	keys = bt_keys_get_addr(id, &addr);
 	if (!keys) {
-		BT_ERR("Failed to allocate keys for %s", bt_addr_le_str(&addr));
+		LOG_ERR("Failed to allocate keys for %s", bt_addr_le_str(&addr));
 		return -ENOMEM;
 	}
+	if (len != BT_KEYS_STORAGE_LEN) {
+		if ((uint8_t)val[0] < (uint8_t)STORAGE_CFG_VERSION_MIN &&
+		    len == BT_KEYS_STORAGE_LEN_COMPAT) {
+			/* This check migrates keys without configuration flags to the new format
+			 * granted only the configuration version and flags are missing. Older keys
+			 * are recognized by the first octet being the enc_size field.
+			 */
+			LOG_DBG("Keys for %s do not have configuration flags, adding automatically",
+				bt_addr_le_str(&addr));
+			keys->cfg_version = STORAGE_CFG_VERSION;
+			sys_put_le24(STORAGE_CFG_FLAGS, keys->cfg_flags);
+			memcpy((char *)keys + offsetof(struct bt_keys, enc_size), val, len);
+		} else if (IS_ENABLED(CONFIG_BT_KEYS_OVERWRITE_OLDEST) &&
+			   len == BT_KEYS_STORAGE_LEN_COMPAT) {
+			/* Load shorter structure for compatibility with old
+			 * records format with no counter.
+			 */
+			LOG_WRN("Keys for %s have no aging counter", bt_addr_le_str(&addr));
+			memcpy(keys->storage_start, val, len);
+		} else {
+			LOG_ERR("Invalid key length %zd != %zu", len, BT_KEYS_STORAGE_LEN);
+			bt_keys_clear(keys);
 
-	if (settings_val_get_len_cb(value_ctx) != BT_KEYS_STORAGE_LEN) {
-		BT_ERR("Invalid key length %d != %d", len, BT_KEYS_STORAGE_LEN);
-		bt_keys_clear(keys);
-		return -EINVAL;
+			return -EINVAL;
+		}
+	} else if (IS_ENABLED(CONFIG_BT_SMP_SC_PAIR_ONLY) &&
+		   (uint8_t)val[0] < (uint8_t)STORAGE_CFG_VERSION_MIN) {
+		/* Migrate `bt_keys` stored with extra data to the new format in the most common
+		 * scenario where legacy pairing support is disabled. This allows to still properly
+		 * load and use the keys after firmware upgrade.
+		 */
+		size_t load_size = BT_KEYS_STORAGE_LEN_COMPAT;
+
+		if (IS_ENABLED(CONFIG_BT_KEYS_OVERWRITE_OLDEST)) {
+			/* Restoring aging counter is not implemented for this use-case. */
+			LOG_WRN("Skip aging counter - keys for %s", bt_addr_le_str(&addr));
+			/* `aging_counter` is an `uint32_t` */
+			load_size -= sizeof(uint32_t);
+		}
+
+		if (len >= load_size) {
+			LOG_DBG("Adding configuration flags to keys for %s", bt_addr_le_str(&addr));
+			keys->cfg_version = STORAGE_CFG_VERSION;
+			sys_put_le24(STORAGE_CFG_FLAGS, keys->cfg_flags);
+			(void)memcpy((char *)keys + offsetof(struct bt_keys, enc_size),
+				     val, load_size);
+			/* Ensure no unsupported key types are set. */
+			keys->keys &= (BT_KEYS_IRK | BT_KEYS_LTK_P256);
+			if ((keys->keys & BT_KEYS_LTK_P256) == 0U) {
+				LOG_WRN("Dropping keys for %s, no SC LTK", bt_addr_le_str(&addr));
+				bt_keys_clear(keys);
+				return -EINVAL;
+			}
+		}
 	} else {
 		memcpy(keys->storage_start, val, len);
 	}
 
-	BT_DBG("Successfully restored keys for %s", bt_addr_le_str(&addr));
+	/* Some Kconfig options can change the size of the keys structure. This check will clear
+	 * the stored keys if the config flags are not matching between firmware updates.
+	 */
+	if ((keys->cfg_version != STORAGE_CFG_VERSION) ||
+	    (sys_get_le24(keys->cfg_flags) != STORAGE_CFG_FLAGS)) {
+		LOG_ERR("Stored keys for %s do not match current config flags or version",
+			bt_addr_le_str(&addr));
+		bt_keys_clear(keys);
+		return -EINVAL;
+	}
+
+	/* As of Core v6.2, authenticated keys are only valid for OOB or LE SC pairing
+	 * methods. This check ensures that keys are valid if a device is updated from a
+	 * previous version that did not enforce this requirement.
+	 */
+	if ((keys->flags & BT_KEYS_AUTHENTICATED) &&
+	    !(keys->flags & (BT_KEYS_OOB | BT_KEYS_SC))) {
+		LOG_WRN("The keys for %s are downgraded to unauthenticated as they no longer meet "
+			"authentication requirements",
+			bt_addr_le_str(&addr));
+		keys->flags &= ~BT_KEYS_AUTHENTICATED;
+	}
+
+	LOG_DBG("Successfully restored keys for %s", bt_addr_le_str(&addr));
+#if defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST)
+	if (aging_counter_val < keys->aging_counter) {
+		aging_counter_val = keys->aging_counter;
+	}
+#endif  /* CONFIG_BT_KEYS_OVERWRITE_OLDEST */
 	return 0;
 }
 
 static void id_add(struct bt_keys *keys, void *user_data)
 {
-	bt_id_add(keys);
+	__ASSERT_NO_MSG(keys != NULL);
+
+	if ((keys->state & BT_KEYS_ID_ADDED) != 0U) {
+		return;
+	}
+
+	/* Only mark as pending here. Keys are added to the controller RL on
+	 * demand when advertising or scanning starts, avoiding bt_id_add()
+	 * blocking settings_load() on HCI.
+	 */
+	bt_id_pending_keys_update_set(keys, BT_KEYS_ID_PENDING_ADD);
 }
 
 static int keys_commit(void)
 {
-	BT_DBG("");
-
 	/* We do this in commit() rather than add() since add() may get
 	 * called multiple times for the same address, especially if
 	 * the keys were already removed.
 	 */
-	bt_keys_foreach(BT_KEYS_IRK, id_add, NULL);
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		bt_keys_foreach_type(BT_KEYS_ALL, id_add, NULL);
+	} else {
+		bt_keys_foreach_type(BT_KEYS_IRK, id_add, NULL);
+	}
 
 	return 0;
 }
 
-BT_SETTINGS_DEFINE(keys, keys_set, keys_commit, NULL);
+BT_SETTINGS_DEFINE(keys, "keys", keys_set, keys_commit);
+
 #endif /* CONFIG_BT_SETTINGS */
+
+#if defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST)
+void bt_keys_update_usage(uint8_t id, const bt_addr_le_t *addr)
+{
+	__ASSERT_NO_MSG(addr != NULL);
+
+	struct bt_keys *keys = bt_keys_find_addr(id, addr);
+
+	if (!keys) {
+		return;
+	}
+
+	if (last_keys_updated == keys) {
+		return;
+	}
+
+	keys->aging_counter = ++aging_counter_val;
+	last_keys_updated = keys;
+
+	LOG_DBG("Aging counter for %s is set to %u", bt_addr_le_str(addr), keys->aging_counter);
+
+	if (IS_ENABLED(CONFIG_BT_KEYS_SAVE_AGING_COUNTER_ON_PAIRING)) {
+		bt_keys_store(keys);
+	}
+}
+
+#endif  /* CONFIG_BT_KEYS_OVERWRITE_OLDEST */
+
+#if defined(CONFIG_BT_LOG_SNIFFER_INFO)
+void bt_keys_show_sniffer_info(struct bt_keys *keys, void *data)
+{
+	uint8_t ltk[16];
+
+	__ASSERT_NO_MSG(keys != NULL);
+
+	if (keys->keys & BT_KEYS_LTK_P256) {
+		sys_memcpy_swap(ltk, keys->ltk.val, keys->enc_size);
+		LOG_INF("SC LTK: 0x%s", bt_hex(ltk, keys->enc_size));
+	}
+
+#if !defined(CONFIG_BT_SMP_SC_PAIR_ONLY)
+	if (keys->keys & BT_KEYS_PERIPH_LTK) {
+		sys_memcpy_swap(ltk, keys->periph_ltk.val, keys->enc_size);
+		LOG_INF("Legacy LTK: 0x%s (peripheral)", bt_hex(ltk, keys->enc_size));
+	}
+#endif /* !CONFIG_BT_SMP_SC_PAIR_ONLY */
+
+	if (keys->keys & BT_KEYS_LTK) {
+		sys_memcpy_swap(ltk, keys->ltk.val, keys->enc_size);
+		LOG_INF("Legacy LTK: 0x%s (central)", bt_hex(ltk, keys->enc_size));
+	}
+}
+#endif /* defined(CONFIG_BT_LOG_SNIFFER_INFO) */
+
+#ifdef ZTEST_UNITTEST
+struct bt_keys *bt_keys_get_key_pool(void)
+{
+	return key_pool;
+}
+
+#if defined(CONFIG_BT_KEYS_OVERWRITE_OLDEST)
+uint32_t bt_keys_get_aging_counter_val(void)
+{
+	return aging_counter_val;
+}
+
+struct bt_keys *bt_keys_get_last_keys_updated(void)
+{
+	return last_keys_updated;
+}
+#endif /* CONFIG_BT_KEYS_OVERWRITE_OLDEST */
+#endif /* ZTEST_UNITTEST */

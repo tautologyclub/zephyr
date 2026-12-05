@@ -1,360 +1,286 @@
 /*
- * Copyright (c) 2017 - 2018, Nordic Semiconductor ASA
+ * Copyright (c) 2026 Nordic Semiconductor ASA
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <spi.h>
-#include <nrfx_spim.h>
-#include <string.h>
+#define DT_DRV_COMPAT nordic_nrf_spim
 
-#define LOG_DOMAIN "spi_nrfx_spim"
-#define LOG_LEVEL CONFIG_SPI_LOG_LEVEL
-#include <logging/log.h>
-LOG_MODULE_REGISTER(spi_nrfx_spim);
+#include "spi_nrfx_spim_common.h"
+
+LOG_MODULE_DECLARE(spi_nrfx_spim);
 
 #include "spi_context.h"
 
-struct spi_nrfx_data {
+struct driver_data {
+	struct spi_nrfx_common_data common;
 	struct spi_context ctx;
-	size_t chunk_len;
-	bool   busy;
-#if (CONFIG_SPI_NRFX_RAM_BUFFER_SIZE > 0)
-	u8_t   buffer[CONFIG_SPI_NRFX_RAM_BUFFER_SIZE];
-#endif
-};
-
-struct spi_nrfx_config {
-	nrfx_spim_t spim;
-	size_t      max_chunk_len;
-};
-
-static inline struct spi_nrfx_data *get_dev_data(struct device *dev)
-{
-	return dev->driver_data;
-}
-
-static inline const struct spi_nrfx_config *get_dev_config(struct device *dev)
-{
-	return dev->config->config_info;
-}
-
-static inline nrf_spim_frequency_t get_nrf_spim_frequency(u32_t frequency)
-{
-	/* Get the highest supported frequency not exceeding the requested one.
-	 */
-	if (frequency < 250000) {
-		return NRF_SPIM_FREQ_125K;
-	} else if (frequency < 500000) {
-		return NRF_SPIM_FREQ_250K;
-	} else if (frequency < 1000000) {
-		return NRF_SPIM_FREQ_500K;
-	} else if (frequency < 2000000) {
-		return NRF_SPIM_FREQ_1M;
-	} else if (frequency < 4000000) {
-		return NRF_SPIM_FREQ_2M;
-	} else if (frequency < 8000000) {
-		return NRF_SPIM_FREQ_4M;
-#ifdef CONFIG_SOC_NRF52840
-	} else if (frequency < 16000000) {
-		return NRF_SPIM_FREQ_8M;
-	} else if (frequency < 32000000) {
-		return NRF_SPIM_FREQ_16M;
-	} else {
-		return NRF_SPIM_FREQ_32M;
+#if CONFIG_MULTITHREADING
+	struct k_sem wake_sem;
 #else
-	} else {
-		return NRF_SPIM_FREQ_8M;
+	volatile bool wake_flag;
 #endif
+};
+
+struct driver_config {
+	struct spi_nrfx_common_config common;
+};
+
+static void transfer_end(const struct device *dev, int ret)
+{
+	struct driver_data *dev_data = dev->data;
+	const struct spi_config *spi_cfg = dev_data->ctx.config;
+
+	if (ret || (spi_cfg->operation & SPI_HOLD_ON_CS) == 0) {
+		spi_nrfx_spim_common_cs_clear(dev, spi_cfg);
 	}
+
+	pm_device_runtime_put(dev);
+
+	spi_context_complete(&dev_data->ctx, dev, ret);
 }
 
-static inline nrf_spim_mode_t get_nrf_spim_mode(u16_t operation)
+static void transfer_start(const struct device *dev)
 {
-	if (SPI_MODE_GET(operation) & SPI_MODE_CPOL) {
-		if (SPI_MODE_GET(operation) & SPI_MODE_CPHA) {
-			return NRF_SPIM_MODE_3;
-		} else {
-			return NRF_SPIM_MODE_2;
-		}
+	struct driver_data *dev_data = dev->data;
+	size_t chunk_len;
+	const uint8_t *tx_buf;
+	size_t tx_buf_len;
+	uint8_t *rx_buf;
+	size_t rx_buf_len;
+
+	chunk_len = spi_context_max_continuous_chunk(&dev_data->ctx);
+	if (chunk_len == 0) {
+		transfer_end(dev, 0);
+		return;
+	}
+
+	if (spi_context_tx_buf_on(&dev_data->ctx)) {
+		tx_buf = dev_data->ctx.tx_buf;
+		tx_buf_len = chunk_len;
 	} else {
-		if (SPI_MODE_GET(operation) & SPI_MODE_CPHA) {
-			return NRF_SPIM_MODE_1;
-		} else {
-			return NRF_SPIM_MODE_0;
-		}
+		tx_buf = NULL;
+		tx_buf_len = 0;
 	}
-}
 
-static inline nrf_spim_bit_order_t get_nrf_spim_bit_order(u16_t operation)
-{
-	if (operation & SPI_TRANSFER_LSB) {
-		return NRF_SPIM_BIT_ORDER_LSB_FIRST;
+	if (spi_context_rx_buf_on(&dev_data->ctx)) {
+		rx_buf = dev_data->ctx.rx_buf;
+		rx_buf_len = chunk_len;
 	} else {
-		return NRF_SPIM_BIT_ORDER_MSB_FIRST;
+		rx_buf = NULL;
+		rx_buf_len = 0;
 	}
+
+	spi_nrfx_spim_common_transfer_start(dev,
+					    tx_buf,
+					    tx_buf_len,
+					    rx_buf,
+					    rx_buf_len);
 }
 
-static int configure(struct device *dev,
-		     const struct spi_config *spi_cfg)
+static void spim_wake_handler(const struct device *dev)
 {
-	struct spi_context *ctx = &get_dev_data(dev)->ctx;
-	const nrfx_spim_t *spim = &get_dev_config(dev)->spim;
+	struct driver_data *dev_data = dev->data;
 
-	if (spi_context_configured(ctx, spi_cfg)) {
-		/* Already configured. No need to do it again. */
-		return 0;
-	}
-
-	if (SPI_OP_MODE_GET(spi_cfg->operation) != SPI_OP_MODE_MASTER) {
-		LOG_ERR("Slave mode is not supported on %s",
-			    dev->config->name);
-		return -EINVAL;
-	}
-
-	if (spi_cfg->operation & SPI_MODE_LOOP) {
-		LOG_ERR("Loopback mode is not supported");
-		return -EINVAL;
-	}
-
-	if ((spi_cfg->operation & SPI_LINES_MASK) != SPI_LINES_SINGLE) {
-		LOG_ERR("Only single line mode is supported");
-		return -EINVAL;
-	}
-
-	if (SPI_WORD_SIZE_GET(spi_cfg->operation) != 8) {
-		LOG_ERR("Word sizes other than 8 bits"
-			    " are not supported");
-		return -EINVAL;
-	}
-
-	if (spi_cfg->frequency < 125000) {
-		LOG_ERR("Frequencies lower than 125 kHz are not supported");
-		return -EINVAL;
-	}
-
-	ctx->config = spi_cfg;
-	spi_context_cs_configure(ctx);
-
-	nrf_spim_configure(spim->p_reg,
-			   get_nrf_spim_mode(spi_cfg->operation),
-			   get_nrf_spim_bit_order(spi_cfg->operation));
-	nrf_spim_frequency_set(spim->p_reg,
-			       get_nrf_spim_frequency(spi_cfg->frequency));
-
-	return 0;
-}
-
-static void transfer_next_chunk(struct device *dev)
-{
-	struct spi_nrfx_data *dev_data = get_dev_data(dev);
-	const struct spi_nrfx_config *dev_config = get_dev_config(dev);
-	struct spi_context *ctx = &dev_data->ctx;
-	int error = 0;
-
-	size_t chunk_len = spi_context_longest_current_buf(ctx);
-
-	if (chunk_len > 0) {
-		nrfx_spim_xfer_desc_t xfer;
-		nrfx_err_t result;
-		const u8_t *tx_buf = ctx->tx_buf;
-#if (CONFIG_SPI_NRFX_RAM_BUFFER_SIZE > 0)
-		if (spi_context_tx_buf_on(ctx) && !nrfx_is_in_ram(tx_buf)) {
-			if (chunk_len > sizeof(dev_data->buffer)) {
-				chunk_len = sizeof(dev_data->buffer);
-			}
-
-			memcpy(dev_data->buffer, tx_buf, chunk_len);
-			tx_buf = dev_data->buffer;
-		}
+#if CONFIG_MULTITHREADING
+	k_sem_give(&dev_data->wake_sem);
+#else
+	dev_data->wake_flag = true;
 #endif
-		if (chunk_len > dev_config->max_chunk_len) {
-			chunk_len = dev_config->max_chunk_len;
-		}
-
-		dev_data->chunk_len = chunk_len;
-
-		xfer.p_tx_buffer = tx_buf;
-		xfer.tx_length   = spi_context_tx_buf_on(ctx) ? chunk_len : 0;
-		xfer.p_rx_buffer = ctx->rx_buf;
-		xfer.rx_length   = spi_context_rx_buf_on(ctx) ? chunk_len : 0;
-		result = nrfx_spim_xfer(&dev_config->spim, &xfer, 0);
-		if (result == NRFX_SUCCESS) {
-			return;
-		}
-
-		error = -EIO;
-	}
-
-	spi_context_cs_control(ctx, false);
-
-	LOG_DBG("Transaction finished with status %d", error);
-
-	spi_context_complete(ctx, error);
-	dev_data->busy = false;
 }
 
-static int transceive(struct device *dev,
+static void spim_evt_handler(const struct device *dev, int ret)
+{
+	struct driver_data *dev_data = dev->data;
+
+	if (ret < 0) {
+		transfer_end(dev, ret);
+		return;
+	}
+
+	spi_context_update_tx(&dev_data->ctx, 1, (size_t)ret);
+	spi_context_update_rx(&dev_data->ctx, 1, (size_t)ret);
+	transfer_start(dev);
+}
+
+static int transceive(const struct device *dev,
 		      const struct spi_config *spi_cfg,
 		      const struct spi_buf_set *tx_bufs,
-		      const struct spi_buf_set *rx_bufs)
+		      const struct spi_buf_set *rx_bufs,
+		      bool asynchronous,
+		      spi_callback_t cb,
+		      void *userdata)
 {
-	struct spi_nrfx_data *dev_data = get_dev_data(dev);
-	int error;
+	struct driver_data *dev_data = dev->data;
+	int ret;
 
-	error = configure(dev, spi_cfg);
-	if (error == 0) {
-		dev_data->busy = true;
+	spi_context_lock(&dev_data->ctx, asynchronous, cb, userdata, spi_cfg);
 
-		spi_context_buffers_setup(&dev_data->ctx, tx_bufs, rx_bufs, 1);
-		spi_context_cs_control(&dev_data->ctx, true);
-
-		transfer_next_chunk(dev);
-
-		error = spi_context_wait_for_completion(&dev_data->ctx);
+	spi_context_buffers_setup(&dev_data->ctx, tx_bufs, rx_bufs, 1);
+	if (!spi_context_tx_buf_on(&dev_data->ctx) &&
+	    !spi_context_rx_buf_on(&dev_data->ctx)) {
+		ret = -EINVAL;
+		goto release_exit;
 	}
 
-	spi_context_release(&dev_data->ctx, error);
+	ret = pm_device_runtime_get(dev);
+	if (ret) {
+		goto release_exit;
+	}
 
-	return error;
+	ret = spi_nrfx_spim_common_configure(dev, spi_cfg);
+	if (ret) {
+		goto put_release_exit;
+	}
+
+	dev_data->ctx.config = spi_cfg;
+
+#if CONFIG_MULTITHREADING
+	k_sem_reset(&dev_data->wake_sem);
+#else
+	dev_data->wake_flag = false;
+#endif
+
+	spi_nrfx_spim_common_wake_start(dev, spim_wake_handler);
+
+#if CONFIG_MULTITHREADING
+	k_sem_take(&dev_data->wake_sem, K_FOREVER);
+#else
+	while (dev_data->wake_flag == false) {
+	}
+#endif
+
+	spi_nrfx_spim_common_cs_set(dev, spi_cfg);
+	transfer_start(dev);
+
+	ret = spi_context_wait_for_completion(&dev_data->ctx);
+	if (ret == 0) {
+		if (spi_cfg->operation & SPI_LOCK_ON) {
+			goto exit;
+		} else {
+			goto release_exit;
+		}
+	}
+
+	if (ret == -ETIMEDOUT) {
+		spi_nrfx_spim_common_transfer_stop(dev);
+		spi_context_wait_for_completion(&dev_data->ctx);
+	}
+
+put_release_exit:
+	pm_device_runtime_put(dev);
+
+release_exit:
+	spi_context_release(&dev_data->ctx, ret);
+
+exit:
+	return ret;
 }
 
-static int spi_nrfx_transceive(struct device *dev,
-			       const struct spi_config *spi_cfg,
-			       const struct spi_buf_set *tx_bufs,
-			       const struct spi_buf_set *rx_bufs)
+static int driver_api_transceive(const struct device *dev,
+				 const struct spi_config *spi_cfg,
+				 const struct spi_buf_set *tx_bufs,
+				 const struct spi_buf_set *rx_bufs)
 {
-	spi_context_lock(&get_dev_data(dev)->ctx, false, NULL);
-	return transceive(dev, spi_cfg, tx_bufs, rx_bufs);
+	return transceive(dev, spi_cfg, tx_bufs, rx_bufs, false, NULL, NULL);
 }
 
 #ifdef CONFIG_SPI_ASYNC
-static int spi_nrfx_transceive_async(struct device *dev,
-				     const struct spi_config *spi_cfg,
-				     const struct spi_buf_set *tx_bufs,
-				     const struct spi_buf_set *rx_bufs,
-				     struct k_poll_signal *async)
+static int driver_api_transceive_async(const struct device *dev,
+				       const struct spi_config *spi_cfg,
+				       const struct spi_buf_set *tx_bufs,
+				       const struct spi_buf_set *rx_bufs,
+				       spi_callback_t cb,
+				       void *userdata)
 {
-	spi_context_lock(&get_dev_data(dev)->ctx, true, async);
-	return transceive(dev, spi_cfg, tx_bufs, rx_bufs);
+	return transceive(dev, spi_cfg, tx_bufs, rx_bufs, true, cb, userdata);
 }
-#endif /* CONFIG_SPI_ASYNC */
+#endif
 
-static int spi_nrfx_release(struct device *dev,
-			    const struct spi_config *spi_cfg)
+static int driver_api_release(const struct device *dev,
+			      const struct spi_config *spi_cfg)
 {
-	struct spi_nrfx_data *dev_data = get_dev_data(dev);
+	struct driver_data *dev_data = dev->data;
 
 	if (!spi_context_configured(&dev_data->ctx, spi_cfg)) {
-		return -EINVAL;
-	}
-
-	if (dev_data->busy) {
-		return -EBUSY;
+		return -EPERM;
 	}
 
 	spi_context_unlock_unconditionally(&dev_data->ctx);
-
 	return 0;
 }
 
-static const struct spi_driver_api spi_nrfx_driver_api = {
-	.transceive = spi_nrfx_transceive,
+static DEVICE_API(spi, driver_api) = {
+	.transceive = driver_api_transceive,
 #ifdef CONFIG_SPI_ASYNC
-	.transceive_async = spi_nrfx_transceive_async,
+	.transceive_async = driver_api_transceive_async,
 #endif
-	.release = spi_nrfx_release,
+#ifdef CONFIG_SPI_RTIO
+	.iodev_submit = spi_rtio_iodev_default_submit,
+#endif
+	.release = driver_api_release,
 };
 
-
-static void event_handler(const nrfx_spim_evt_t *p_event, void *p_context)
+static int driver_init(const struct device *dev)
 {
-	struct device *dev = p_context;
-	struct spi_nrfx_data *dev_data = get_dev_data(dev);
+	struct driver_data *dev_data = dev->data;
+	int ret;
 
-	if (p_event->type == NRFX_SPIM_EVENT_DONE) {
-		spi_context_update_tx(&dev_data->ctx, 1, dev_data->chunk_len);
-		spi_context_update_rx(&dev_data->ctx, 1, dev_data->chunk_len);
-
-		transfer_next_chunk(dev);
-	}
-}
-
-static int init_spim(struct device *dev, const nrfx_spim_config_t *config)
-{
-	/* This sets only default values of frequency, mode and bit order.
-	 * The proper ones are set in configure() when a transfer is started.
-	 */
-	nrfx_err_t result = nrfx_spim_init(&get_dev_config(dev)->spim,
-					   config,
-					   event_handler,
-					   dev);
-	if (result != NRFX_SUCCESS) {
-		LOG_ERR("Failed to initialize device: %s",
-			    dev->config->name);
-		return -EBUSY;
+	ret = spi_nrfx_spim_common_init(dev);
+	if (ret) {
+		return ret;
 	}
 
-	spi_context_unlock_unconditionally(&get_dev_data(dev)->ctx);
+#if CONFIG_MULTITHREADING
+	k_sem_init(&dev_data->wake_sem, 0, 1);
+#endif
 
-	return 0;
+	spi_context_unlock_unconditionally(&dev_data->ctx);
+
+	return pm_device_driver_init(dev, spi_nrfx_spim_common_pm_action);
 }
 
-#if NRFX_CHECK(NRFX_SPIM_EXTENDED_ENABLED)
-#define SPI_NRFX_SPIM_EXTENDED_CONFIG(idx) \
-	.rx_delay = CONFIG_SPI_##idx##_NRF_RX_DELAY,
-#else
-#define SPI_NRFX_SPIM_EXTENDED_CONFIG(idx)
+#ifdef CONFIG_DEVICE_DEINIT_SUPPORT
+static int driver_deinit(const struct device *dev)
+{
+	return spi_nrfx_spim_common_deinit(dev);
+}
 #endif
 
-#define SPI_NRFX_SPIM_DEVICE(idx)					       \
-	static int spi_##idx##_init(struct device *dev)			       \
-	{								       \
-		IRQ_CONNECT(NRFX_IRQ_NUMBER_GET(NRF_SPIM##idx),		       \
-			    DT_NORDIC_NRF_SPI_SPI_##idx##_IRQ_PRIORITY,	       \
-			    nrfx_isr, nrfx_spim_##idx##_irq_handler, 0);       \
-		const nrfx_spim_config_t config = {			       \
-			.sck_pin   = DT_NORDIC_NRF_SPI_SPI_##idx##_SCK_PIN,    \
-			.mosi_pin  = DT_NORDIC_NRF_SPI_SPI_##idx##_MOSI_PIN,   \
-			.miso_pin  = DT_NORDIC_NRF_SPI_SPI_##idx##_MISO_PIN,   \
-			.ss_pin    = NRFX_SPIM_PIN_NOT_USED,		       \
-			.orc       = CONFIG_SPI_##idx##_NRF_ORC,	       \
-			.frequency = NRF_SPIM_FREQ_4M,			       \
-			.mode      = NRF_SPIM_MODE_0,			       \
-			.bit_order = NRF_SPIM_BIT_ORDER_MSB_FIRST,	       \
-			SPI_NRFX_SPIM_EXTENDED_CONFIG(idx)		       \
-		};							       \
-		return init_spim(dev, &config);				       \
-	}								       \
-	static struct spi_nrfx_data spi_##idx##_data = {		       \
-		SPI_CONTEXT_INIT_LOCK(spi_##idx##_data, ctx),		       \
-		SPI_CONTEXT_INIT_SYNC(spi_##idx##_data, ctx),		       \
-		.busy = false,						       \
-	};								       \
-	static const struct spi_nrfx_config spi_##idx##z_config = {	       \
-		.spim = NRFX_SPIM_INSTANCE(idx),			       \
-		.max_chunk_len = (1 << SPIM##idx##_EASYDMA_MAXCNT_SIZE) - 1,   \
-	};								       \
-	DEVICE_AND_API_INIT(spi_##idx,					       \
-			    DT_NORDIC_NRF_SPI_SPI_##idx##_LABEL,	       \
-			    spi_##idx##_init,				       \
-			    &spi_##idx##_data,				       \
-			    &spi_##idx##z_config,			       \
-			    POST_KERNEL, CONFIG_SPI_INIT_PRIORITY,	       \
-			    &spi_nrfx_driver_api)
+#define DRIVER_DEFINE(inst)									\
+	static struct driver_data CONCAT(data, inst) = {					\
+		.common = SPI_NRFX_COMMON_DATA_INIT(inst),					\
+		IF_ENABLED(									\
+			CONFIG_MULTITHREADING,							\
+			(SPI_CONTEXT_INIT_LOCK(CONCAT(data, inst), ctx),)			\
+		)										\
+		IF_ENABLED(									\
+			CONFIG_MULTITHREADING,							\
+			(SPI_CONTEXT_INIT_SYNC(CONCAT(data, inst), ctx),)			\
+		)										\
+	};											\
+												\
+	SPI_NRFX_COMMON_DEFINE(inst, &CONCAT(data, inst).common.spim);				\
+												\
+	static const struct driver_config CONCAT(config, inst) = {				\
+		.common = SPI_NRFX_COMMON_CONFIG_INIT(						\
+			inst,									\
+			spim_evt_handler							\
+		),										\
+	};											\
+												\
+	PM_DEVICE_DT_INST_DEFINE(inst, spi_nrfx_spim_common_pm_action, 1);			\
+												\
+	SPI_DEVICE_DT_INST_DEINIT_DEFINE(							\
+		inst,										\
+		driver_init,									\
+		driver_deinit,									\
+		PM_DEVICE_DT_INST_GET(inst),							\
+		&CONCAT(data, inst),								\
+		&CONCAT(config, inst),								\
+		POST_KERNEL,									\
+		CONFIG_SPI_INIT_PRIORITY,							\
+		&driver_api									\
+	)
 
-#ifdef CONFIG_SPI_0_NRF_SPIM
-SPI_NRFX_SPIM_DEVICE(0);
-#endif
-
-#ifdef CONFIG_SPI_1_NRF_SPIM
-SPI_NRFX_SPIM_DEVICE(1);
-#endif
-
-#ifdef CONFIG_SPI_2_NRF_SPIM
-SPI_NRFX_SPIM_DEVICE(2);
-#endif
-
-#ifdef CONFIG_SPI_3_NRF_SPIM
-SPI_NRFX_SPIM_DEVICE(3);
-#endif
+DT_INST_FOREACH_STATUS_OKAY(DRIVER_DEFINE)

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <nrfx.h>
+
+/* Use the NRF_RTC instance for coarse radio event scheduling */
+#define NRF_RTC NRF_RTC0
+
+/* HAL abstraction of event timer prescaler value */
+#define HAL_EVENT_TIMER_PRESCALER_VALUE 4U
+
 /* NRF Radio HW timing constants
  * - provided in US and NS (for higher granularity)
  * - based on empirical measurements and sniffer logs
@@ -206,8 +214,8 @@
 #define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_1M_NS  9400 /* 9.4 */
 #define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_2M_US  5 /* ceil(5.0) */
 #define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_2M_NS  5000 /* 5.0 */
-#define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_S2_US  20 /* ceil(19.6) */
-#define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_S2_NS  19600 /* 19.6 */
+#define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_S2_US  25 /* ceil(24.6) */
+#define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_S2_NS  24600 /* 24.6 */
 #define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_S8_US  30 /* ceil(29.6) */
 #define HAL_RADIO_NRF52840_RX_CHAIN_DELAY_S8_NS  29600 /* 29.6 */
 
@@ -337,55 +345,48 @@
 #endif /* !CONFIG_BT_CTLR_TIFS_HW */
 #endif /* !CONFIG_BT_CTLR_RADIO_ENABLE_FAST */
 
-#if !defined(CONFIG_BT_CTLR_TIFS_HW)
-#if defined(CONFIG_BT_CTLR_SW_SWITCH_SINGLE_TIMER)
-#undef EVENT_TIMER_ID
-#define EVENT_TIMER_ID 4
-#define SW_SWITCH_TIMER EVENT_TIMER
-#define SW_SWITCH_TIMER_EVTS_COMP_BASE 3
-#define SW_SWITCH_TIMER_EVTS_COMP_S2_BASE 5
-#undef HAL_EVENT_TIMER_SAMPLE_CC_OFFSET
-#define HAL_EVENT_TIMER_SAMPLE_CC_OFFSET 2
-#undef HAL_EVENT_TIMER_SAMPLE_TASK
-#define HAL_EVENT_TIMER_SAMPLE_TASK NRF_TIMER_TASK_CAPTURE2
+/* HAL abstraction of Radio bitfields */
+#define HAL_NRF_RADIO_EVENT_END              NRF_RADIO_EVENT_END
+#define HAL_RADIO_EVENTS_END                 EVENTS_END
+#define HAL_RADIO_INTENSET_DISABLED_Msk      RADIO_INTENSET_DISABLED_Msk
+#define HAL_RADIO_SHORTS_TRX_END_DISABLE_Msk RADIO_SHORTS_END_DISABLE_Msk
 
-#else /* !CONFIG_BT_CTLR_SW_SWITCH_SINGLE_TIMER */
-#define SW_SWITCH_TIMER NRF_TIMER1
-#define SW_SWITCH_TIMER_EVTS_COMP_BASE 0
-#define SW_SWITCH_TIMER_EVTS_COMP_S2_BASE 2
-#endif /* !CONFIG_BT_CTLR_SW_SWITCH_SINGLE_TIMER */
-
-#define SW_SWITCH_TIMER_TASK_GROUP_BASE 0
-#endif /* !CONFIG_BT_CTLR_TIFS_HW */
+/* HAL abstraction of Radio IRQ number */
+#define HAL_RADIO_IRQn                          RADIO_IRQn
 
 static inline void hal_radio_reset(void)
 {
-	/* Anomalies 102, 106 and 107 */
-	*(volatile u32_t *)0x40001774 = ((*(volatile u32_t *)0x40001774) &
-					 0xfffffffe) | 0x01000000;
+	/* TODO: Add any required setup for each radio event
+	 */
+}
+
+static inline void hal_radio_stop(void)
+{
+	/* TODO: Add any required cleanup of actions taken in hal_radio_reset()
+	 */
 }
 
 static inline void hal_radio_ram_prio_setup(void)
 {
 	struct {
-		u32_t volatile reserved_0[0x5a0 >> 2];
-		u32_t volatile bridge_type;
-		u32_t volatile reserved_1[((0xe00 - 0x5a0) >> 2) - 1];
+		uint32_t volatile reserved_0[0x5a0 >> 2];
+		uint32_t volatile bridge_type;
+		uint32_t volatile reserved_1[((0xe00 - 0x5a0) >> 2) - 1];
 		struct {
-			u32_t volatile CPU0;
-			u32_t volatile SPIS1;
-			u32_t volatile RADIO;
-			u32_t volatile ECB;
-			u32_t volatile CCM;
-			u32_t volatile AAR;
-			u32_t volatile SAADC;
-			u32_t volatile UARTE;
-			u32_t volatile SERIAL0;
-			u32_t volatile SERIAL2;
-			u32_t volatile NFCT;
-			u32_t volatile I2S;
-			u32_t volatile PDM;
-			u32_t volatile PWM;
+			uint32_t volatile CPU0;
+			uint32_t volatile SPIS1;
+			uint32_t volatile RADIO;
+			uint32_t volatile ECB;
+			uint32_t volatile CCM;
+			uint32_t volatile AAR;
+			uint32_t volatile SAADC;
+			uint32_t volatile UARTE;
+			uint32_t volatile SERIAL0;
+			uint32_t volatile SERIAL2;
+			uint32_t volatile NFCT;
+			uint32_t volatile I2S;
+			uint32_t volatile PDM;
+			uint32_t volatile PWM;
 		} RAMPRI;
 	} volatile *NRF_AMLI = (void volatile *)0x40000000UL;
 
@@ -405,18 +406,20 @@ static inline void hal_radio_ram_prio_setup(void)
 	NRF_AMLI->RAMPRI.PWM     = 0xFFFFFFFFUL;
 }
 
-static inline u32_t hal_radio_phy_mode_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_phy_mode_get(uint8_t phy, uint8_t flags)
 {
-	u32_t mode;
+	uint32_t mode;
 
 	switch (phy) {
-	case BIT(0):
 	default:
+	case BIT(0):
 		mode = RADIO_MODE_MODE_Ble_1Mbit;
 
 #if defined(CONFIG_BT_CTLR_PHY_CODED)
-		/* Workaround: nRF52840 Engineering A Errata ID 164 */
-		*(volatile u32_t *)0x4000173c &= ~0x80000000;
+		/* Workaround: nRF52840 Revision 3 Errata 191 */
+		if (nrf52_errata_191()) {
+			*(volatile uint32_t *)0x40001740 &= ~0x80000000;
+		}
 #endif /* CONFIG_BT_CTLR_PHY_CODED */
 
 		break;
@@ -425,8 +428,10 @@ static inline u32_t hal_radio_phy_mode_get(u8_t phy, u8_t flags)
 		mode = RADIO_MODE_MODE_Ble_2Mbit;
 
 #if defined(CONFIG_BT_CTLR_PHY_CODED)
-		/* Workaround: nRF52840 Engineering A Errata ID 164 */
-		*(volatile u32_t *)0x4000173c &= ~0x80000000;
+		/* Workaround: nRF52840 Revision 3 Errata 191 */
+		if (nrf52_errata_191()) {
+			*(volatile uint32_t *)0x40001740 &= ~0x80000000;
+		}
 #endif /* CONFIG_BT_CTLR_PHY_CODED */
 
 		break;
@@ -439,11 +444,12 @@ static inline u32_t hal_radio_phy_mode_get(u8_t phy, u8_t flags)
 			mode = RADIO_MODE_MODE_Ble_LR500Kbit;
 		}
 
-		/* Workaround: nRF52840 Engineering A Errata ID 164 */
-		*(volatile u32_t *)0x4000173c |= 0x80000000;
-		*(volatile u32_t *)0x4000173c =
-				((*(volatile u32_t *)0x4000173c) & 0xFFFFFF00) |
-				0x5C;
+		/* Workaround: nRF52840 Revision 3 Errata 191 */
+		if (nrf52_errata_191()) {
+			*(volatile uint32_t *)0x40001740 =
+				((*(volatile uint32_t *)0x40001740) & 0x7FFF00FF) |
+				0x80000000 | ((uint32_t)(196U) << 8U);
+		}
 		break;
 #endif /* CONFIG_BT_CTLR_PHY_CODED */
 	}
@@ -451,12 +457,132 @@ static inline u32_t hal_radio_phy_mode_get(u8_t phy, u8_t flags)
 	return mode;
 }
 
-static inline u32_t hal_radio_tx_power_max_get(void)
+static inline int8_t hal_radio_tx_power_min_get(void)
 {
-	return RADIO_TXPOWER_TXPOWER_Pos8dBm;
+	return -40; /* -40 dBm */
 }
 
-static inline u32_t hal_radio_tx_ready_delay_us_get(u8_t phy, u8_t flags)
+static inline int8_t hal_radio_tx_power_max_get(void)
+{
+	return 8; /* +8 dBm */
+}
+
+static inline int8_t hal_radio_tx_power_floor(int8_t tx_power_lvl)
+{
+	if (tx_power_lvl >= 8) {
+		return 8;
+	}
+
+	if (tx_power_lvl >= 7) {
+		return 7;
+	}
+
+	if (tx_power_lvl >= 6) {
+		return 6;
+	}
+
+	if (tx_power_lvl >= 5) {
+		return 5;
+	}
+
+	if (tx_power_lvl >= 4) {
+		return 4;
+	}
+
+	if (tx_power_lvl >= 3) {
+		return 3;
+	}
+
+	if (tx_power_lvl >= 2) {
+		return 2;
+	}
+
+	if (tx_power_lvl >= 0) {
+		return 0;
+	}
+
+	if (tx_power_lvl >= -4) {
+		return -4;
+	}
+
+	if (tx_power_lvl >= -8) {
+		return -8;
+	}
+
+	if (tx_power_lvl >= -12) {
+		return -12;
+	}
+
+	if (tx_power_lvl >= -16) {
+		return -16;
+	}
+
+	if (tx_power_lvl >= -20) {
+		return -20;
+	}
+
+	/* Note: The -30 dBm power level is deprecated so ignore it! */
+	return -40;
+}
+
+static inline uint32_t hal_radio_tx_power_value(int8_t tx_power_lvl)
+{
+	if (tx_power_lvl >= 8) {
+		return RADIO_TXPOWER_TXPOWER_Pos8dBm;
+	}
+
+	if (tx_power_lvl >= 7) {
+		return RADIO_TXPOWER_TXPOWER_Pos7dBm;
+	}
+
+	if (tx_power_lvl >= 6) {
+		return RADIO_TXPOWER_TXPOWER_Pos6dBm;
+	}
+
+	if (tx_power_lvl >= 5) {
+		return RADIO_TXPOWER_TXPOWER_Pos5dBm;
+	}
+
+	if (tx_power_lvl >= 4) {
+		return RADIO_TXPOWER_TXPOWER_Pos4dBm;
+	}
+
+	if (tx_power_lvl >= 3) {
+		return RADIO_TXPOWER_TXPOWER_Pos3dBm;
+	}
+
+	if (tx_power_lvl >= 2) {
+		return RADIO_TXPOWER_TXPOWER_Pos2dBm;
+	}
+
+	if (tx_power_lvl >= 0) {
+		return RADIO_TXPOWER_TXPOWER_0dBm;
+	}
+
+	if (tx_power_lvl >= -4) {
+		return RADIO_TXPOWER_TXPOWER_Neg4dBm;
+	}
+
+	if (tx_power_lvl >= -8) {
+		return RADIO_TXPOWER_TXPOWER_Neg8dBm;
+	}
+
+	if (tx_power_lvl >= -12) {
+		return RADIO_TXPOWER_TXPOWER_Neg12dBm;
+	}
+
+	if (tx_power_lvl >= -16) {
+		return RADIO_TXPOWER_TXPOWER_Neg16dBm;
+	}
+
+	if (tx_power_lvl >= -20) {
+		return RADIO_TXPOWER_TXPOWER_Neg20dBm;
+	}
+
+	return RADIO_TXPOWER_TXPOWER_Neg40dBm;
+}
+
+static inline uint32_t hal_radio_tx_ready_delay_us_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -476,7 +602,7 @@ static inline u32_t hal_radio_tx_ready_delay_us_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_rx_ready_delay_us_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_rx_ready_delay_us_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -496,7 +622,7 @@ static inline u32_t hal_radio_rx_ready_delay_us_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_tx_chain_delay_us_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_tx_chain_delay_us_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -516,7 +642,7 @@ static inline u32_t hal_radio_tx_chain_delay_us_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_rx_chain_delay_us_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_rx_chain_delay_us_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -536,7 +662,7 @@ static inline u32_t hal_radio_rx_chain_delay_us_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_tx_ready_delay_ns_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_tx_ready_delay_ns_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -556,7 +682,7 @@ static inline u32_t hal_radio_tx_ready_delay_ns_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_rx_ready_delay_ns_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_rx_ready_delay_ns_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -576,7 +702,7 @@ static inline u32_t hal_radio_rx_ready_delay_ns_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_tx_chain_delay_ns_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_tx_chain_delay_ns_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:
@@ -596,7 +722,7 @@ static inline u32_t hal_radio_tx_chain_delay_ns_get(u8_t phy, u8_t flags)
 	}
 }
 
-static inline u32_t hal_radio_rx_chain_delay_ns_get(u8_t phy, u8_t flags)
+static inline uint32_t hal_radio_rx_chain_delay_ns_get(uint8_t phy, uint8_t flags)
 {
 	switch (phy) {
 	default:

@@ -8,169 +8,216 @@
  * @brief fixed-size stack object
  */
 
-#include <kernel.h>
-#include <kernel_structs.h>
-#include <debug/object_tracing_common.h>
-#include <toolchain.h>
-#include <linker/sections.h>
+#include <zephyr/sys/math_extras.h>
+#include <zephyr/kernel.h>
+
+#include <zephyr/toolchain.h>
 #include <ksched.h>
+#include <scheduler.h>
 #include <wait_q.h>
-#include <misc/__assert.h>
-#include <init.h>
-#include <syscall_handler.h>
+#include <zephyr/init.h>
+#include <zephyr/internal/syscall_handler.h>
 #include <kernel_internal.h>
+#include <stdbool.h>
 
-extern struct k_stack _k_stack_list_start[];
-extern struct k_stack _k_stack_list_end[];
+#ifdef CONFIG_OBJ_CORE_STACK
+K_OBJ_TYPE_DEFINE(obj_type_stack, k_stack, K_OBJ_TYPE_STACK_ID, NULL);
+#endif /* CONFIG_OBJ_CORE_STACK */
 
-#ifdef CONFIG_OBJECT_TRACING
-
-struct k_stack *_trace_list_k_stack;
-
-/*
- * Complete initialization of statically defined stacks.
- */
-static int init_stack_module(struct device *dev)
-{
-	ARG_UNUSED(dev);
-
-	struct k_stack *stack;
-
-	for (stack = _k_stack_list_start; stack < _k_stack_list_end; stack++) {
-		SYS_TRACING_OBJ_INIT(k_stack, stack);
-	}
-	return 0;
-}
-
-SYS_INIT(init_stack_module, PRE_KERNEL_1, CONFIG_KERNEL_INIT_PRIORITY_OBJECTS);
-
-#endif /* CONFIG_OBJECT_TRACING */
-
-void k_stack_init(struct k_stack *stack, u32_t *buffer,
-		  u32_t num_entries)
+void k_stack_init(struct k_stack *stack, stack_data_t *buffer,
+		  uint32_t num_entries)
 {
 	z_waitq_init(&stack->wait_q);
 	stack->lock = (struct k_spinlock) {};
-	stack->next = stack->base = buffer;
+	stack->next = buffer;
+	stack->base = buffer;
 	stack->top = stack->base + num_entries;
+	stack->flags = 0;
 
-	SYS_TRACING_OBJ_INIT(k_stack, stack);
-	z_object_init(stack);
+	SYS_PORT_TRACING_OBJ_INIT(k_stack, stack);
+	k_object_init(stack);
+
+#ifdef CONFIG_OBJ_CORE_STACK
+	k_obj_core_init_and_link(K_OBJ_CORE(stack), &obj_type_stack);
+#endif /* CONFIG_OBJ_CORE_STACK */
 }
 
-s32_t z_impl_k_stack_alloc_init(struct k_stack *stack, u32_t num_entries)
+int32_t z_impl_k_stack_alloc_init(struct k_stack *stack, uint32_t num_entries)
 {
 	void *buffer;
-	s32_t ret;
+	size_t total_size;
+	int32_t ret;
 
-	buffer = z_thread_malloc(num_entries);
-	if (buffer != NULL) {
-		k_stack_init(stack, buffer, num_entries);
-		stack->flags = K_STACK_FLAG_ALLOC;
-		ret = (s32_t)0;
-	} else {
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_stack, alloc_init, stack);
+
+	/* Reject allocation sizes that cannot be represented. */
+	if (size_mul_overflow(num_entries, sizeof(stack_data_t), &total_size)) {
 		ret = -ENOMEM;
+	} else {
+		buffer = z_thread_malloc(total_size);
+		if (buffer != NULL) {
+			k_stack_init(stack, buffer, num_entries);
+			stack->flags = K_STACK_FLAG_ALLOC;
+			ret = 0;
+		} else {
+			ret = -ENOMEM;
+		}
 	}
+
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, alloc_init, stack, ret);
 
 	return ret;
 }
 
 #ifdef CONFIG_USERSPACE
-Z_SYSCALL_HANDLER(k_stack_alloc_init, stack, num_entries)
+static inline int32_t z_vrfy_k_stack_alloc_init(struct k_stack *stack,
+					      uint32_t num_entries)
 {
-	Z_OOPS(Z_SYSCALL_OBJ_NEVER_INIT(stack, K_OBJ_STACK));
-	Z_OOPS(Z_SYSCALL_VERIFY(num_entries > 0));
+	size_t total_size;
 
-	return z_impl_k_stack_alloc_init((struct k_stack *)stack, num_entries);
+	K_OOPS(K_SYSCALL_OBJ_NEVER_INIT(stack, K_OBJ_STACK));
+	K_OOPS(K_SYSCALL_VERIFY(num_entries > 0));
+	K_OOPS(K_SYSCALL_VERIFY(!size_mul_overflow(num_entries, sizeof(stack_data_t),
+					&total_size)));
+	return z_impl_k_stack_alloc_init(stack, num_entries);
 }
-#endif
+#include <zephyr/syscalls/k_stack_alloc_init_mrsh.c>
+#endif /* CONFIG_USERSPACE */
 
-void k_stack_cleanup(struct k_stack *stack)
+int z_stack_cleanup(struct k_stack *stack, __maybe_unused bool locked)
 {
-	__ASSERT_NO_MSG(z_waitq_head(&stack->wait_q) == NULL);
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_stack, cleanup, stack);
 
-	if ((stack->flags & K_STACK_FLAG_ALLOC) != (u8_t)0) {
+	int ret = 0;
+	bool freed = false;
+	k_spinlock_key_t key = k_spin_lock(&stack->lock);
+
+	if (locked && (z_waitq_head_locked(&stack->wait_q) != NULL)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	if (!locked && (z_waitq_head(&stack->wait_q) != NULL)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	if ((stack->flags & K_STACK_FLAG_ALLOC) != (uint8_t)0) {
 		k_free(stack->base);
 		stack->base = NULL;
 		stack->flags &= ~K_STACK_FLAG_ALLOC;
+		freed = true;
 	}
+
+out:
+	k_spin_unlock(&stack->lock, key);
+
+#ifdef CONFIG_OBJ_CORE_STACK
+	if (freed) {
+		k_obj_core_unlink(K_OBJ_CORE(stack));
+	}
+#endif /* CONFIG_OBJ_CORE_STACK */
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, cleanup, stack, ret);
+
+	return ret;
 }
 
-void z_impl_k_stack_push(struct k_stack *stack, u32_t data)
+int k_stack_cleanup(struct k_stack *stack)
 {
-	struct k_thread *first_pending_thread;
-	k_spinlock_key_t key;
+	return z_stack_cleanup(stack, false);
+}
 
-	__ASSERT(stack->next != stack->top, "stack is full");
+int z_impl_k_stack_push(struct k_stack *stack, stack_data_t data)
+{
+	int ret = 0;
+	k_spinlock_key_t key = k_spin_lock(&stack->lock);
 
-	key = k_spin_lock(&stack->lock);
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_stack, push, stack);
 
-	first_pending_thread = z_unpend_first_thread(&stack->wait_q);
+	if (stack->next == stack->top) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
-	if (first_pending_thread != NULL) {
-		z_ready_thread(first_pending_thread);
-
-		z_set_thread_return_value_with_data(first_pending_thread,
-						   0, (void *)data);
+	if (z_sched_wake(&stack->wait_q, 0, (void *)data)) {
 		z_reschedule(&stack->lock, key);
-		return;
+		goto end;
 	} else {
 		*(stack->next) = data;
 		stack->next++;
-		k_spin_unlock(&stack->lock, key);
+		goto out;
 	}
 
+out:
+	k_spin_unlock(&stack->lock, key);
+
+end:
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, push, stack, ret);
+
+	return ret;
 }
 
 #ifdef CONFIG_USERSPACE
-Z_SYSCALL_HANDLER(k_stack_push, stack_p, data)
+static inline int z_vrfy_k_stack_push(struct k_stack *stack, stack_data_t data)
 {
-	struct k_stack *stack = (struct k_stack *)stack_p;
+	K_OOPS(K_SYSCALL_OBJ(stack, K_OBJ_STACK));
 
-	Z_OOPS(Z_SYSCALL_OBJ(stack, K_OBJ_STACK));
-	Z_OOPS(Z_SYSCALL_VERIFY_MSG(stack->next != stack->top,
-				    "stack is full"));
-
-	z_impl_k_stack_push(stack, data);
-	return 0;
+	return z_impl_k_stack_push(stack, data);
 }
-#endif
+#include <zephyr/syscalls/k_stack_push_mrsh.c>
+#endif /* CONFIG_USERSPACE */
 
-int z_impl_k_stack_pop(struct k_stack *stack, u32_t *data, s32_t timeout)
+int z_impl_k_stack_pop(struct k_stack *stack, stack_data_t *data,
+		       k_timeout_t timeout)
 {
 	k_spinlock_key_t key;
 	int result;
 
 	key = k_spin_lock(&stack->lock);
 
+	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_stack, pop, stack, timeout);
+
 	if (likely(stack->next > stack->base)) {
 		stack->next--;
 		*data = *(stack->next);
 		k_spin_unlock(&stack->lock, key);
+
+		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, pop, stack, timeout, 0);
+
 		return 0;
 	}
 
-	if (timeout == K_NO_WAIT) {
+	if (K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
 		k_spin_unlock(&stack->lock, key);
+
+		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, pop, stack, timeout, -EBUSY);
+
 		return -EBUSY;
 	}
 
+	SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_stack, pop, stack, timeout);
+
 	result = z_pend_curr(&stack->lock, key, &stack->wait_q, timeout);
-	if (result == -EAGAIN) {
-		return -EAGAIN;
+	if (result != 0) {
+		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, pop, stack, timeout, result);
+
+		return result;
 	}
 
-	*data = (u32_t)_current->base.swap_data;
+	*data = (stack_data_t)_current->base.swap_data;
+
+	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, pop, stack, timeout, 0);
+
 	return 0;
 }
 
 #ifdef CONFIG_USERSPACE
-Z_SYSCALL_HANDLER(k_stack_pop, stack, data, timeout)
+static inline int z_vrfy_k_stack_pop(struct k_stack *stack,
+				     stack_data_t *data, k_timeout_t timeout)
 {
-	Z_OOPS(Z_SYSCALL_OBJ(stack, K_OBJ_STACK));
-	Z_OOPS(Z_SYSCALL_MEMORY_WRITE(data, sizeof(u32_t)));
-
-	return z_impl_k_stack_pop((struct k_stack *)stack, (u32_t *)data,
-				 timeout);
+	K_OOPS(K_SYSCALL_OBJ(stack, K_OBJ_STACK));
+	K_OOPS(K_SYSCALL_MEMORY_WRITE(data, sizeof(stack_data_t)));
+	return z_impl_k_stack_pop(stack, data, timeout);
 }
-#endif
+#include <zephyr/syscalls/k_stack_pop_mrsh.c>
+#endif /* CONFIG_USERSPACE */

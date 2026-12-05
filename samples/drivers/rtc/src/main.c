@@ -1,43 +1,66 @@
 /*
- * Copyright (c) 2015 Intel Corporation
+ * Copyright (c) 2024, Muhammad Waleed Badar
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <zephyr.h>
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/rtc.h>
+#include <zephyr/sys/util.h>
 
-#include <device.h>
-#include <rtc.h>
-#include <misc/printk.h>
+const struct device *const rtc = DEVICE_DT_GET(DT_ALIAS(rtc));
 
-#define ALARM (RTC_ALARM_SECOND)
-
-void test_rtc_interrupt_fn(struct device *rtc_dev)
+static int set_date_time(const struct device *rtc)
 {
-	u32_t now = rtc_read(rtc_dev);
+	int ret = 0;
+	struct rtc_time tm = {
+		.tm_year = 2024 - 1900,
+		.tm_mon = 11 - 1,
+		.tm_mday = 17,
+		.tm_hour = 4,
+		.tm_min = 19,
+		.tm_sec = 0,
+	};
 
-	printk("Alarm\n");
-	rtc_set_alarm(rtc_dev, now + ALARM);
+	ret = rtc_set_time(rtc, &tm);
+	if (ret < 0) {
+		printk("Cannot write date time: %d\n", ret);
+		return ret;
+	}
+	return ret;
 }
 
-void main(void)
+static int get_date_time(const struct device *rtc)
 {
-	struct rtc_config config;
-	struct device *rtc_dev;
+	int ret = 0;
+	struct rtc_time tm;
 
-	printk("Test RTC driver\n");
-	rtc_dev = device_get_binding(CONFIG_RTC_0_NAME);
-
-	config.init_val = 0U;
-	config.alarm_enable = 1U;
-	config.alarm_val = ALARM;
-	config.cb_fn = test_rtc_interrupt_fn;
-
-	rtc_enable(rtc_dev);
-
-	rtc_set_config(rtc_dev, &config);
-
-	while (1) {
-		/* do nothing */
+	ret = rtc_get_time(rtc, &tm);
+	if (ret < 0) {
+		printk("Cannot read date time: %d\n", ret);
+		return ret;
 	}
+
+	printk("RTC date and time: %04d-%02d-%02d %02d:%02d:%02d\n", tm.tm_year + 1900,
+	       tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+
+	return ret;
+}
+
+int main(void)
+{
+	/* Check if the RTC is ready */
+	if (!device_is_ready(rtc)) {
+		printk("Device is not ready\n");
+		return 0;
+	}
+
+	set_date_time(rtc);
+
+	/* Continuously read the current date and time from the RTC */
+	while (get_date_time(rtc) == 0) {
+		k_sleep(K_MSEC(1000));
+	};
+	return 0;
 }

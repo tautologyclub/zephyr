@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+
 /* Based on src/http/ngx_http_parse.c from NGINX copyright Igor Sysoev
  *
  * Additional changes are licensed under the same terms as NGINX and
@@ -21,16 +23,17 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
-#include <net/http_parser.h>
-#include <assert.h>
+#include <zephyr/net/http/parser.h>
+#include <zephyr/sys/__assert.h>
 #include <stddef.h>
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <zephyr/toolchain.h>
 
 #ifndef ULLONG_MAX
-# define ULLONG_MAX ((u64_t) -1) /* 2^64-1 */
+# define ULLONG_MAX ((uint64_t) -1) /* 2^64-1 */
 #endif
 
 #ifndef MIN
@@ -69,16 +72,16 @@ do {                                                                       \
 	if (!FOR##_mark) {                                                 \
 		FOR##_mark = p;                                            \
 	}                                                                  \
-} while (0)
+} while (false)
 
 /* Don't allow the total size of the HTTP headers (including the status
- * line) to exceed HTTP_MAX_HEADER_SIZE.  This check is here to protect
+ * line) to exceed CONFIG_HTTP_PARSER_MAX_HEADER_SIZE.  This check is here to protect
  * embedders against denial-of-service attacks where the attacker feeds
  * us a never-ending header that the embedder keeps buffering.
  *
  * This check is arguably the responsibility of embedders but we're doing
  * it on the embedder's behalf because most won't bother and this way we
- * make the web a little safer.  HTTP_MAX_HEADER_SIZE is still far bigger
+ * make the web a little safer.  CONFIG_HTTP_PARSER_MAX_HEADER_SIZE is still far bigger
  * than any reasonable request or response so this should never affect
  * day-to-day operation.
  */
@@ -87,7 +90,7 @@ int count_header_size(struct http_parser *parser, int bytes)
 {
 	parser->nread += bytes;
 
-	if (UNLIKELY(parser->nread > (HTTP_MAX_HEADER_SIZE))) {
+	if (UNLIKELY(parser->nread > (CONFIG_HTTP_PARSER_MAX_HEADER_SIZE))) {
 		parser->http_errno = HPE_HEADER_OVERFLOW;
 		return -1;
 	}
@@ -97,7 +100,9 @@ int count_header_size(struct http_parser *parser, int bytes)
 
 #define PROXY_CONNECTION "proxy-connection"
 #define CONNECTION "connection"
+#define CONTENT "content-"
 #define CONTENT_LENGTH "content-length"
+#define CONTENT_RANGE "content-range"
 #define TRANSFER_ENCODING "transfer-encoding"
 #define UPGRADE "upgrade"
 #define CHUNKED "chunked"
@@ -159,7 +164,7 @@ static const char tokens[256] = {
 
 
 static const
-s8_t unhex[256] = {
+int8_t unhex[256] = {
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
@@ -180,11 +185,17 @@ enum header_states {
 	h_CON,
 	h_matching_connection,
 	h_matching_proxy_connection,
+	h_matching_content,
+	h_CONTENT_,
 	h_matching_content_length,
+	h_matching_content_range,
 	h_matching_transfer_encoding,
 	h_matching_upgrade,
 	h_connection,
 	h_content_length,
+	h_content_range_start,
+	h_content_range_end,
+	h_content_range_total,
 	h_transfer_encoding,
 	h_upgrade,
 	h_matching_transfer_encoding_chunked,
@@ -203,7 +214,7 @@ static inline
 int cb_notify(struct http_parser *parser, enum state *current_state, http_cb cb,
 	      int cb_error, size_t *parsed, size_t already_parsed)
 {
-	assert(HTTP_PARSER_ERRNO(parser) == HPE_OK);
+	__ASSERT_NO_MSG(HTTP_PARSER_ERRNO(parser) == HPE_OK);
 
 	if (cb == NULL) {
 		return 0;
@@ -230,7 +241,7 @@ int cb_data(struct http_parser *parser, http_data_cb cb, int cb_error,
 {
 	int rc;
 
-	assert(HTTP_PARSER_ERRNO(parser) == HPE_OK);
+	__ASSERT_NO_MSG(HTTP_PARSER_ERRNO(parser) == HPE_OK);
 	if (*mark == NULL) {
 		return 0;
 	}
@@ -353,6 +364,8 @@ static struct {
 	{"HPE_INVALID_CONTENT_LENGTH", "invalid character in content-length "
 				       "header"},
 	{"HPE_UNEXPECTED_CONTENT_LENGTH", "unexpected content-length header"},
+	{"HPE_INVALID_CONTENT_RANGE", "invalid character in content-range header"},
+	{"HPE_UNEXPECTED_CONTENT_RANGE", "unexpected content-range header"},
 	{"HPE_INVALID_CHUNK_SIZE", "invalid character in chunk size header"},
 	{"HPE_INVALID_CONSTANT", "invalid constant string"},
 	{"HPE_INVALID_INTERNAL_STATE", "encountered unexpected internal state"},
@@ -389,7 +402,7 @@ int parser_header_state(struct http_parser *parser, char ch, char c)
 			parser->header_state = h_matching_connection;
 			break;
 		case 't':
-			parser->header_state = h_matching_content_length;
+			parser->header_state = h_matching_content;
 			break;
 		default:
 			parser->header_state = h_general;
@@ -421,7 +434,29 @@ int parser_header_state(struct http_parser *parser, char ch, char c)
 		}
 		break;
 
-	/* content-length */
+	/*content-length or content-range*/
+
+	case h_matching_content:
+		parser->index++;
+		cond1 = parser->index > sizeof(CONTENT) - 1;
+		if (cond1 || c != CONTENT[parser->index]) {
+			parser->header_state = h_general;
+		} else if (parser->index == sizeof(CONTENT) - 2) {
+			parser->header_state = h_CONTENT_;
+		}
+		break;
+
+	case h_CONTENT_:
+		parser->index++;
+		if (c == 'l') {
+			parser->header_state = h_matching_content_length;
+		} else if (c == 'r') {
+			parser->header_state = h_matching_content_range;
+		} else {
+			parser->header_state = h_general;
+		}
+		break;
+
 
 	case h_matching_content_length:
 		parser->index++;
@@ -430,6 +465,16 @@ int parser_header_state(struct http_parser *parser, char ch, char c)
 			parser->header_state = h_general;
 		} else if (parser->index == sizeof(CONTENT_LENGTH) - 2) {
 			parser->header_state = h_content_length;
+		}
+		break;
+
+	case h_matching_content_range:
+		parser->index++;
+		cond1 = parser->index > sizeof(CONTENT_RANGE) - 1;
+		if (cond1 || c != CONTENT_RANGE[parser->index]) {
+			parser->header_state = h_general;
+		} else if (parser->index == sizeof(CONTENT_RANGE) - 2) {
+			parser->header_state = h_content_range_start;
 		}
 		break;
 
@@ -459,6 +504,9 @@ int parser_header_state(struct http_parser *parser, char ch, char c)
 
 	case h_connection:
 	case h_content_length:
+	case h_content_range_start:
+	case h_content_range_end:
+	case h_content_range_total:
 	case h_transfer_encoding:
 	case h_upgrade:
 		if (ch != ' ') {
@@ -467,7 +515,7 @@ int parser_header_state(struct http_parser *parser, char ch, char c)
 		break;
 
 	default:
-		assert(0 && "Unknown header_state");
+		__ASSERT_NO_MSG(0 && "Unknown header_state");
 		break;
 	}
 	return 0;
@@ -488,7 +536,7 @@ int header_states(struct http_parser *parser, const char *data, size_t len,
 		const char *p_cr;
 		const char *p_lf;
 
-		limit = MIN(limit, HTTP_MAX_HEADER_SIZE);
+		limit = MIN(limit, CONFIG_HTTP_PARSER_MAX_HEADER_SIZE);
 		p_cr = (const char *)memchr(p, CR, limit);
 		p_lf = (const char *)memchr(p, LF, limit);
 		if (p_cr != NULL) {
@@ -509,12 +557,12 @@ int header_states(struct http_parser *parser, const char *data, size_t len,
 
 	case h_connection:
 	case h_transfer_encoding:
-		assert(0 && "Shouldn't get here.");
+		__ASSERT_NO_MSG(0 && "Shouldn't get here.");
 		break;
 
 	case h_content_length: {
-		u64_t t;
-		u64_t value;
+		uint64_t t;
+		uint64_t value;
 
 		if (ch == ' ') {
 			break;
@@ -540,6 +588,117 @@ int header_states(struct http_parser *parser, const char *data, size_t len,
 		}
 
 		parser->content_length = t;
+		break;
+	}
+
+	case h_content_range_start: {
+		uint64_t t;
+		uint64_t value;
+
+		if (IS_ALPHA(ch)) {
+			break;
+		}
+
+		if (ch == ' ') {
+			break;
+		}
+
+		if (ch == '-' || ch == '*') {
+			h_state = h_content_range_end;
+			break;
+		}
+
+		if (UNLIKELY(!IS_NUM(ch))) {
+			SET_ERRNO(HPE_INVALID_CONTENT_RANGE);
+			parser->header_state = h_state;
+			return -1;
+		}
+
+		t = parser->content_range.start;
+		t *= 10U;
+		t += ch - '0';
+
+		/* Overflow? Test against a conservative limit for simplicity */
+		value = (ULLONG_MAX - 10) / 10;
+
+		if (UNLIKELY(value < parser->content_range.start)) {
+			SET_ERRNO(HPE_INVALID_CONTENT_RANGE);
+			parser->header_state = h_state;
+			return -1;
+		}
+
+		parser->content_range.start = t;
+		break;
+	}
+
+	case h_content_range_end: {
+		uint64_t t;
+		uint64_t value;
+
+		if (ch == ' ') {
+			break;
+		}
+
+		if (ch == '/') {
+			h_state = h_content_range_total;
+			break;
+		}
+
+		if (UNLIKELY(!IS_NUM(ch))) {
+			SET_ERRNO(HPE_INVALID_CONTENT_RANGE);
+			parser->header_state = h_state;
+			return -1;
+		}
+
+		t = parser->content_range.end;
+		t *= 10U;
+		t += ch - '0';
+
+		/* Overflow? Test against a conservative limit for simplicity */
+		value = (ULLONG_MAX - 10) / 10;
+
+		if (UNLIKELY(value < parser->content_range.end)) {
+			SET_ERRNO(HPE_INVALID_CONTENT_RANGE);
+			parser->header_state = h_state;
+			return -1;
+		}
+
+		parser->content_range.end = t;
+		break;
+	}
+
+	case h_content_range_total: {
+		uint64_t t;
+		uint64_t value;
+
+		if (ch == ' ') {
+			break;
+		}
+
+		if (ch == '*') {
+			break;
+		}
+
+		if (UNLIKELY(!IS_NUM(ch))) {
+			SET_ERRNO(HPE_INVALID_CONTENT_RANGE);
+			parser->header_state = h_state;
+			return -1;
+		}
+
+		t = parser->content_range.total;
+		t *= 10U;
+		t += ch - '0';
+
+		/* Overflow? Test against a conservative limit for simplicity */
+		value = (ULLONG_MAX - 10) / 10;
+
+		if (UNLIKELY(value < parser->content_range.total)) {
+			SET_ERRNO(HPE_INVALID_CONTENT_RANGE);
+			parser->header_state = h_state;
+			return -1;
+		}
+
+		parser->content_range.total = t;
 		break;
 	}
 
@@ -713,7 +872,7 @@ int parser_execute(struct http_parser *parser,
 	const char *url_mark = 0;
 	const char *body_mark = 0;
 	const char *status_mark = 0;
-	s8_t unhex_val;
+	int8_t unhex_val;
 	int rc;
 	char ch;
 	char c;
@@ -808,6 +967,10 @@ reexecute:
 			}
 			parser->flags = 0U;
 			parser->content_length = ULLONG_MAX;
+			parser->content_range.start = 0U;
+			parser->content_range.end = 0U;
+			parser->content_range.total = 0U;
+			parser->content_range_present = false;
 
 			if (ch == 'H') {
 				UPDATE_STATE(s_res_or_resp_H);
@@ -989,6 +1152,19 @@ reexecute:
 
 		case s_res_status_code: {
 			if (!IS_NUM(ch)) {
+				/* Numeric status only */
+				if ((ch == CR) || (ch == LF)) {
+					const char *no_status_txt = "";
+
+					rc = cb_data(parser,
+					     settings->on_status,
+					     HPE_CB_status, &p_state, parsed,
+					     p - data + 1, &no_status_txt, 0);
+					if (rc != 0) {
+						return rc;
+					}
+				}
+
 				switch (ch) {
 				case ' ':
 					UPDATE_STATE(s_res_status_start);
@@ -1018,6 +1194,18 @@ reexecute:
 		}
 
 		case s_res_status_start: {
+			if (!status_mark && ((ch == CR) || (ch == LF))) {
+				/* Numeric status only */
+				const char *no_status_txt = "";
+
+				rc = cb_data(parser,
+					settings->on_status,
+					HPE_CB_status, &p_state, parsed,
+					p - data + 1, &no_status_txt, 0);
+				if (rc != 0) {
+					return rc;
+				}
+			}
 			if (ch == CR) {
 				UPDATE_STATE(s_res_line_almost_done);
 				break;
@@ -1076,6 +1264,10 @@ reexecute:
 			}
 			parser->flags = 0U;
 			parser->content_length = ULLONG_MAX;
+			parser->content_range.start = 0U;
+			parser->content_range.end = 0U;
+			parser->content_range.total = 0U;
+			parser->content_range_present = false;
 
 			if (UNLIKELY(!IS_ALPHA(ch))) {
 				SET_ERRNO(HPE_INVALID_METHOD);
@@ -1169,7 +1361,7 @@ reexecute:
 				; /* nada */
 			} else if (IS_ALPHA(ch)) {
 
-				u64_t sw_option = parser->method << 16 |
+				uint64_t sw_option = parser->method << 16 |
 						     parser->index << 8 | ch;
 				switch (sw_option) {
 				case (HTTP_POST << 16 | 1 << 8 | 'U'):
@@ -1569,7 +1761,7 @@ reexecute:
 				break;
 			}
 
-		/* FALLTHROUGH */
+			__fallthrough;
 
 		case s_header_value_start: {
 			MARK(header_value);
@@ -1609,6 +1801,16 @@ reexecute:
 
 				parser->flags |= F_CONTENTLENGTH;
 				parser->content_length = ch - '0';
+				break;
+
+			case h_content_range_start:
+				if (parser->content_range_present) {
+					SET_ERRNO(HPE_UNEXPECTED_CONTENT_RANGE);
+					goto error;
+				}
+
+				parser->content_range_present = true;
+				parser->content_range.start = 0;
 				break;
 
 			case h_connection:
@@ -1842,7 +2044,7 @@ reexecute:
 			 * returns 1, we
 			 * will interpret that as saying that this message has
 			 * no body. This
-			 * is needed for the annoying case of recieving a
+			 * is needed for the annoying case of receiving a
 			 * response to a HEAD
 			 * request.
 			 *
@@ -1858,6 +2060,7 @@ reexecute:
 
 				case 2:
 					parser->upgrade = 1U;
+					__fallthrough;
 
 				case 1:
 					parser->flags |= F_SKIPBODY;
@@ -1943,10 +2146,10 @@ reexecute:
 		}
 
 		case s_body_identity: {
-			u64_t to_read = MIN(parser->content_length,
-					       (u64_t) ((data + len) - p));
+			uint64_t to_read = MIN(parser->content_length,
+					       (uint64_t) ((data + len) - p));
 
-			assert(parser->content_length != 0U
+			__ASSERT_NO_MSG(parser->content_length != 0U
 			       && parser->content_length != ULLONG_MAX);
 
 			/* The difference between advancing content_length and
@@ -2024,8 +2227,8 @@ reexecute:
 			break;
 
 		case s_chunk_size_start: {
-			assert(parser->nread == 1U);
-			assert(parser->flags & F_CHUNKED);
+			__ASSERT_NO_MSG(parser->nread == 1U);
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
 
 			unhex_val = unhex[(unsigned char)ch];
 			if (UNLIKELY(unhex_val == -1)) {
@@ -2039,9 +2242,9 @@ reexecute:
 		}
 
 		case s_chunk_size: {
-			u64_t t;
+			uint64_t t;
 
-			assert(parser->flags & F_CHUNKED);
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
 
 			if (ch == CR) {
 				UPDATE_STATE(s_chunk_size_almost_done);
@@ -2067,7 +2270,7 @@ reexecute:
 			/* Overflow? Test against a conservative limit for
 			 * simplicity.
 			 */
-			u64_t ulong_value = (ULLONG_MAX - 16) / 16;
+			uint64_t ulong_value = (ULLONG_MAX - 16) / 16;
 
 			if (UNLIKELY(ulong_value < parser->content_length)) {
 				SET_ERRNO(HPE_INVALID_CONTENT_LENGTH);
@@ -2079,8 +2282,8 @@ reexecute:
 		}
 
 		case s_chunk_parameters: {
-			assert(parser->flags & F_CHUNKED);
-			/* just ignore this shit. TODO check for overflow */
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
+			/* just ignore for now. TODO check for overflow */
 			if (ch == CR) {
 				UPDATE_STATE(s_chunk_size_almost_done);
 				break;
@@ -2089,7 +2292,7 @@ reexecute:
 		}
 
 		case s_chunk_size_almost_done: {
-			assert(parser->flags & F_CHUNKED);
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
 
 			rc = strict_check(parser, ch != LF);
 			if (rc != 0) {
@@ -2116,12 +2319,12 @@ reexecute:
 		}
 
 		case s_chunk_data: {
-			u64_t to_read = MIN(parser->content_length,
-					       (u64_t) ((data + len) - p));
+			uint64_t to_read = MIN(parser->content_length,
+					       (uint64_t) ((data + len) - p));
 
-			assert(parser->flags & F_CHUNKED);
-			assert(parser->content_length != 0U
-			       && parser->content_length != ULLONG_MAX);
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
+			__ASSERT_NO_MSG(parser->content_length != 0U
+					&& parser->content_length != ULLONG_MAX);
 
 			/* See the explanation in s_body_identity for why the
 			 * content
@@ -2139,8 +2342,8 @@ reexecute:
 		}
 
 		case s_chunk_data_almost_done:
-			assert(parser->flags & F_CHUNKED);
-			assert(parser->content_length == 0U);
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
+			__ASSERT_NO_MSG(parser->content_length == 0U);
 			rc = strict_check(parser, ch != CR);
 			if (rc != 0) {
 				goto error;
@@ -2156,7 +2359,7 @@ reexecute:
 			break;
 
 		case s_chunk_data_done:
-			assert(parser->flags & F_CHUNKED);
+			__ASSERT_NO_MSG(parser->flags & F_CHUNKED);
 			rc = strict_check(parser, ch != LF);
 			if (rc != 0) {
 				goto error;
@@ -2174,7 +2377,7 @@ reexecute:
 			break;
 
 		default:
-			assert(0 && "unhandled state");
+			__ASSERT_NO_MSG(0 && "unhandled state");
 			SET_ERRNO(HPE_INVALID_INTERNAL_STATE);
 			goto error;
 		}
@@ -2193,11 +2396,11 @@ reexecute:
 	 * value that's in-bounds).
 	 */
 
-	assert(((header_field_mark ? 1 : 0) +
-		(header_value_mark ? 1 : 0) +
-		(url_mark ? 1 : 0)  +
-		(body_mark ? 1 : 0) +
-		(status_mark ? 1 : 0)) <= 1);
+	__ASSERT_NO_MSG(((header_field_mark ? 1 : 0) +
+			(header_value_mark ? 1 : 0) +
+			(url_mark ? 1 : 0)  +
+			(body_mark ? 1 : 0) +
+			(status_mark ? 1 : 0)) <= 1);
 
 	rc = cb_data(parser, settings->on_header_field, HPE_CB_header_field,
 		     &p_state, parsed, p - data, &header_field_mark,
@@ -2321,14 +2524,14 @@ void http_parser_settings_init(struct http_parser_settings *settings)
 
 const char *http_errno_name(enum http_errno err)
 {
-	assert(((size_t) err) < ARRAY_SIZE(http_strerror_tab));
+	__ASSERT_NO_MSG(((size_t) err) < ARRAY_SIZE(http_strerror_tab));
 
 	return http_strerror_tab[err].name;
 }
 
 const char *http_errno_description(enum http_errno err)
 {
-	assert(((size_t) err) < ARRAY_SIZE(http_strerror_tab));
+	__ASSERT_NO_MSG(((size_t) err) < ARRAY_SIZE(http_strerror_tab));
 
 	return http_strerror_tab[err].description;
 }
@@ -2345,7 +2548,7 @@ void http_parser_pause(struct http_parser *parser, int paused)
 			HTTP_PARSER_ERRNO(parser) == HPE_PAUSED) {
 		SET_ERRNO((paused) ? HPE_PAUSED : HPE_OK);
 	} else {
-		assert(0 && "Attempting to pause parser in error state");
+		__ASSERT_NO_MSG(0 && "Attempting to pause parser in error state");
 	}
 }
 

@@ -2,51 +2,61 @@
 
 /*
  * Copyright (c) 2015-2016 Intel Corporation
+ * Copyright (c) 2025 Nordic Semiconductor ASA
  *
  * SPDX-License-Identifier: Apache-2.0
  */
-
-#include <zephyr.h>
-#include <string.h>
 #include <errno.h>
 #include <stdbool.h>
-#include <atomic.h>
-#include <misc/byteorder.h>
-#include <misc/util.h>
+#include <stdint.h>
+#include <string.h>
 
-#include <bluetooth/hci.h>
-#include <bluetooth/bluetooth.h>
-#include <bluetooth/uuid.h>
-#include <bluetooth/gatt.h>
-#include <bluetooth/hci_driver.h>
+#include <zephyr/autoconf.h>
+#include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/att.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/l2cap.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/kernel.h>
+#include <zephyr/kernel/thread.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/net_buf.h>
+#include <zephyr/spinlock.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/slist.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/sys/util_macro.h>
+#include <zephyr/sys/clock.h>
+#include <zephyr/toolchain.h>
+#include <sys/types.h>
 
-#define BT_DBG_ENABLED IS_ENABLED(CONFIG_BT_DEBUG_ATT)
-#define LOG_MODULE_NAME bt_att
-#include "common/log.h"
-
-#include "hci_core.h"
+#include "att_internal.h"
+#include "common/bt_str.h"
 #include "conn_internal.h"
+#include "gatt_internal.h"
+#include "hci_core.h"
 #include "l2cap_internal.h"
 #include "smp.h"
-#include "att_internal.h"
-#include "gatt_internal.h"
 
-#define ATT_CHAN(_ch) CONTAINER_OF(_ch, struct bt_att, chan.chan)
+#define LOG_LEVEL CONFIG_BT_ATT_LOG_LEVEL
+LOG_MODULE_REGISTER(bt_att);
+
+#define ATT_CHAN(_ch) CONTAINER_OF(_ch, struct bt_att_chan, chan.chan)
 #define ATT_REQ(_node) CONTAINER_OF(_node, struct bt_att_req, node)
 
-#define BT_GATT_PERM_READ_MASK			(BT_GATT_PERM_READ | \
-						BT_GATT_PERM_READ_ENCRYPT | \
-						BT_GATT_PERM_READ_AUTHEN)
-#define BT_GATT_PERM_WRITE_MASK			(BT_GATT_PERM_WRITE | \
-						BT_GATT_PERM_WRITE_ENCRYPT | \
-						BT_GATT_PERM_WRITE_AUTHEN)
-#define BT_GATT_PERM_ENCRYPT_MASK		(BT_GATT_PERM_READ_ENCRYPT | \
-						BT_GATT_PERM_WRITE_ENCRYPT)
-#define BT_GATT_PERM_AUTHEN_MASK		(BT_GATT_PERM_READ_AUTHEN | \
-						BT_GATT_PERM_WRITE_AUTHEN)
 #define ATT_CMD_MASK				0x40
 
-#define ATT_TIMEOUT				K_SECONDS(30)
+#if defined(CONFIG_BT_EATT)
+#define ATT_CHAN_MAX				(CONFIG_BT_EATT_MAX + 1)
+#else
+#define ATT_CHAN_MAX				1
+#endif /* CONFIG_BT_EATT */
 
 typedef enum __packed {
 		ATT_COMMAND,
@@ -58,135 +68,926 @@ typedef enum __packed {
 		ATT_UNKNOWN,
 } att_type_t;
 
-static att_type_t att_op_get_type(u8_t op);
+static att_type_t att_op_get_type(uint8_t op);
 
 #if CONFIG_BT_ATT_PREPARE_COUNT > 0
 struct bt_attr_data {
-	u16_t handle;
-	u16_t offset;
+	uint16_t handle;
+	uint16_t offset;
 };
 
 /* Pool for incoming ATT packets */
-NET_BUF_POOL_DEFINE(prep_pool, CONFIG_BT_ATT_PREPARE_COUNT, BT_ATT_MTU,
+NET_BUF_POOL_DEFINE(prep_pool, CONFIG_BT_ATT_PREPARE_COUNT, BT_ATT_BUF_SIZE,
 		    sizeof(struct bt_attr_data), NULL);
+
+/* Maximum number of prep_pool buffers a single connection may hold in its
+ * prepare queue. The pool is shared by all connections, so without this limit
+ * a peer that never executes or cancels its queued writes would block the
+ * prepare writes of every other peer for as long as it stays connected.
+ */
+#if CONFIG_BT_ATT_PREPARE_COUNT_PER_CONN > 0
+#define PREP_QUEUE_MAX CONFIG_BT_ATT_PREPARE_COUNT_PER_CONN
+#else
+#define PREP_QUEUE_MAX MAX(1, CONFIG_BT_ATT_PREPARE_COUNT / CONFIG_BT_MAX_CONN)
+#endif
 #endif /* CONFIG_BT_ATT_PREPARE_COUNT */
 
+K_MEM_SLAB_DEFINE_STATIC_TYPE(req_slab, struct bt_att_req,
+			      CONFIG_BT_ATT_TX_COUNT);
+
 enum {
-	ATT_PENDING_RSP,
-	ATT_PENDING_CFM,
-	ATT_DISCONNECTED,
+	ATT_CONNECTED,
+	ATT_ENHANCED,
+	ATT_PENDING_SENT,
+	ATT_OUT_OF_SYNC_SENT,
 
 	/* Total number of flags - must be at the end of the enum */
 	ATT_NUM_FLAGS,
 };
 
-/* ATT channel specific context */
-struct bt_att {
-	/* The channel this context is associated with */
+struct bt_att_tx_meta_data;
+typedef void (*bt_att_tx_cb_t)(struct bt_conn *conn,
+			       struct bt_att_tx_meta_data *user_data);
+
+struct bt_att_tx_meta_data {
+	int err;
+	struct bt_att_chan *att_chan;
+	bt_gatt_complete_func_t func;
+	void *user_data;
+	uint16_t attr_count;
+	uint8_t opcode;
+	enum bt_att_chan_opt chan_opt;
+};
+
+/* ATT channel specific data */
+struct bt_att_chan {
+	/* Connection this channel is associated with */
+	struct bt_att		*att;
 	struct bt_l2cap_le_chan	chan;
 	ATOMIC_DEFINE(flags, ATT_NUM_FLAGS);
 	struct bt_att_req	*req;
-	sys_slist_t		reqs;
-	struct k_delayed_work	timeout_work;
-	struct k_sem            tx_sem;
-#if CONFIG_BT_ATT_PREPARE_COUNT > 0
-	struct k_fifo		prep_queue;
-#endif
+	struct k_fifo		tx_queue;
+	struct k_work_delayable	timeout_work;
+	sys_snode_t		node;
 };
 
-static struct bt_att bt_req_pool[CONFIG_BT_MAX_CONN];
-
-static void att_req_destroy(struct bt_att_req *req)
+static bool bt_att_is_enhanced(struct bt_att_chan *chan)
 {
-	BT_DBG("req %p", req);
-
-	if (req->buf) {
-		net_buf_unref(req->buf);
+	/* Optimization. */
+	if (!IS_ENABLED(CONFIG_BT_EATT)) {
+		return false;
 	}
 
-	if (req->destroy) {
-		req->destroy(req);
+	return atomic_test_bit(chan->flags, ATT_ENHANCED);
+}
+
+/* Accessors for the L2CAP channel backing an ATT bearer */
+static struct bt_l2cap_chan *att_chan_get_l2cap(struct bt_att_chan *chan)
+{
+	return &chan->chan.chan;
+}
+
+static struct bt_conn *att_chan_get_conn(struct bt_att_chan *att_chan)
+{
+	return att_chan->chan.chan.conn;
+}
+
+static uint16_t att_chan_get_tx_cid(const struct bt_att_chan *chan)
+{
+	return chan->chan.tx.cid;
+}
+
+static uint16_t att_chan_get_rx_mtu(const struct bt_att_chan *chan)
+{
+	return chan->chan.rx.mtu;
+}
+
+static uint16_t att_chan_get_tx_mtu(const struct bt_att_chan *chan)
+{
+	return chan->chan.tx.mtu;
+}
+
+static void att_chan_set_rx_mtu(struct bt_att_chan *chan, uint16_t mtu)
+{
+	chan->chan.rx.mtu = mtu;
+}
+
+static void att_chan_set_tx_mtu(struct bt_att_chan *chan, uint16_t mtu)
+{
+	chan->chan.tx.mtu = mtu;
+}
+
+/* Tear down the bearer after a protocol error or a transaction timeout */
+static int att_chan_disconnect_bearer(struct bt_att_chan *chan)
+{
+	return bt_conn_disconnect(att_chan_get_conn(chan), BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+/* Send a PDU on an Unenhanced ATT bearer */
+static int att_chan_send_uatt(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	return bt_l2cap_send_pdu(&chan->chan, buf, NULL, NULL);
+}
+
+static uint16_t bt_att_mtu(struct bt_att_chan *chan)
+{
+	/* Core v5.3 Vol 3 Part F 3.4.2:
+	 *
+	 *         The server and client shall set ATT_MTU to the minimum of the
+	 *         Client Rx MTU and the Server Rx MTU.
+	 */
+	return MIN(att_chan_get_rx_mtu(chan), att_chan_get_tx_mtu(chan));
+}
+
+/* ATT connection specific data */
+struct bt_att {
+	struct bt_conn		*conn;
+	/* Shared request queue */
+	sys_slist_t		reqs;
+	struct k_fifo		tx_queue;
+#if CONFIG_BT_ATT_PREPARE_COUNT > 0
+	sys_slist_t		prep_queue;
+#endif
+	/* Contains bt_att_chan instance(s) */
+	sys_slist_t		chans;
+#if defined(CONFIG_BT_EATT)
+	struct {
+		struct k_work_delayable connection_work;
+		uint8_t chans_to_connect;
+
+		uint16_t prev_conn_rsp_result;
+		uint16_t prev_conn_req_result;
+		uint8_t prev_conn_req_missing_chans;
+	} eatt;
+#endif /* CONFIG_BT_EATT */
+};
+
+K_MEM_SLAB_DEFINE_STATIC_TYPE(att_slab, struct bt_att,
+			      CONFIG_BT_MAX_CONN);
+K_MEM_SLAB_DEFINE_STATIC_TYPE(chan_slab, struct bt_att_chan,
+			      CONFIG_BT_MAX_CONN * ATT_CHAN_MAX);
+static struct bt_att_req cancel;
+
+/** The thread ATT response handlers likely run on.
+ *
+ *  Blocking this thread while waiting for an ATT request to resolve can cause a
+ *  deadlock.
+ *
+ *  This can happen if the application queues ATT requests in the context of a
+ *  callback from the Bluetooth stack. This is because queuing an ATT request
+ *  will block until a request-resource is available, and the callbacks run on
+ *  the same thread as the ATT response handler that frees request-resources.
+ *
+ *  The intended use of this value is to detect the above situation.
+ */
+static k_tid_t att_handle_rsp_thread;
+
+static struct bt_att_tx_meta_data tx_meta_data_storage[CONFIG_BT_ATT_TX_COUNT];
+
+static struct bt_att_tx_meta_data *att_get_tx_meta_data(const struct net_buf *buf);
+static void att_on_sent_cb(struct bt_att_tx_meta_data *meta);
+
+#if defined(CONFIG_BT_ATT_ERR_TO_STR)
+const char *bt_att_err_to_str(uint8_t att_err)
+{
+	/* To mapping tables are used to avoid a big gap with NULL-entries. */
+	#define ATT_ERR(err) [err] = #err
+	#define ATT_ERR_SECOND(err) [err - BT_ATT_ERR_WRITE_REQ_REJECTED] = #err
+
+	const char * const first_mapping_table[] = {
+		ATT_ERR(BT_ATT_ERR_SUCCESS),
+		ATT_ERR(BT_ATT_ERR_INVALID_HANDLE),
+		ATT_ERR(BT_ATT_ERR_READ_NOT_PERMITTED),
+		ATT_ERR(BT_ATT_ERR_WRITE_NOT_PERMITTED),
+		ATT_ERR(BT_ATT_ERR_INVALID_PDU),
+		ATT_ERR(BT_ATT_ERR_AUTHENTICATION),
+		ATT_ERR(BT_ATT_ERR_NOT_SUPPORTED),
+		ATT_ERR(BT_ATT_ERR_INVALID_OFFSET),
+		ATT_ERR(BT_ATT_ERR_AUTHORIZATION),
+		ATT_ERR(BT_ATT_ERR_PREPARE_QUEUE_FULL),
+		ATT_ERR(BT_ATT_ERR_ATTRIBUTE_NOT_FOUND),
+		ATT_ERR(BT_ATT_ERR_ATTRIBUTE_NOT_LONG),
+		ATT_ERR(BT_ATT_ERR_ENCRYPTION_KEY_SIZE),
+		ATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN),
+		ATT_ERR(BT_ATT_ERR_UNLIKELY),
+		ATT_ERR(BT_ATT_ERR_INSUFFICIENT_ENCRYPTION),
+		ATT_ERR(BT_ATT_ERR_UNSUPPORTED_GROUP_TYPE),
+		ATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES),
+		ATT_ERR(BT_ATT_ERR_DB_OUT_OF_SYNC),
+		ATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED),
+	};
+
+	const char * const second_mapping_table[] = {
+		ATT_ERR_SECOND(BT_ATT_ERR_WRITE_REQ_REJECTED),
+		ATT_ERR_SECOND(BT_ATT_ERR_CCC_IMPROPER_CONF),
+		ATT_ERR_SECOND(BT_ATT_ERR_PROCEDURE_IN_PROGRESS),
+		ATT_ERR_SECOND(BT_ATT_ERR_OUT_OF_RANGE),
+	};
+
+
+	if (att_err < ARRAY_SIZE(first_mapping_table) && first_mapping_table[att_err]) {
+		return first_mapping_table[att_err];
+	} else if (att_err >= BT_ATT_ERR_WRITE_REQ_REJECTED) {
+		const uint8_t second_index = att_err - BT_ATT_ERR_WRITE_REQ_REJECTED;
+
+		if (second_index < ARRAY_SIZE(second_mapping_table) &&
+		    second_mapping_table[second_index]) {
+			return second_mapping_table[second_index];
+		}
 	}
 
-	(void)memset(req, 0, sizeof(*req));
+	return "(unknown)";
+
+	#undef ATT_ERR
+	#undef ATT_ERR_SECOND
 }
+#endif /* CONFIG_BT_ATT_ERR_TO_STR */
 
-static struct bt_att *att_get(struct bt_conn *conn)
+static void att_tx_destroy_work_handler(struct k_work *work);
+static K_WORK_DEFINE(att_tx_destroy_work, att_tx_destroy_work_handler);
+static struct k_spinlock tx_destroy_queue_lock;
+static sys_slist_t tx_destroy_queue = SYS_SLIST_STATIC_INIT(&tx_destroy_queue);
+
+static void att_tx_destroy_work_handler(struct k_work *work)
 {
-	struct bt_l2cap_chan *chan;
+	struct net_buf *buf;
+	struct bt_att_tx_meta_data *p_meta;
+	struct bt_att_tx_meta_data meta;
+	sys_snode_t *buf_node;
+	k_spinlock_key_t key;
+	bool resubmit;
 
-	chan = bt_l2cap_le_lookup_tx_cid(conn, BT_L2CAP_CID_ATT);
-	__ASSERT(chan, "No ATT channel found");
+	key = k_spin_lock(&tx_destroy_queue_lock);
+	buf_node = sys_slist_get(&tx_destroy_queue);
+	/* If there are more items in the queue, those likely have
+	 * been there before this handler started running and
+	 * coalesced into a single work submission, so we need to
+	 * resubmit.
+	 */
+	resubmit = !sys_slist_is_empty(&tx_destroy_queue);
+	k_spin_unlock(&tx_destroy_queue_lock, key);
 
-	return CONTAINER_OF(chan, struct bt_att, chan);
-}
+	/* Spurious wakeups can occur in with some thread interleavings. */
+	if (buf_node == NULL) {
+		return;
+	}
 
-static void att_cfm_sent(struct bt_conn *conn)
-{
-	struct bt_att *att = att_get(conn);
+	buf = CONTAINER_OF(buf_node, struct net_buf, node);
+	p_meta = att_get_tx_meta_data(buf);
 
-	BT_DBG("conn %p att %p", conn, att);
+	LOG_DBG("%p", buf);
 
-#if defined(CONFIG_BT_ATT_ENFORCE_FLOW)
-	atomic_clear_bit(att->flags, ATT_PENDING_CFM);
-#endif /* CONFIG_BT_ATT_ENFORCE_FLOW */
+	/* Destroy the buffer first, as the callback may attempt to allocate a
+	 * new one for another operation.
+	 */
+	meta = *p_meta;
 
-	k_sem_give(&att->tx_sem);
-}
+	/* Clear the meta storage. This might help catch illegal
+	 * "use-after-free"s. An initial memset is not necessary, as the
+	 * metadata storage array is `static`.
+	 */
+	memset(p_meta, 0x00, sizeof(*p_meta));
 
-static void att_rsp_sent(struct bt_conn *conn)
-{
-	struct bt_att *att = att_get(conn);
+	/* After this point, p_meta doesn't belong to us. The user data will
+	 * be memset to 0 on allocation.
+	 */
+	net_buf_destroy(buf);
 
-	BT_DBG("conn %p att %p", conn, att);
+	/* ATT opcode 0 is invalid. If we get here, that means the buffer got
+	 * destroyed before it was ready to be sent. Hopefully nobody sets the
+	 * opcode and then destroys the buffer without sending it. :'(
+	 */
+	if (meta.opcode != 0) {
+		att_on_sent_cb(&meta);
+	}
 
-#if defined(CONFIG_BT_ATT_ENFORCE_FLOW)
-	atomic_clear_bit(att->flags, ATT_PENDING_RSP);
-#endif /* CONFIG_BT_ATT_ENFORCE_FLOW */
+	/* We resubmit this work instead of looping to allow other work on
+	 * the work queue to run.
+	 */
+	if (resubmit) {
+		int err = k_work_submit_to_queue(NULL, work);
 
-	k_sem_give(&att->tx_sem);
-}
-
-static void att_req_sent(struct bt_conn *conn)
-{
-	struct bt_att *att = att_get(conn);
-
-	BT_DBG("conn %p att %p att->req %p", conn, att, att->req);
-
-	k_sem_give(&att->tx_sem);
-
-	/* Start timeout work */
-	if (att->req) {
-		k_delayed_work_submit(&att->timeout_work, ATT_TIMEOUT);
+		if (err < 0) {
+			LOG_ERR("Failed to re-submit %s: %d", __func__, err);
+			k_oops();
+		}
 	}
 }
 
-static void att_pdu_sent(struct bt_conn *conn)
+static void att_tx_destroy(struct net_buf *buf)
 {
-	struct bt_att *att = att_get(conn);
+	int err;
+	k_spinlock_key_t key;
 
-	BT_DBG("conn %p att %p", conn, att);
+	/* We need to invoke att_on_sent_cb, which may block. We
+	 * don't want to block in a net buf destroy callback, so we
+	 * defer to a sensible workqueue.
+	 *
+	 * bt_workq cannot be used because it currently forms a
+	 * deadlock with att_pool: bt_workq -> bt_att_recv ->
+	 * send_err_rsp waits for att pool.
+	 *
+	 * We use the system work queue to preserve earlier
+	 * behavior. The tx_processor used to run on the system work
+	 * queue, and it could end up here: tx_processor ->
+	 * bt_hci_send -> net_buf_unref.
+	 *
+	 * A possible alternative is tx_notify_workqueue_get() since
+	 * this workqueue is processing similar "completion" events.
+	 */
+	key = k_spin_lock(&tx_destroy_queue_lock);
+	sys_slist_append(&tx_destroy_queue, &buf->node);
+	k_spin_unlock(&tx_destroy_queue_lock, key);
 
-	k_sem_give(&att->tx_sem);
+	err = k_work_submit(&att_tx_destroy_work);
+	if (err < 0) {
+		LOG_ERR("Failed to submit att_tx_destroy_work: %d", err);
+		k_oops();
+	}
+	/* Continues in att_tx_destroy_work_handler() */
 }
 
-static bt_conn_tx_cb_t att_cb(struct net_buf *buf)
+NET_BUF_POOL_DEFINE(att_pool, CONFIG_BT_ATT_TX_COUNT,
+		    BT_L2CAP_SDU_BUF_SIZE(BT_ATT_BUF_SIZE),
+		    CONFIG_BT_CONN_TX_USER_DATA_SIZE, att_tx_destroy);
+
+static struct bt_att_tx_meta_data *att_get_tx_meta_data(const struct net_buf *buf)
 {
-	switch (att_op_get_type(buf->data[0])) {
+	__ASSERT_NO_MSG(net_buf_pool_get(buf->pool_id) == &att_pool);
+
+	/* Metadata lifetime is implicitly tied to the buffer lifetime.
+	 * Treat it as part of the buffer itself.
+	 */
+	return &tx_meta_data_storage[net_buf_id((struct net_buf *)buf)];
+}
+
+static int bt_att_chan_send(struct bt_att_chan *chan, struct net_buf *buf);
+
+static void att_chan_mtu_updated(struct bt_att_chan *updated_chan);
+static void bt_att_disconnected(struct bt_l2cap_chan *chan);
+
+static struct net_buf *att_create_rsp_pdu(struct bt_att_chan *chan, uint8_t op);
+
+static void att_disconnect(struct bt_att_chan *chan)
+{
+	int err;
+
+	/* In rare circumstances we are "forced" to disconnect the ATT bearer and the ACL.
+	 * Examples of when this is right course of action is when there is an ATT timeout, we
+	 * receive an unexpected response from the server, or the response from the server is
+	 * invalid
+	 */
+
+	LOG_DBG("ATT disconnecting device %s", bt_conn_dst_str(chan->att->conn));
+
+	bt_att_disconnected(att_chan_get_l2cap(chan));
+
+	err = att_chan_disconnect_bearer(chan);
+	if (err) {
+		LOG_ERR("Disconnecting failed (err %d)", err);
+	}
+}
+
+/* In case of success the ownership of the buffer is transferred to the stack
+ * which takes care of releasing it when it completes transmitting to the
+ * controller.
+ *
+ * In case bt_l2cap_send_cb fails the buffer state and ownership are retained
+ * so the buffer can be safely pushed back to the queue to be processed later.
+ */
+static int chan_send(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	struct bt_att_hdr *hdr;
+	struct net_buf_simple_state state;
+	int err;
+	struct bt_att_tx_meta_data *data = att_get_tx_meta_data(buf);
+	struct bt_att_chan *prev_chan = data->att_chan;
+
+	hdr = (void *)buf->data;
+
+	LOG_DBG("code 0x%02x", hdr->code);
+
+	if (!atomic_test_bit(chan->flags, ATT_CONNECTED)) {
+		LOG_ERR("ATT channel not connected");
+		return -EINVAL;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_EATT) && hdr->code == BT_ATT_OP_MTU_REQ &&
+	    att_chan_get_tx_cid(chan) != BT_L2CAP_CID_ATT) {
+		/* The Exchange MTU sub-procedure shall only be supported on
+		 * the LE Fixed Channel Unenhanced ATT bearer
+		 */
+		return -ENOTSUP;
+	}
+
+	__ASSERT_NO_MSG(buf->len >= sizeof(struct bt_att_hdr));
+	data->opcode = buf->data[0];
+	data->err = 0;
+
+	if (IS_ENABLED(CONFIG_BT_EATT) && bt_att_is_enhanced(chan)) {
+		/* Check if sent is pending already, if it does it cannot be
+		 * modified so the operation will need to be queued.
+		 */
+		if (atomic_test_bit(chan->flags, ATT_PENDING_SENT)) {
+			return -EAGAIN;
+		}
+
+		/* Check if the channel is ready to send in case of a request */
+		if (att_op_get_type(hdr->code) == ATT_REQUEST &&
+		    !atomic_test_bit(att_chan_get_l2cap(chan)->status, BT_L2CAP_STATUS_OUT)) {
+			return -EAGAIN;
+		}
+
+		atomic_set_bit(chan->flags, ATT_PENDING_SENT);
+		data->att_chan = chan;
+
+		/* bt_l2cap_chan_send does actually return the number of bytes
+		 * that could be sent immediately.
+		 */
+		err = bt_l2cap_chan_send(att_chan_get_l2cap(chan), buf);
+		if (err < 0) {
+			data->att_chan = prev_chan;
+			atomic_clear_bit(chan->flags, ATT_PENDING_SENT);
+			data->err = err;
+
+			return err;
+		} else {
+			/* On success, the almighty scheduler might already have
+			 * run the destroy cb on the buffer. In that case, buf
+			 * and its metadata are dangling pointers.
+			 */
+			buf = NULL;
+			data = NULL;
+		}
+
+		return 0;
+	}
+
+	net_buf_simple_save(&buf->b, &state);
+
+	data->att_chan = chan;
+
+	err = att_chan_send_uatt(chan, buf);
+	if (err) {
+		if (err == -ENOBUFS) {
+			LOG_ERR("Ran out of TX buffers or contexts.");
+		}
+		/* In case of an error has occurred restore the buffer state */
+		net_buf_simple_restore(&buf->b, &state);
+		data->att_chan = prev_chan;
+		data->err = err;
+	}
+
+	return err;
+}
+
+static bool att_chan_matches_chan_opt(struct bt_att_chan *chan, enum bt_att_chan_opt chan_opt)
+{
+	__ASSERT_NO_MSG(chan_opt <= BT_ATT_CHAN_OPT_ENHANCED_ONLY);
+
+	if (chan_opt == BT_ATT_CHAN_OPT_NONE) {
+		return true;
+	}
+
+	if (bt_att_is_enhanced(chan)) {
+		return (chan_opt & BT_ATT_CHAN_OPT_ENHANCED_ONLY);
+	} else {
+		return (chan_opt & BT_ATT_CHAN_OPT_UNENHANCED_ONLY);
+	}
+}
+
+/* L2CAP refuses an SDU that exceeds the peer's MTU of an EATT bearer, so such
+ * a PDU is left for a bearer it fits instead of blocking this one.
+ */
+static bool att_chan_can_carry(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	return !bt_att_is_enhanced(chan) || buf->len <= chan->chan.tx.mtu;
+}
+
+static struct net_buf *get_first_buf_matching_chan(struct k_fifo *fifo, struct bt_att_chan *chan)
+{
+	if (IS_ENABLED(CONFIG_BT_EATT)) {
+		struct k_fifo skipped;
+		struct net_buf *buf;
+		struct net_buf *ret = NULL;
+		struct bt_att_tx_meta_data *meta;
+
+		k_fifo_init(&skipped);
+
+		while ((buf = k_fifo_get(fifo, K_NO_WAIT))) {
+			meta = att_get_tx_meta_data(buf);
+			if (!ret &&
+			    att_chan_matches_chan_opt(chan, meta->chan_opt) &&
+			    att_chan_can_carry(chan, buf)) {
+				ret = buf;
+			} else {
+				k_fifo_put(&skipped, buf);
+			}
+		}
+
+		__ASSERT_NO_MSG(k_fifo_is_empty(fifo));
+
+		while ((buf = k_fifo_get(&skipped, K_NO_WAIT))) {
+			k_fifo_put(fifo, buf);
+		}
+
+		__ASSERT_NO_MSG(k_fifo_is_empty(&skipped));
+
+		return ret;
+	} else {
+		return k_fifo_get(fifo, K_NO_WAIT);
+	}
+}
+
+static struct bt_att_req *get_first_req_matching_chan(sys_slist_t *reqs, struct bt_att_chan *chan)
+{
+	if (IS_ENABLED(CONFIG_BT_EATT)) {
+		sys_snode_t *curr, *prev = NULL;
+		struct bt_att_tx_meta_data *meta = NULL;
+
+		SYS_SLIST_FOR_EACH_NODE(reqs, curr) {
+			struct net_buf *buf = ATT_REQ(curr)->buf;
+
+			/* bt_att_chan_req_send() refuses a request that exceeds
+			 * the ATT_MTU of the bearer, so such a request is left
+			 * for a bearer it fits instead of blocking this one.
+			 */
+			meta = att_get_tx_meta_data(buf);
+			if (att_chan_matches_chan_opt(chan, meta->chan_opt) &&
+			    net_buf_frags_len(buf) <= bt_att_mtu(chan)) {
+				break;
+			}
+
+			prev = curr;
+		}
+
+		if (curr) {
+			sys_slist_remove(reqs, prev, curr);
+
+			return ATT_REQ(curr);
+		}
+
+		return NULL;
+	}
+
+	sys_snode_t *node = sys_slist_get(reqs);
+
+	if (node) {
+		return ATT_REQ(node);
+	} else {
+		return NULL;
+	}
+}
+
+static int process_queue(struct bt_att_chan *chan, struct k_fifo *queue)
+{
+	struct net_buf *buf;
+	int err;
+
+	buf = get_first_buf_matching_chan(queue, chan);
+	if (buf) {
+		err = bt_att_chan_send(chan, buf);
+		if (err) {
+			/* Push it back if it could not be send */
+			k_queue_prepend(&queue->_queue, net_buf_take(&buf));
+			return err;
+		}
+
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
+/* Send requests without taking tx_sem */
+static int bt_att_chan_req_send(struct bt_att_chan *chan, struct bt_att_req *req)
+{
+	struct net_buf *buf;
+	int err;
+
+	if (bt_att_mtu(chan) < net_buf_frags_len(req->buf)) {
+		return -EMSGSIZE;
+	}
+
+	LOG_DBG("chan %p req %p len %zu", chan, req, net_buf_frags_len(req->buf));
+
+	chan->req = req;
+
+	/* Release since bt_l2cap_send_cb takes ownership of the buffer */
+	buf = net_buf_take(&req->buf);
+
+	/* This lock makes sure the value of `bt_att_mtu(chan)` does not
+	 * change; the scheduler lock keeps the RX-path request handling,
+	 * which does not take the host lock, from preempting a preemptible
+	 * caller.
+	 */
+	bt_dev_lock();
+	k_sched_lock();
+	err = bt_att_chan_send(chan, buf);
+	if (err) {
+		/* We still have the ownership of the buffer */
+		req->buf = buf;
+		chan->req = NULL;
+	} else {
+		bt_gatt_req_set_mtu(req, bt_att_mtu(chan));
+	}
+	k_sched_unlock();
+	bt_dev_unlock();
+
+	return err;
+}
+
+static void bt_att_sent(struct bt_l2cap_chan *ch)
+{
+	struct bt_att_chan *chan = ATT_CHAN(ch);
+	struct bt_att *att;
+	int err;
+
+	LOG_DBG("chan %p", chan);
+
+	/* Under the locks of bt_att_send(). Waiting for them can outlast the
+	 * bearer: disconnection clears its connection before freeing it, and
+	 * detaching clears chan->att.
+	 */
+	bt_dev_lock();
+	k_sched_lock();
+
+	if (ch->conn == NULL || chan->att == NULL) {
+		LOG_DBG("Ignore sent on detached ATT chan");
+		goto unlock;
+	}
+
+	att = chan->att;
+
+	atomic_clear_bit(chan->flags, ATT_PENDING_SENT);
+
+	/* Process pending requests first since they require a response they
+	 * can only be processed one at time while if other queues were
+	 * processed before they may always contain a buffer starving the
+	 * request queue.
+	 */
+	if (!chan->req) {
+		struct bt_att_req *req = get_first_req_matching_chan(&att->reqs, chan);
+
+		if (req != NULL) {
+			err = bt_att_chan_req_send(chan, req);
+			if (err == 0) {
+				goto unlock;
+			}
+
+			/* Prepend back to the list as it could not be sent */
+			sys_slist_prepend(&att->reqs, &req->node);
+		}
+	}
+
+	/* Process channel queue */
+	err = process_queue(chan, &chan->tx_queue);
+	if (!err) {
+		goto unlock;
+	}
+
+	/* Process global queue */
+	(void)process_queue(chan, &att->tx_queue);
+
+unlock:
+	k_sched_unlock();
+	bt_dev_unlock();
+}
+
+static void chan_rebegin_att_timeout(struct bt_att_tx_meta_data *user_data)
+{
+	struct bt_att_tx_meta_data *data = user_data;
+	struct bt_att_chan *chan = data->att_chan;
+
+	LOG_DBG("chan %p chan->req %p", chan, chan->req);
+
+	if (!atomic_test_bit(chan->flags, ATT_CONNECTED)) {
+		LOG_ERR("ATT channel not connected");
+		return;
+	}
+
+	/* Start timeout work. Only if we are sure that the request is really
+	 * in-flight.
+	 */
+	if (chan->req) {
+		bt_work_reschedule(&chan->timeout_work, BT_ATT_TIMEOUT);
+	}
+}
+
+static void chan_req_notif_sent(struct bt_att_tx_meta_data *user_data)
+{
+	struct bt_att_tx_meta_data *data = user_data;
+	struct bt_att_chan *chan = data->att_chan;
+	struct bt_conn *conn = chan->att->conn;
+	bt_gatt_complete_func_t func = data->func;
+	uint16_t attr_count = data->attr_count;
+	void *ud = data->user_data;
+
+	LOG_DBG("chan %p CID 0x%04X", chan, att_chan_get_tx_cid(chan));
+
+	if (!atomic_test_bit(chan->flags, ATT_CONNECTED)) {
+		LOG_ERR("ATT channel not connected");
+		return;
+	}
+
+	if (func) {
+		for (uint16_t i = 0; i < attr_count; i++) {
+			func(conn, ud);
+		}
+	}
+}
+
+static void att_on_sent_cb(struct bt_att_tx_meta_data *meta)
+{
+	const att_type_t op_type = att_op_get_type(meta->opcode);
+
+	LOG_DBG("opcode 0x%x", meta->opcode);
+
+	if (!meta->att_chan ||
+	    !meta->att_chan->att ||
+	    !meta->att_chan->att->conn) {
+		LOG_DBG("Bearer not connected, dropping ATT cb");
+		return;
+	}
+
+	if (meta->err) {
+		LOG_ERR("Got err %d, not calling ATT cb", meta->err);
+		return;
+	}
+
+	if (!bt_att_is_enhanced(meta->att_chan)) {
+		struct bt_att_chan *att_chan = meta->att_chan;
+		struct bt_conn *conn = att_chan->att->conn;
+		struct bt_l2cap_chan *l2cap_chan = att_chan_get_l2cap(att_chan);
+
+		ARG_UNUSED(conn);
+		LOG_DBG("UATT bearer, calling bt_att_sent: conn %p chan %p", conn, l2cap_chan);
+
+		/* For EATT, `bt_att_sent` is assigned to the `.sent` L2 callback.
+		 * L2CAP will then call it once the SDU has finished sending.
+		 *
+		 * For UATT, this won't happen, as static LE l2cap channels don't have
+		 * SDUs. Call it manually instead.
+		 */
+		bt_att_sent(l2cap_chan);
+
+		/* The bearer may have gone while bt_att_sent() waited */
+		if (l2cap_chan->conn == NULL || att_chan->att == NULL) {
+			LOG_DBG("Bearer detached, dropping ATT cb");
+			return;
+		}
+	}
+
+	switch (op_type) {
 	case ATT_RESPONSE:
-		return att_rsp_sent;
+		return;
 	case ATT_CONFIRMATION:
-		return att_cfm_sent;
+		return;
 	case ATT_REQUEST:
 	case ATT_INDICATION:
-		return att_req_sent;
+		chan_rebegin_att_timeout(meta);
+		return;
+	case ATT_COMMAND:
+	case ATT_NOTIFICATION:
+		chan_req_notif_sent(meta);
+		return;
 	default:
-		return att_pdu_sent;
+		__ASSERT(false, "Unknown op type 0x%02X", op_type);
+		return;
 	}
 }
 
-static void send_err_rsp(struct bt_conn *conn, u8_t req, u16_t handle,
-			 u8_t err)
+/* Allocate the buffer of a PDU. This does not use the bearer, so the
+ * allocation can wait without keeping the bearer from being freed.
+ */
+static struct net_buf *att_pdu_alloc(uint8_t op)
+{
+	struct net_buf *buf;
+	k_timeout_t timeout;
+
+	switch (att_op_get_type(op)) {
+	case ATT_RESPONSE:
+	case ATT_CONFIRMATION:
+		/* Use a timeout only when responding/confirming */
+		timeout = BT_ATT_TIMEOUT;
+		break;
+	default: {
+		k_tid_t current_thread = k_current_get();
+
+		if (current_thread == k_work_queue_thread_get(&k_sys_work_q)) {
+			/* No blocking in the sysqueue. */
+			timeout = K_NO_WAIT;
+		} else if (current_thread == att_handle_rsp_thread) {
+			/* Blocking would cause deadlock. */
+			timeout = K_NO_WAIT;
+		} else {
+			timeout = K_FOREVER;
+		}
+	}
+	}
+
+	/* This will reserve headspace for lower layers */
+	buf = bt_l2cap_create_pdu_timeout(&att_pool, 0, timeout);
+	if (!buf) {
+		LOG_DBG("Unable to allocate buffer for op 0x%02x", op);
+		return NULL;
+	}
+
+	return buf;
+}
+
+/* Bind a buffer from att_pdu_alloc() to the bearer and add the ATT header */
+static void att_pdu_init(struct bt_att_chan *chan, struct net_buf *buf, uint8_t op)
+{
+	struct bt_att_hdr *hdr;
+	struct bt_att_tx_meta_data *data;
+
+	/* If we got a buf from `att_pool`, then the metadata slot at its index
+	 * is officially ours to use.
+	 */
+	data = att_get_tx_meta_data(buf);
+
+	if (IS_ENABLED(CONFIG_BT_EATT)) {
+		net_buf_reserve(buf, BT_L2CAP_SDU_BUF_SIZE(0));
+	}
+
+	data->att_chan = chan;
+
+	hdr = net_buf_add(buf, sizeof(*hdr));
+	hdr->code = op;
+}
+
+static struct net_buf *bt_att_chan_create_pdu(struct bt_att_chan *chan, uint8_t op, size_t len)
+{
+	struct net_buf *buf;
+
+	if (len + sizeof(op) > bt_att_mtu(chan)) {
+		LOG_WRN("ATT MTU exceeded, max %u, wanted %zu", bt_att_mtu(chan), len + sizeof(op));
+		return NULL;
+	}
+
+	buf = att_pdu_alloc(op);
+	if (buf == NULL) {
+		return NULL;
+	}
+
+	att_pdu_init(chan, buf, op);
+
+	return buf;
+}
+
+static int bt_att_chan_send(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	LOG_DBG("chan %p flags %lu code 0x%02x", chan, atomic_get(chan->flags),
+		((struct bt_att_hdr *)buf->data)->code);
+
+	if (IS_ENABLED(CONFIG_BT_EATT) &&
+	    !att_chan_matches_chan_opt(chan, att_get_tx_meta_data(buf)->chan_opt)) {
+		return -EINVAL;
+	}
+
+	return chan_send(chan, buf);
+}
+
+static void att_send_process(struct bt_att *att)
+{
+	struct bt_att_chan *chan, *tmp, *prev = NULL;
+	int err = 0;
+
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		if (err == -ENOENT && prev &&
+		    (bt_att_is_enhanced(chan) == bt_att_is_enhanced(prev)) &&
+		    (chan->chan.tx.mtu <= prev->chan.tx.mtu)) {
+			/* If there was nothing to send for the previous channel and the current
+			 * channel has the same "enhancedness" and no larger MTU, there will be
+			 * nothing to send for this channel either.
+			 */
+			continue;
+		}
+
+		err = process_queue(chan, &att->tx_queue);
+		if (!err) {
+			/* Success */
+			return;
+		}
+
+		prev = chan;
+	}
+}
+
+static void bt_att_chan_send_rsp(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	int err;
+
+	err = chan_send(chan, buf);
+	if (err) {
+		/* Responses need to be sent back using the same channel */
+		k_fifo_put(&chan->tx_queue, net_buf_take(&buf));
+	}
+}
+
+static void send_err_rsp(struct bt_att_chan *chan, uint8_t req, uint16_t handle,
+			 uint8_t err)
 {
 	struct bt_att_error_rsp *rsp;
 	struct net_buf *buf;
@@ -196,8 +997,9 @@ static void send_err_rsp(struct bt_conn *conn, u8_t req, u16_t handle,
 		return;
 	}
 
-	buf = bt_att_create_pdu(conn, BT_ATT_OP_ERROR_RSP, sizeof(*rsp));
+	buf = bt_att_chan_create_pdu(chan, BT_ATT_OP_ERROR_RSP, sizeof(*rsp));
 	if (!buf) {
+		LOG_ERR("Unable to create err rsp PDU");
 		return;
 	}
 
@@ -206,179 +1008,186 @@ static void send_err_rsp(struct bt_conn *conn, u8_t req, u16_t handle,
 	rsp->handle = sys_cpu_to_le16(handle);
 	rsp->error = err;
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, buf);
 }
 
-static u8_t att_mtu_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_mtu_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct bt_att_exchange_mtu_req *req;
 	struct bt_att_exchange_mtu_rsp *rsp;
 	struct net_buf *pdu;
-	u16_t mtu_client, mtu_server;
+	uint16_t mtu_client, mtu_server;
+
+	/* Exchange MTU sub-procedure shall only be supported on the
+	 * LE Fixed Channel Unenhanced ATT bearer.
+	 */
+	if (bt_att_is_enhanced(chan)) {
+		return BT_ATT_ERR_NOT_SUPPORTED;
+	}
 
 	req = (void *)buf->data;
 
 	mtu_client = sys_le16_to_cpu(req->mtu);
 
-	BT_DBG("Client MTU %u", mtu_client);
+	LOG_DBG("Client MTU %u", mtu_client);
 
 	/* Check if MTU is valid */
 	if (mtu_client < BT_ATT_DEFAULT_LE_MTU) {
 		return BT_ATT_ERR_INVALID_PDU;
 	}
 
-	pdu = bt_att_create_pdu(conn, BT_ATT_OP_MTU_RSP, sizeof(*rsp));
+	pdu = att_create_rsp_pdu(chan, BT_ATT_OP_MTU_RSP);
 	if (!pdu) {
 		return BT_ATT_ERR_UNLIKELY;
 	}
 
-	mtu_server = BT_ATT_MTU;
+	mtu_server = BT_LOCAL_ATT_MTU_UATT;
 
-	BT_DBG("Server MTU %u", mtu_server);
+	LOG_DBG("Server MTU %u", mtu_server);
 
 	rsp = net_buf_add(pdu, sizeof(*rsp));
 	rsp->mtu = sys_cpu_to_le16(mtu_server);
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, pdu, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, pdu);
 
-	/* BLUETOOTH SPECIFICATION Version 4.2 [Vol 3, Part F] page 484:
-	 *
-	 * A device's Exchange MTU Request shall contain the same MTU as the
-	 * device's Exchange MTU Response (i.e. the MTU shall be symmetric).
+	/* The ATT_EXCHANGE_MTU_REQ/RSP is just an alternative way of
+	 * communicating the L2CAP MTU.
 	 */
-	att->chan.rx.mtu = MIN(mtu_client, mtu_server);
-	att->chan.tx.mtu = att->chan.rx.mtu;
+	att_chan_set_rx_mtu(chan, mtu_server);
+	att_chan_set_tx_mtu(chan, mtu_client);
 
-	BT_DBG("Negotiated MTU %u", att->chan.rx.mtu);
-	return 0;
-}
+	LOG_DBG("Negotiated MTU %u", bt_att_mtu(chan));
 
-static inline bool att_is_connected(struct bt_att *att)
-{
-	return (att->chan.chan.conn->state != BT_CONN_CONNECTED ||
-		!atomic_test_bit(att->flags, ATT_DISCONNECTED));
-}
+#if defined(CONFIG_BT_GATT_CLIENT)
+	/* Mark the MTU Exchange as complete.
+	 * This will skip sending ATT Exchange MTU from our side.
+	 *
+	 * Core 5.3 | Vol 3, Part F 3.4.2.2:
+	 * If MTU is exchanged in one direction, that is sufficient for both directions.
+	 */
+	atomic_set_bit(chan->att->conn->flags, BT_CONN_ATT_MTU_EXCHANGED);
+#endif /* CONFIG_BT_GATT_CLIENT */
 
-static int att_send_req(struct bt_att *att, struct bt_att_req *req)
-{
-	__ASSERT_NO_MSG(req);
-	__ASSERT_NO_MSG(req->func);
-	__ASSERT_NO_MSG(!att->req);
-
-	BT_DBG("req %p", req);
-
-	att->req = req;
-
-	k_sem_take(&att->tx_sem, K_FOREVER);
-	if (!att_is_connected(att)) {
-		BT_WARN("Disconnected");
-		k_sem_give(&att->tx_sem);
-		return -ENOTCONN;
-	}
-
-	/* Save request state so it can be resent */
-	net_buf_simple_save(&req->buf->b, &req->state);
-
-	/* Keep a reference for resending in case of an error */
-	bt_l2cap_send_cb(att->chan.chan.conn, BT_L2CAP_CID_ATT,
-			 net_buf_ref(req->buf), att_cb(req->buf));
+	att_chan_mtu_updated(chan);
 
 	return 0;
 }
 
-static void att_process(struct bt_att *att)
+static void att_req_send_process(struct bt_att *att)
 {
-	sys_snode_t *node;
+	struct bt_att_req *req = NULL;
+	struct bt_att_chan *chan, *tmp, *prev = NULL;
 
-	BT_DBG("");
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		/* If there is an ongoing transaction, do not use the channel */
+		if (chan->req) {
+			continue;
+		}
 
-	/* Pull next request from the list */
-	node = sys_slist_get(&att->reqs);
-	if (!node) {
-		return;
+		if (!req && prev && (bt_att_is_enhanced(chan) == bt_att_is_enhanced(prev)) &&
+		    (bt_att_mtu(chan) <= bt_att_mtu(prev))) {
+			/* If there was nothing to send for the previous channel and the current
+			 * channel has the same "enhancedness" and no larger ATT_MTU, there will
+			 * be nothing to send for this channel either.
+			 */
+			continue;
+		}
+
+		prev = chan;
+
+		/* Pull next request from the list */
+		req = get_first_req_matching_chan(&att->reqs, chan);
+		if (!req) {
+			continue;
+		}
+
+		if (bt_att_chan_req_send(chan, req) == 0) {
+			return;
+		}
+
+		/* Prepend back to the list as it could not be sent */
+		sys_slist_prepend(&att->reqs, &req->node);
 	}
-
-	att_send_req(att, ATT_REQ(node));
 }
 
-static u8_t att_handle_rsp(struct bt_att *att, void *pdu, u16_t len, u8_t err)
+static uint8_t att_handle_rsp(struct bt_att_chan *chan, void *pdu, uint16_t len,
+			      int err)
 {
-	bt_att_func_t func;
+	bt_att_func_t func = NULL;
+	void *params;
 
-	BT_DBG("err %u len %u: %s", err, len, bt_hex(pdu, len));
+	LOG_DBG("chan %p err %d len %u: %s", chan, err, len, bt_hex(pdu, len));
 
 	/* Cancel timeout if ongoing */
-	k_delayed_work_cancel(&att->timeout_work);
+	k_work_cancel_delayable(&chan->timeout_work);
 
-	if (!att->req) {
-		BT_WARN("No pending ATT request");
+	if (!chan->req) {
+		LOG_WRN("No pending ATT request");
+		att_disconnect(chan);
+		return 0; /* Returning a non-0 value would attempt to send an error response */
+	}
+
+	/* Check if request has been cancelled */
+	if (chan->req == &cancel) {
+		chan->req = NULL;
 		goto process;
 	}
 
-	/* Release original buffer */
-	if (att->req->buf) {
-		net_buf_unref(att->req->buf);
-		att->req->buf = NULL;
-	}
-
 	/* Reset func so it can be reused by the callback */
-	func = att->req->func;
-	att->req->func = NULL;
+	func = chan->req->func;
+	chan->req->func = NULL;
+	params = chan->req->user_data;
 
-	func(att->chan.chan.conn, err, pdu, len, att->req);
-
-	/* Don't destroy if callback had reused the request */
-	if (!att->req->func) {
-		att_req_destroy(att->req);
-	}
-
-	att->req = NULL;
+	/* free allocated request so its memory can be reused */
+	bt_att_req_free(chan->req);
+	chan->req = NULL;
 
 process:
 	/* Process pending requests */
-	att_process(att);
+	att_req_send_process(chan->att);
+	if (func) {
+		func(chan->att->conn, err, pdu, len, params);
+	}
 
 	return 0;
 }
 
 #if defined(CONFIG_BT_GATT_CLIENT)
-static u8_t att_mtu_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_mtu_rsp(struct bt_att_chan *chan, struct net_buf *buf)
 {
 	struct bt_att_exchange_mtu_rsp *rsp;
-	u16_t mtu;
-
-	if (!att) {
-		return 0;
-	}
+	uint16_t mtu;
 
 	rsp = (void *)buf->data;
 
 	mtu = sys_le16_to_cpu(rsp->mtu);
 
-	BT_DBG("Server MTU %u", mtu);
+	LOG_DBG("Server MTU %u", mtu);
 
 	/* Check if MTU is valid */
 	if (mtu < BT_ATT_DEFAULT_LE_MTU) {
-		return att_handle_rsp(att, NULL, 0, BT_ATT_ERR_INVALID_PDU);
+		return att_handle_rsp(chan, NULL, 0, BT_ATT_ERR_INVALID_PDU);
 	}
 
-	att->chan.rx.mtu = MIN(mtu, BT_ATT_MTU);
-
-	/* BLUETOOTH SPECIFICATION Version 4.2 [Vol 3, Part F] page 484:
-	 *
-	 * A device's Exchange MTU Request shall contain the same MTU as the
-	 * device's Exchange MTU Response (i.e. the MTU shall be symmetric).
+	/* The following must equal the value we sent in the req. We assume this
+	 * is a rsp to `gatt_exchange_mtu_encode`.
 	 */
-	att->chan.tx.mtu = att->chan.rx.mtu;
+	att_chan_set_rx_mtu(chan, BT_LOCAL_ATT_MTU_UATT);
+	/* The ATT_EXCHANGE_MTU_REQ/RSP is just an alternative way of
+	 * communicating the L2CAP MTU.
+	 */
 
-	BT_DBG("Negotiated MTU %u", att->chan.rx.mtu);
+	att_chan_set_tx_mtu(chan, mtu);
 
-	return att_handle_rsp(att, rsp, buf->len, 0);
+	LOG_DBG("Negotiated MTU %u", bt_att_mtu(chan));
+
+	att_chan_mtu_updated(chan);
+
+	return att_handle_rsp(chan, rsp, buf->len, 0);
 }
 #endif /* CONFIG_BT_GATT_CLIENT */
 
-static bool range_is_valid(u16_t start, u16_t end, u16_t *err)
+static bool range_is_valid(uint16_t start, uint16_t end, uint16_t *err)
 {
 	/* Handle 0 is invalid */
 	if (!start || !end) {
@@ -400,7 +1209,7 @@ static bool range_is_valid(u16_t start, u16_t end, u16_t *err)
 }
 
 struct find_info_data {
-	struct bt_att *att;
+	struct bt_att_chan *chan;
 	struct net_buf *buf;
 	struct bt_att_find_info_rsp *rsp;
 	union {
@@ -409,12 +1218,13 @@ struct find_info_data {
 	};
 };
 
-static u8_t find_info_cb(const struct bt_gatt_attr *attr, void *user_data)
+static uint8_t find_info_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			    void *user_data)
 {
 	struct find_info_data *data = user_data;
-	struct bt_att *att = data->att;
+	struct bt_att_chan *chan = data->chan;
 
-	BT_DBG("handle 0x%04x", attr->handle);
+	LOG_DBG("handle 0x%04x", handle);
 
 	/* Initialize rsp at first entry */
 	if (!data->rsp) {
@@ -429,12 +1239,12 @@ static u8_t find_info_cb(const struct bt_gatt_attr *attr, void *user_data)
 			return BT_GATT_ITER_STOP;
 		}
 
-		/* Fast foward to next item position */
+		/* Fast forward to next item position */
 		data->info16 = net_buf_add(data->buf, sizeof(*data->info16));
-		data->info16->handle = sys_cpu_to_le16(attr->handle);
+		data->info16->handle = sys_cpu_to_le16(handle);
 		data->info16->uuid = sys_cpu_to_le16(BT_UUID_16(attr->uuid)->val);
 
-		if (att->chan.tx.mtu - data->buf->len >
+		if (bt_att_mtu(chan) - data->buf->len >
 		    sizeof(*data->info16)) {
 			return BT_GATT_ITER_CONTINUE;
 		}
@@ -445,13 +1255,13 @@ static u8_t find_info_cb(const struct bt_gatt_attr *attr, void *user_data)
 			return BT_GATT_ITER_STOP;
 		}
 
-		/* Fast foward to next item position */
+		/* Fast forward to next item position */
 		data->info128 = net_buf_add(data->buf, sizeof(*data->info128));
-		data->info128->handle = sys_cpu_to_le16(attr->handle);
+		data->info128->handle = sys_cpu_to_le16(handle);
 		memcpy(data->info128->uuid, BT_UUID_128(attr->uuid)->val,
 		       sizeof(data->info128->uuid));
 
-		if (att->chan.tx.mtu - data->buf->len >
+		if (bt_att_mtu(chan) - data->buf->len >
 		    sizeof(*data->info128)) {
 			return BT_GATT_ITER_CONTINUE;
 		}
@@ -460,95 +1270,110 @@ static u8_t find_info_cb(const struct bt_gatt_attr *attr, void *user_data)
 	return BT_GATT_ITER_STOP;
 }
 
-static u8_t att_find_info_rsp(struct bt_att *att, u16_t start_handle,
-			      u16_t end_handle)
+static uint8_t att_find_info_rsp(struct bt_att_chan *chan, uint16_t start_handle,
+			      uint16_t end_handle)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct find_info_data data;
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.buf = bt_att_create_pdu(conn, BT_ATT_OP_FIND_INFO_RSP, 0);
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_FIND_INFO_RSP);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	data.att = att;
+	data.chan = chan;
 	bt_gatt_foreach_attr(start_handle, end_handle, find_info_cb, &data);
 
 	if (!data.rsp) {
 		net_buf_unref(data.buf);
 		/* Respond since handle is set */
-		send_err_rsp(conn, BT_ATT_OP_FIND_INFO_REQ, start_handle,
+		send_err_rsp(chan, BT_ATT_OP_FIND_INFO_REQ, start_handle,
 			     BT_ATT_ERR_ATTRIBUTE_NOT_FOUND);
 		return 0;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
 
-static u8_t att_find_info_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_find_info_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct bt_att_find_info_req *req;
-	u16_t start_handle, end_handle, err_handle;
+	uint16_t start_handle, end_handle, err_handle;
 
 	req = (void *)buf->data;
 
 	start_handle = sys_le16_to_cpu(req->start_handle);
 	end_handle = sys_le16_to_cpu(req->end_handle);
 
-	BT_DBG("start_handle 0x%04x end_handle 0x%04x", start_handle,
-	       end_handle);
+	LOG_DBG("start_handle 0x%04x end_handle 0x%04x", start_handle, end_handle);
 
 	if (!range_is_valid(start_handle, end_handle, &err_handle)) {
-		send_err_rsp(conn, BT_ATT_OP_FIND_INFO_REQ, err_handle,
+		send_err_rsp(chan, BT_ATT_OP_FIND_INFO_REQ, err_handle,
 			     BT_ATT_ERR_INVALID_HANDLE);
 		return 0;
 	}
 
-	return att_find_info_rsp(att, start_handle, end_handle);
+	return att_find_info_rsp(chan, start_handle, end_handle);
 }
 
 struct find_type_data {
-	struct bt_att *att;
+	struct bt_att_chan *chan;
 	struct net_buf *buf;
 	struct bt_att_handle_group *group;
 	const void *value;
-	u8_t value_len;
-	u8_t err;
+	uint8_t value_len;
+	uint8_t err;
 };
 
-static u8_t find_type_cb(const struct bt_gatt_attr *attr, void *user_data)
+static uint8_t find_type_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			    void *user_data)
 {
 	struct find_type_data *data = user_data;
-	struct bt_att *att = data->att;
-	struct bt_conn *conn = att->chan.chan.conn;
+	struct bt_att_chan *chan = data->chan;
+	struct bt_conn *conn = att_chan_get_conn(chan);
 	int read;
-	u8_t uuid[16];
+	uint8_t uuid[16];
+	struct net_buf *frag;
+	size_t len;
 
 	/* Skip secondary services */
 	if (!bt_uuid_cmp(attr->uuid, BT_UUID_GATT_SECONDARY)) {
-		data->group = NULL;
-		return BT_GATT_ITER_CONTINUE;
+		goto skip;
 	}
 
 	/* Update group end_handle if not a primary service */
 	if (bt_uuid_cmp(attr->uuid, BT_UUID_GATT_PRIMARY)) {
 		if (data->group &&
-		    attr->handle > sys_le16_to_cpu(data->group->end_handle)) {
-			data->group->end_handle = sys_cpu_to_le16(attr->handle);
+		    handle > sys_le16_to_cpu(data->group->end_handle)) {
+			data->group->end_handle = sys_cpu_to_le16(handle);
 		}
 		return BT_GATT_ITER_CONTINUE;
 	}
 
-	BT_DBG("handle 0x%04x", attr->handle);
+	LOG_DBG("handle 0x%04x", handle);
 
 	/* stop if there is no space left */
-	if (att->chan.tx.mtu - data->buf->len < sizeof(*data->group)) {
+	if (bt_att_mtu(chan) - net_buf_frags_len(data->buf) <
+	    sizeof(*data->group)) {
 		return BT_GATT_ITER_STOP;
+	}
+
+	frag = net_buf_frag_last(data->buf);
+
+	len = MIN(bt_att_mtu(chan) - net_buf_frags_len(data->buf),
+		  net_buf_tailroom(frag));
+	if (!len) {
+		frag = net_buf_alloc(net_buf_pool_get(data->buf->pool_id),
+				     K_NO_WAIT);
+		/* If not buffer can be allocated immediately stop */
+		if (!frag) {
+			return BT_GATT_ITER_STOP;
+		}
+
+		net_buf_frag_add(data->buf, frag);
 	}
 
 	/* Read attribute value and store in the buffer */
@@ -558,43 +1383,60 @@ static u8_t find_type_cb(const struct bt_gatt_attr *attr, void *user_data)
 		 * Since we don't know if it is the service with requested UUID,
 		 * we cannot respond with an error to this request.
 		 */
-		data->group = NULL;
-		return BT_GATT_ITER_CONTINUE;
+		goto skip;
 	}
 
 	/* Check if data matches */
-	if (read != data->value_len || memcmp(data->value, uuid, read)) {
-		data->group = NULL;
-		return BT_GATT_ITER_CONTINUE;
+	if (read != data->value_len) {
+		/* Use bt_uuid_cmp() to compare UUIDs of different form. */
+		struct bt_uuid_128 ref_uuid;
+		struct bt_uuid_128 recvd_uuid;
+
+		if (!bt_uuid_create(&recvd_uuid.uuid, data->value, data->value_len)) {
+			LOG_WRN("Unable to create UUID: size %u", data->value_len);
+			goto skip;
+		}
+		if (!bt_uuid_create(&ref_uuid.uuid, uuid, read)) {
+			LOG_WRN("Unable to create UUID: size %d", read);
+			goto skip;
+		}
+		if (bt_uuid_cmp(&recvd_uuid.uuid, &ref_uuid.uuid)) {
+			goto skip;
+		}
+	} else if (memcmp(data->value, uuid, read)) {
+		goto skip;
 	}
 
 	/* If service has been found, error should be cleared */
 	data->err = 0x00;
 
-	/* Fast foward to next item position */
-	data->group = net_buf_add(data->buf, sizeof(*data->group));
-	data->group->start_handle = sys_cpu_to_le16(attr->handle);
-	data->group->end_handle = sys_cpu_to_le16(attr->handle);
+	/* Fast forward to next item position */
+	data->group = net_buf_add(frag, sizeof(*data->group));
+	data->group->start_handle = sys_cpu_to_le16(handle);
+	data->group->end_handle = sys_cpu_to_le16(handle);
 
 	/* continue to find the end_handle */
 	return BT_GATT_ITER_CONTINUE;
+
+skip:
+	data->group = NULL;
+	return BT_GATT_ITER_CONTINUE;
 }
 
-static u8_t att_find_type_rsp(struct bt_att *att, u16_t start_handle,
-			      u16_t end_handle, const void *value,
-			      u8_t value_len)
+static uint8_t att_find_type_rsp(struct bt_att_chan *chan, uint16_t start_handle,
+			      uint16_t end_handle, const void *value,
+			      uint8_t value_len)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct find_type_data data;
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.buf = bt_att_create_pdu(conn, BT_ATT_OP_FIND_TYPE_RSP, 0);
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_FIND_TYPE_RSP);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	data.att = att;
+	data.chan = chan;
 	data.group = NULL;
 	data.value = value;
 	data.value_len = value_len;
@@ -608,22 +1450,21 @@ static u8_t att_find_type_rsp(struct bt_att *att, u16_t start_handle,
 	if (data.err) {
 		net_buf_unref(data.buf);
 		/* Respond since handle is set */
-		send_err_rsp(conn, BT_ATT_OP_FIND_TYPE_REQ, start_handle,
+		send_err_rsp(chan, BT_ATT_OP_FIND_TYPE_REQ, start_handle,
 			     data.err);
 		return 0;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
 
-static u8_t att_find_type_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_find_type_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct bt_att_find_type_req *req;
-	u16_t start_handle, end_handle, err_handle, type;
-	u8_t *value;
+	uint16_t start_handle, end_handle, err_handle, type;
+	uint8_t *value;
 
 	req = net_buf_pull_mem(buf, sizeof(*req));
 
@@ -632,11 +1473,10 @@ static u8_t att_find_type_req(struct bt_att *att, struct net_buf *buf)
 	type = sys_le16_to_cpu(req->type);
 	value = buf->data;
 
-	BT_DBG("start_handle 0x%04x end_handle 0x%04x type %u", start_handle,
-	       end_handle, type);
+	LOG_DBG("start_handle 0x%04x end_handle 0x%04x type %u", start_handle, end_handle, type);
 
 	if (!range_is_valid(start_handle, end_handle, &err_handle)) {
-		send_err_rsp(conn, BT_ATT_OP_FIND_TYPE_REQ, err_handle,
+		send_err_rsp(chan, BT_ATT_OP_FIND_TYPE_REQ, err_handle,
 			     BT_ATT_ERR_INVALID_HANDLE);
 		return 0;
 	}
@@ -647,71 +1487,18 @@ static u8_t att_find_type_req(struct bt_att *att, struct net_buf *buf)
 	 * UUID for the specific primary service.
 	 */
 	if (bt_uuid_cmp(BT_UUID_DECLARE_16(type), BT_UUID_GATT_PRIMARY)) {
-		send_err_rsp(conn, BT_ATT_OP_FIND_TYPE_REQ, start_handle,
+		send_err_rsp(chan, BT_ATT_OP_FIND_TYPE_REQ, start_handle,
 			     BT_ATT_ERR_ATTRIBUTE_NOT_FOUND);
 		return 0;
 	}
 
-	return att_find_type_rsp(att, start_handle, end_handle, value,
+	return att_find_type_rsp(chan, start_handle, end_handle, value,
 				 buf->len);
 }
 
-static bool uuid_create(struct bt_uuid *uuid, struct net_buf *buf)
+static uint8_t err_to_att(int err)
 {
-	switch (buf->len) {
-	case 2:
-		uuid->type = BT_UUID_TYPE_16;
-		BT_UUID_16(uuid)->val = net_buf_pull_le16(buf);
-		return true;
-	case 16:
-		uuid->type = BT_UUID_TYPE_128;
-		memcpy(BT_UUID_128(uuid)->val, buf->data, buf->len);
-		return true;
-	}
-
-	return false;
-}
-
-static u8_t check_perm(struct bt_conn *conn, const struct bt_gatt_attr *attr,
-		       u8_t mask)
-{
-	if ((mask & BT_GATT_PERM_READ) &&
-	    (!(attr->perm & BT_GATT_PERM_READ_MASK) || !attr->read)) {
-		return BT_ATT_ERR_READ_NOT_PERMITTED;
-	}
-
-	if ((mask & BT_GATT_PERM_WRITE) &&
-	    (!(attr->perm & BT_GATT_PERM_WRITE_MASK) || !attr->write)) {
-		return BT_ATT_ERR_WRITE_NOT_PERMITTED;
-	}
-
-	mask &= attr->perm;
-	if (mask & BT_GATT_PERM_AUTHEN_MASK) {
-#if defined(CONFIG_BT_SMP)
-		if (conn->sec_level < BT_SECURITY_HIGH) {
-			return BT_ATT_ERR_AUTHENTICATION;
-		}
-#else
-		return BT_ATT_ERR_AUTHENTICATION;
-#endif /* CONFIG_BT_SMP */
-	}
-
-	if ((mask & BT_GATT_PERM_ENCRYPT_MASK)) {
-#if defined(CONFIG_BT_SMP)
-		if (!conn->encrypt) {
-			return BT_ATT_ERR_INSUFFICIENT_ENCRYPTION;
-		}
-#else
-		return BT_ATT_ERR_INSUFFICIENT_ENCRYPTION;
-#endif /* CONFIG_BT_SMP */
-	}
-
-	return 0;
-}
-
-static u8_t err_to_att(int err)
-{
-	BT_DBG("%d", err);
+	LOG_DBG("%d", err);
 
 	if (err < 0 && err >= -0xff) {
 		return -err;
@@ -721,27 +1508,107 @@ static u8_t err_to_att(int err)
 }
 
 struct read_type_data {
-	struct bt_att *att;
+	struct bt_att_chan *chan;
 	struct bt_uuid *uuid;
 	struct net_buf *buf;
 	struct bt_att_read_type_rsp *rsp;
 	struct bt_att_data *item;
-	u8_t err;
+	uint8_t err;
 };
 
-static u8_t read_type_cb(const struct bt_gatt_attr *attr, void *user_data)
+typedef bool (*attr_read_cb)(struct net_buf *buf, ssize_t read,
+			     void *user_data);
+
+static bool attr_read_type_cb(struct net_buf *frag, ssize_t read,
+			      void *user_data)
 {
 	struct read_type_data *data = user_data;
-	struct bt_att *att = data->att;
-	struct bt_conn *conn = att->chan.chan.conn;
-	int read;
+
+	if (!data->rsp->len) {
+		/* Set len to be the first item found */
+		data->rsp->len = read + sizeof(*data->item);
+	} else if (data->rsp->len != read + sizeof(*data->item)) {
+		/* All items should have the same size */
+		frag->len -= sizeof(*data->item);
+		data->item = NULL;
+		return false;
+	}
+
+	return true;
+}
+
+static ssize_t att_chan_read(struct bt_att_chan *chan,
+			     const struct bt_gatt_attr *attr,
+			     struct net_buf *buf, uint16_t offset,
+			     attr_read_cb cb, void *user_data)
+{
+	struct bt_conn *conn = att_chan_get_conn(chan);
+	ssize_t read;
+	struct net_buf *frag;
+	size_t len, total = 0;
+
+	if (bt_att_mtu(chan) <= net_buf_frags_len(buf)) {
+		return 0;
+	}
+
+	frag = net_buf_frag_last(buf);
+
+	/* Create necessary fragments if MTU is bigger than what a buffer can
+	 * hold.
+	 */
+	do {
+		len = MIN(bt_att_mtu(chan) - net_buf_frags_len(buf),
+			  net_buf_tailroom(frag));
+		if (!len) {
+			frag = net_buf_alloc(net_buf_pool_get(buf->pool_id),
+					     K_NO_WAIT);
+			/* If not buffer can be allocated immediately return */
+			if (!frag) {
+				return total;
+			}
+
+			net_buf_frag_add(buf, frag);
+
+			len = MIN(bt_att_mtu(chan) - net_buf_frags_len(buf),
+				  net_buf_tailroom(frag));
+		}
+
+		read = attr->read(conn, attr, frag->data + frag->len, len,
+				  offset);
+		if (read < 0) {
+			if (total) {
+				return total;
+			}
+
+			return read;
+		}
+
+		if (cb && !cb(frag, read, user_data)) {
+			break;
+		}
+
+		net_buf_add(frag, read);
+		total += read;
+		offset += read;
+	} while (bt_att_mtu(chan) > net_buf_frags_len(buf) && read == len);
+
+	return total;
+}
+
+static uint8_t read_type_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			    void *user_data)
+{
+	struct read_type_data *data = user_data;
+	struct bt_att_chan *chan = data->chan;
+	struct bt_conn *conn = att_chan_get_conn(chan);
+	ssize_t read;
 
 	/* Skip if doesn't match */
 	if (bt_uuid_cmp(attr->uuid, data->uuid)) {
 		return BT_GATT_ITER_CONTINUE;
 	}
 
-	BT_DBG("handle 0x%04x", attr->handle);
+	LOG_DBG("handle 0x%04x", handle);
 
 	/*
 	 * If an attribute in the set of requested attributes would cause an
@@ -753,11 +1620,17 @@ static u8_t read_type_cb(const struct bt_gatt_attr *attr, void *user_data)
 	 * cause an Error Response then no other attributes in the requested
 	 * attributes can be considered.
 	 */
-	data->err = check_perm(conn, attr, BT_GATT_PERM_READ_MASK);
+	data->err = bt_gatt_check_perm(conn, attr, BT_GATT_PERM_READ_MASK);
 	if (data->err) {
 		if (data->rsp->len) {
 			data->err = 0x00;
 		}
+		return BT_GATT_ITER_STOP;
+	}
+
+	/* Check the attribute authorization logic */
+	if (!bt_gatt_attr_read_authorize(conn, attr)) {
+		data->err = BT_ATT_ERR_AUTHORIZATION;
 		return BT_GATT_ITER_STOP;
 	}
 
@@ -767,49 +1640,39 @@ static u8_t read_type_cb(const struct bt_gatt_attr *attr, void *user_data)
 	 */
 	data->err = 0x00;
 
-	/* Fast foward to next item position */
-	data->item = net_buf_add(data->buf, sizeof(*data->item));
-	data->item->handle = sys_cpu_to_le16(attr->handle);
+	/* Fast forward to next item position */
+	data->item = net_buf_add(net_buf_frag_last(data->buf),
+				 sizeof(*data->item));
+	data->item->handle = sys_cpu_to_le16(handle);
 
-	/* Read attribute value and store in the buffer */
-	read = attr->read(conn, attr, data->buf->data + data->buf->len,
-			  att->chan.tx.mtu - data->buf->len, 0);
+	read = att_chan_read(chan, attr, data->buf, 0, attr_read_type_cb, data);
 	if (read < 0) {
 		data->err = err_to_att(read);
 		return BT_GATT_ITER_STOP;
 	}
 
-	if (!data->rsp->len) {
-		/* Set len to be the first item found */
-		data->rsp->len = read + sizeof(*data->item);
-	} else if (data->rsp->len != read + sizeof(*data->item)) {
-		/* All items should have the same size */
-		data->buf->len -= sizeof(*data->item);
+	if (!data->item) {
 		return BT_GATT_ITER_STOP;
 	}
 
-	net_buf_add(data->buf, read);
-
-	/* return true only if there are still space for more items */
-	return att->chan.tx.mtu - data->buf->len > data->rsp->len ?
-	       BT_GATT_ITER_CONTINUE : BT_GATT_ITER_STOP;
+	/* continue only if there are still space for more items */
+	return bt_att_mtu(chan) - net_buf_frags_len(data->buf) >
+	       data->rsp->len ? BT_GATT_ITER_CONTINUE : BT_GATT_ITER_STOP;
 }
 
-static u8_t att_read_type_rsp(struct bt_att *att, struct bt_uuid *uuid,
-			      u16_t start_handle, u16_t end_handle)
+static uint8_t att_read_type_rsp(struct bt_att_chan *chan, struct bt_uuid *uuid,
+			      uint16_t start_handle, uint16_t end_handle)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct read_type_data data;
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.buf = bt_att_create_pdu(conn, BT_ATT_OP_READ_TYPE_RSP,
-				     sizeof(*data.rsp));
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_READ_TYPE_RSP);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	data.att = att;
+	data.chan = chan;
 	data.uuid = uuid;
 	data.rsp = net_buf_add(data.buf, sizeof(*data.rsp));
 	data.rsp->len = 0U;
@@ -822,29 +1685,29 @@ static u8_t att_read_type_rsp(struct bt_att *att, struct bt_uuid *uuid,
 	if (data.err) {
 		net_buf_unref(data.buf);
 		/* Response here since handle is set */
-		send_err_rsp(conn, BT_ATT_OP_READ_TYPE_REQ, start_handle,
+		send_err_rsp(chan, BT_ATT_OP_READ_TYPE_REQ, start_handle,
 			     data.err);
 		return 0;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
 
-static u8_t att_read_type_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_read_type_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct bt_att_read_type_req *req;
-	u16_t start_handle, end_handle, err_handle;
+	uint16_t start_handle, end_handle, err_handle;
 	union {
 		struct bt_uuid uuid;
 		struct bt_uuid_16 u16;
 		struct bt_uuid_128 u128;
 	} u;
+	uint8_t uuid_len = buf->len - sizeof(*req);
 
 	/* Type can only be UUID16 or UUID128 */
-	if (buf->len != sizeof(*req) + 2 && buf->len != sizeof(*req) + 16) {
+	if (uuid_len != 2 && uuid_len != 16) {
 		return BT_ATT_ERR_INVALID_PDU;
 	}
 
@@ -852,41 +1715,62 @@ static u8_t att_read_type_req(struct bt_att *att, struct net_buf *buf)
 
 	start_handle = sys_le16_to_cpu(req->start_handle);
 	end_handle = sys_le16_to_cpu(req->end_handle);
-
-	if (!uuid_create(&u.uuid, buf)) {
+	if (!bt_uuid_create(&u.uuid, req->uuid, uuid_len)) {
 		return BT_ATT_ERR_UNLIKELY;
 	}
 
-	BT_DBG("start_handle 0x%04x end_handle 0x%04x type %s",
-	       start_handle, end_handle, bt_uuid_str(&u.uuid));
+	LOG_DBG("start_handle 0x%04x end_handle 0x%04x type %s", start_handle, end_handle,
+		bt_uuid_str(&u.uuid));
 
 	if (!range_is_valid(start_handle, end_handle, &err_handle)) {
-		send_err_rsp(conn, BT_ATT_OP_READ_TYPE_REQ, err_handle,
+		send_err_rsp(chan, BT_ATT_OP_READ_TYPE_REQ, err_handle,
 			     BT_ATT_ERR_INVALID_HANDLE);
 		return 0;
 	}
 
-	return att_read_type_rsp(att, &u.uuid, start_handle, end_handle);
+	/* If a client that has indicated support for robust caching (by setting the Robust
+	 * Caching bit in the Client Supported Features characteristic) is change-unaware
+	 * then the server shall send an ATT_ERROR_RSP PDU with the Error Code
+	 * parameter set to Database Out Of Sync (0x12) when either of the following happen:
+	 * • That client requests an operation at any Attribute Handle or list of Attribute
+	 *   Handles by sending an ATT request.
+	 * • That client sends an ATT_READ_BY_TYPE_REQ PDU with Attribute Type
+	 *   other than «Include» or «Characteristic» and an Attribute Handle range
+	 *   other than 0x0001 to 0xFFFF.
+	 * (Core Specification 5.4 Vol 3. Part G. 2.5.2.1 Robust Caching).
+	 */
+	if (!bt_gatt_change_aware(att_chan_get_conn(chan), true)) {
+		if (bt_uuid_cmp(&u.uuid, BT_UUID_GATT_INCLUDE) != 0 &&
+		    bt_uuid_cmp(&u.uuid, BT_UUID_GATT_CHRC) != 0 &&
+		    (start_handle != BT_ATT_FIRST_ATTRIBUTE_HANDLE ||
+		     end_handle != BT_ATT_LAST_ATTRIBUTE_HANDLE)) {
+			if (!atomic_test_and_set_bit(chan->flags, ATT_OUT_OF_SYNC_SENT)) {
+				return BT_ATT_ERR_DB_OUT_OF_SYNC;
+			} else {
+				return 0;
+			}
+		}
+	}
+
+	return att_read_type_rsp(chan, &u.uuid, start_handle, end_handle);
 }
 
 struct read_data {
-	struct bt_att *att;
-	u16_t offset;
+	struct bt_att_chan *chan;
+	uint16_t offset;
 	struct net_buf *buf;
-	struct bt_att_read_rsp *rsp;
-	u8_t err;
+	uint8_t err;
 };
 
-static u8_t read_cb(const struct bt_gatt_attr *attr, void *user_data)
+static uint8_t read_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+		       void *user_data)
 {
 	struct read_data *data = user_data;
-	struct bt_att *att = data->att;
-	struct bt_conn *conn = att->chan.chan.conn;
-	int read;
+	struct bt_att_chan *chan = data->chan;
+	struct bt_conn *conn = att_chan_get_conn(chan);
+	int ret;
 
-	BT_DBG("handle 0x%04x", attr->handle);
-
-	data->rsp = net_buf_add(data->buf, sizeof(*data->rsp));
+	LOG_DBG("handle 0x%04x", handle);
 
 	/*
 	 * If any attribute is founded in handle range it means that error
@@ -895,32 +1779,38 @@ static u8_t read_cb(const struct bt_gatt_attr *attr, void *user_data)
 	data->err = 0x00;
 
 	/* Check attribute permissions */
-	data->err = check_perm(conn, attr, BT_GATT_PERM_READ_MASK);
+	data->err = bt_gatt_check_perm(conn, attr, BT_GATT_PERM_READ_MASK);
 	if (data->err) {
 		return BT_GATT_ITER_STOP;
 	}
 
-	/* Read attribute value and store in the buffer */
-	read = attr->read(conn, attr, data->buf->data + data->buf->len,
-			  att->chan.tx.mtu - data->buf->len, data->offset);
-	if (read < 0) {
-		data->err = err_to_att(read);
+	/* Check the attribute authorization logic */
+	if (!bt_gatt_attr_read_authorize(conn, attr)) {
+		data->err = BT_ATT_ERR_AUTHORIZATION;
 		return BT_GATT_ITER_STOP;
 	}
 
-	net_buf_add(data->buf, read);
+	/* Read attribute value and store in the buffer */
+	ret = att_chan_read(chan, attr, data->buf, data->offset, NULL, NULL);
+	if (ret < 0) {
+		data->err = err_to_att(ret);
+		return BT_GATT_ITER_STOP;
+	}
 
 	return BT_GATT_ITER_CONTINUE;
 }
 
-static u8_t att_read_rsp(struct bt_att *att, u8_t op, u8_t rsp, u16_t handle,
-			 u16_t offset)
+static uint8_t att_read_rsp(struct bt_att_chan *chan, uint8_t op, uint8_t rsp,
+			 uint16_t handle, uint16_t offset)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct read_data data;
 
-	if (!bt_gatt_change_aware(conn, true)) {
-		return BT_ATT_ERR_DB_OUT_OF_SYNC;
+	if (!bt_gatt_change_aware(chan->att->conn, true)) {
+		if (!atomic_test_and_set_bit(chan->flags, ATT_OUT_OF_SYNC_SENT)) {
+			return BT_ATT_ERR_DB_OUT_OF_SYNC;
+		} else {
+			return 0;
+		}
 	}
 
 	if (!handle) {
@@ -929,12 +1819,12 @@ static u8_t att_read_rsp(struct bt_att *att, u8_t op, u8_t rsp, u16_t handle,
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.buf = bt_att_create_pdu(conn, rsp, 0);
+	data.buf = att_create_rsp_pdu(chan, rsp);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	data.att = att;
+	data.chan = chan;
 	data.offset = offset;
 
 	/* Pre-set error if no attr will be found in handle */
@@ -946,66 +1836,73 @@ static u8_t att_read_rsp(struct bt_att *att, u8_t op, u8_t rsp, u16_t handle,
 	if (data.err) {
 		net_buf_unref(data.buf);
 		/* Respond here since handle is set */
-		send_err_rsp(conn, op, handle, data.err);
+		send_err_rsp(chan, op, handle, data.err);
 		return 0;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
 
-static u8_t att_read_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_read_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
 	struct bt_att_read_req *req;
-	u16_t handle;
+	uint16_t handle;
 
 	req = (void *)buf->data;
 
 	handle = sys_le16_to_cpu(req->handle);
 
-	BT_DBG("handle 0x%04x", handle);
+	LOG_DBG("handle 0x%04x", handle);
 
-	return att_read_rsp(att, BT_ATT_OP_READ_REQ, BT_ATT_OP_READ_RSP,
+	return att_read_rsp(chan, BT_ATT_OP_READ_REQ, BT_ATT_OP_READ_RSP,
 			    handle, 0);
 }
 
-static u8_t att_read_blob_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_read_blob_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
 	struct bt_att_read_blob_req *req;
-	u16_t handle, offset;
+	uint16_t handle, offset;
 
 	req = (void *)buf->data;
 
 	handle = sys_le16_to_cpu(req->handle);
 	offset = sys_le16_to_cpu(req->offset);
 
-	BT_DBG("handle 0x%04x offset %u", handle, offset);
+	LOG_DBG("handle 0x%04x offset %u", handle, offset);
 
-	return att_read_rsp(att, BT_ATT_OP_READ_BLOB_REQ,
+	return att_read_rsp(chan, BT_ATT_OP_READ_BLOB_REQ,
 			    BT_ATT_OP_READ_BLOB_RSP, handle, offset);
 }
 
 #if defined(CONFIG_BT_GATT_READ_MULTIPLE)
-static u8_t att_read_mult_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_read_mult_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct read_data data;
-	u16_t handle;
+	uint16_t handle;
+
+	if (!bt_gatt_change_aware(chan->att->conn, true)) {
+		if (!atomic_test_and_set_bit(chan->flags, ATT_OUT_OF_SYNC_SENT)) {
+			return BT_ATT_ERR_DB_OUT_OF_SYNC;
+		} else {
+			return 0;
+		}
+	}
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.buf = bt_att_create_pdu(conn, BT_ATT_OP_READ_MULT_RSP, 0);
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_READ_MULT_RSP);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	data.att = att;
+	data.chan = chan;
 
-	while (buf->len >= sizeof(u16_t)) {
+	while (buf->len >= sizeof(uint16_t)) {
 		handle = net_buf_pull_le16(buf);
 
-		BT_DBG("handle 0x%04x ", handle);
+		LOG_DBG("handle 0x%04x ", handle);
 
 		/* An Error Response shall be sent by the server in response to
 		 * the Read Multiple Request [....] if a read operation is not
@@ -1022,39 +1919,157 @@ static u8_t att_read_mult_req(struct bt_att *att, struct net_buf *buf)
 		if (data.err) {
 			net_buf_unref(data.buf);
 			/* Respond here since handle is set */
-			send_err_rsp(conn, BT_ATT_OP_READ_MULT_REQ, handle,
+			send_err_rsp(chan, BT_ATT_OP_READ_MULT_REQ, handle,
 				     data.err);
 			return 0;
 		}
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
 #endif /* CONFIG_BT_GATT_READ_MULTIPLE */
 
+#if defined(CONFIG_BT_GATT_READ_MULT_VAR_LEN)
+static uint8_t read_vl_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			  void *user_data)
+{
+	struct read_data *data = user_data;
+	struct bt_att_chan *chan = data->chan;
+	struct bt_conn *conn = att_chan_get_conn(chan);
+	struct bt_att_read_mult_vl_rsp *rsp;
+	int read;
+
+	LOG_DBG("handle 0x%04x", handle);
+
+	/*
+	 * If any attribute is founded in handle range it means that error
+	 * should be changed from pre-set: invalid handle error to no error.
+	 */
+	data->err = 0x00;
+
+	/* Check attribute permissions */
+	data->err = bt_gatt_check_perm(conn, attr, BT_GATT_PERM_READ_MASK);
+	if (data->err) {
+		return BT_GATT_ITER_STOP;
+	}
+
+	/* Check the attribute authorization logic */
+	if (!bt_gatt_attr_read_authorize(conn, attr)) {
+		data->err = BT_ATT_ERR_AUTHORIZATION;
+		return BT_GATT_ITER_STOP;
+	}
+
+	/* The Length Value Tuple List may be truncated within the first two
+	 * octets of a tuple due to the size limits of the current ATT_MTU.
+	 */
+	if (bt_att_mtu(chan) - data->buf->len < 2) {
+		return BT_GATT_ITER_STOP;
+	}
+
+	rsp = net_buf_add(data->buf, sizeof(*rsp));
+
+	read = att_chan_read(chan, attr, data->buf, data->offset, NULL, NULL);
+	if (read < 0) {
+		data->err = err_to_att(read);
+		return BT_GATT_ITER_STOP;
+	}
+
+	rsp->len = read;
+
+	return BT_GATT_ITER_CONTINUE;
+}
+
+static uint8_t att_read_mult_vl_req(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	struct read_data data;
+	uint16_t handle;
+
+	if (!bt_gatt_change_aware(chan->att->conn, true)) {
+		if (!atomic_test_and_set_bit(chan->flags, ATT_OUT_OF_SYNC_SENT)) {
+			return BT_ATT_ERR_DB_OUT_OF_SYNC;
+		} else {
+			return 0;
+		}
+	}
+
+	(void)memset(&data, 0, sizeof(data));
+
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_READ_MULT_VL_RSP);
+	if (!data.buf) {
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
+	}
+
+	data.chan = chan;
+
+	while (buf->len >= sizeof(uint16_t)) {
+		handle = net_buf_pull_le16(buf);
+
+		LOG_DBG("handle 0x%04x ", handle);
+
+		/* If handle is not valid then return invalid handle error.
+		 * If handle is found error will be cleared by read_cb.
+		 */
+		data.err = BT_ATT_ERR_INVALID_HANDLE;
+
+		bt_gatt_foreach_attr(handle, handle, read_vl_cb, &data);
+
+		/* Stop reading in case of error */
+		if (data.err) {
+			net_buf_unref(data.buf);
+			/* Respond here since handle is set */
+			send_err_rsp(chan, BT_ATT_OP_READ_MULT_VL_REQ, handle,
+				     data.err);
+			return 0;
+		}
+	}
+
+	bt_att_chan_send_rsp(chan, data.buf);
+
+	return 0;
+}
+#endif /* CONFIG_BT_GATT_READ_MULT_VAR_LEN */
+
 struct read_group_data {
-	struct bt_att *att;
+	struct bt_att_chan *chan;
 	struct bt_uuid *uuid;
 	struct net_buf *buf;
 	struct bt_att_read_group_rsp *rsp;
 	struct bt_att_group_data *group;
 };
 
-static u8_t read_group_cb(const struct bt_gatt_attr *attr, void *user_data)
+static bool attr_read_group_cb(struct net_buf *frag, ssize_t read,
+			       void *user_data)
 {
 	struct read_group_data *data = user_data;
-	struct bt_att *att = data->att;
-	struct bt_conn *conn = att->chan.chan.conn;
+
+	if (!data->rsp->len) {
+		/* Set len to be the first group found */
+		data->rsp->len = read + sizeof(*data->group);
+	} else if (data->rsp->len != read + sizeof(*data->group)) {
+		/* All groups entries should have the same size */
+		data->buf->len -= sizeof(*data->group);
+		data->group = NULL;
+		return false;
+	}
+
+	return true;
+}
+
+static uint8_t read_group_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			     void *user_data)
+{
+	struct read_group_data *data = user_data;
+	struct bt_att_chan *chan = data->chan;
 	int read;
 
 	/* Update group end_handle if attribute is not a service */
 	if (bt_uuid_cmp(attr->uuid, BT_UUID_GATT_PRIMARY) &&
 	    bt_uuid_cmp(attr->uuid, BT_UUID_GATT_SECONDARY)) {
 		if (data->group &&
-		    attr->handle > sys_le16_to_cpu(data->group->end_handle)) {
-			data->group->end_handle = sys_cpu_to_le16(attr->handle);
+		    handle > sys_le16_to_cpu(data->group->end_handle)) {
+			data->group->end_handle = sys_cpu_to_le16(handle);
 		}
 		return BT_GATT_ITER_CONTINUE;
 	}
@@ -1065,59 +2080,50 @@ static u8_t read_group_cb(const struct bt_gatt_attr *attr, void *user_data)
 		return BT_GATT_ITER_CONTINUE;
 	}
 
-	BT_DBG("handle 0x%04x", attr->handle);
+	LOG_DBG("handle 0x%04x", handle);
 
 	/* Stop if there is no space left */
 	if (data->rsp->len &&
-	    att->chan.tx.mtu - data->buf->len < data->rsp->len) {
+	    bt_att_mtu(chan) - data->buf->len < data->rsp->len) {
 		return BT_GATT_ITER_STOP;
 	}
 
-	/* Fast foward to next group position */
+	/* Fast forward to next group position */
 	data->group = net_buf_add(data->buf, sizeof(*data->group));
 
 	/* Initialize group handle range */
-	data->group->start_handle = sys_cpu_to_le16(attr->handle);
-	data->group->end_handle = sys_cpu_to_le16(attr->handle);
+	data->group->start_handle = sys_cpu_to_le16(handle);
+	data->group->end_handle = sys_cpu_to_le16(handle);
 
 	/* Read attribute value and store in the buffer */
-	read = attr->read(conn, attr, data->buf->data + data->buf->len,
-			  att->chan.tx.mtu - data->buf->len, 0);
+	read = att_chan_read(chan, attr, data->buf, 0, attr_read_group_cb,
+			     data);
 	if (read < 0) {
 		/* TODO: Handle read errors */
 		return BT_GATT_ITER_STOP;
 	}
 
-	if (!data->rsp->len) {
-		/* Set len to be the first group found */
-		data->rsp->len = read + sizeof(*data->group);
-	} else if (data->rsp->len != read + sizeof(*data->group)) {
-		/* All groups entries should have the same size */
-		data->buf->len -= sizeof(*data->group);
-		return false;
+	if (!data->group) {
+		return BT_GATT_ITER_STOP;
 	}
 
-	net_buf_add(data->buf, read);
-
-	/* Continue to find the end handle */
+	/* continue only if there are still space for more items */
 	return BT_GATT_ITER_CONTINUE;
 }
 
-static u8_t att_read_group_rsp(struct bt_att *att, struct bt_uuid *uuid,
-			       u16_t start_handle, u16_t end_handle)
+static uint8_t att_read_group_rsp(struct bt_att_chan *chan, struct bt_uuid *uuid,
+			       uint16_t start_handle, uint16_t end_handle)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct read_group_data data;
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.buf = bt_att_create_pdu(conn, BT_ATT_OP_READ_GROUP_RSP,
-				     sizeof(*data.rsp));
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_READ_GROUP_RSP);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	data.att = att;
+	data.chan = chan;
 	data.uuid = uuid;
 	data.rsp = net_buf_add(data.buf, sizeof(*data.rsp));
 	data.rsp->len = 0U;
@@ -1128,29 +2134,29 @@ static u8_t att_read_group_rsp(struct bt_att *att, struct bt_uuid *uuid,
 	if (!data.rsp->len) {
 		net_buf_unref(data.buf);
 		/* Respond here since handle is set */
-		send_err_rsp(conn, BT_ATT_OP_READ_GROUP_REQ, start_handle,
+		send_err_rsp(chan, BT_ATT_OP_READ_GROUP_REQ, start_handle,
 			     BT_ATT_ERR_ATTRIBUTE_NOT_FOUND);
 		return 0;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
 
-static u8_t att_read_group_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_read_group_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct bt_att_read_group_req *req;
-	u16_t start_handle, end_handle, err_handle;
+	uint16_t start_handle, end_handle, err_handle;
 	union {
 		struct bt_uuid uuid;
 		struct bt_uuid_16 u16;
 		struct bt_uuid_128 u128;
 	} u;
+	uint8_t uuid_len = buf->len - sizeof(*req);
 
 	/* Type can only be UUID16 or UUID128 */
-	if (buf->len != sizeof(*req) + 2 && buf->len != sizeof(*req) + 16) {
+	if (uuid_len != 2 && uuid_len != 16) {
 		return BT_ATT_ERR_INVALID_PDU;
 	}
 
@@ -1159,15 +2165,15 @@ static u8_t att_read_group_req(struct bt_att *att, struct net_buf *buf)
 	start_handle = sys_le16_to_cpu(req->start_handle);
 	end_handle = sys_le16_to_cpu(req->end_handle);
 
-	if (!uuid_create(&u.uuid, buf)) {
+	if (!bt_uuid_create(&u.uuid, req->uuid, uuid_len)) {
 		return BT_ATT_ERR_UNLIKELY;
 	}
 
-	BT_DBG("start_handle 0x%04x end_handle 0x%04x type %s",
-	       start_handle, end_handle, bt_uuid_str(&u.uuid));
+	LOG_DBG("start_handle 0x%04x end_handle 0x%04x type %s", start_handle, end_handle,
+		bt_uuid_str(&u.uuid));
 
 	if (!range_is_valid(start_handle, end_handle, &err_handle)) {
-		send_err_rsp(conn, BT_ATT_OP_READ_GROUP_REQ, err_handle,
+		send_err_rsp(chan, BT_ATT_OP_READ_GROUP_REQ, err_handle,
 			     BT_ATT_ERR_INVALID_HANDLE);
 		return 0;
 	}
@@ -1181,41 +2187,52 @@ static u8_t att_read_group_req(struct bt_att *att, struct net_buf *buf)
 	 */
 	if (bt_uuid_cmp(&u.uuid, BT_UUID_GATT_PRIMARY) &&
 	    bt_uuid_cmp(&u.uuid, BT_UUID_GATT_SECONDARY)) {
-		send_err_rsp(conn, BT_ATT_OP_READ_GROUP_REQ, start_handle,
+		send_err_rsp(chan, BT_ATT_OP_READ_GROUP_REQ, start_handle,
 			     BT_ATT_ERR_UNSUPPORTED_GROUP_TYPE);
 		return 0;
 	}
 
-	return att_read_group_rsp(att, &u.uuid, start_handle, end_handle);
+	return att_read_group_rsp(chan, &u.uuid, start_handle, end_handle);
 }
 
 struct write_data {
 	struct bt_conn *conn;
-	struct net_buf *buf;
-	u8_t req;
+	uint8_t op;
 	const void *value;
-	u8_t len;
-	u16_t offset;
-	u8_t err;
+	uint16_t len;
+	uint16_t offset;
+	uint8_t err;
 };
 
-static u8_t write_cb(const struct bt_gatt_attr *attr, void *user_data)
+static uint8_t write_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			void *user_data)
 {
 	struct write_data *data = user_data;
 	int write;
-	u8_t flags = 0U;
+	uint8_t flags = 0U;
 
-	BT_DBG("handle 0x%04x offset %u", attr->handle, data->offset);
+	LOG_DBG("handle 0x%04x offset %u", handle, data->offset);
 
 	/* Check attribute permissions */
-	data->err = check_perm(data->conn, attr, BT_GATT_PERM_WRITE_MASK);
+	data->err = bt_gatt_check_perm(data->conn, attr,
+				       BT_GATT_PERM_WRITE_MASK);
 	if (data->err) {
 		return BT_GATT_ITER_STOP;
 	}
 
+	/* Check the attribute authorization logic */
+	if (!bt_gatt_attr_write_authorize(data->conn, attr)) {
+		data->err = BT_ATT_ERR_AUTHORIZATION;
+		return BT_GATT_ITER_STOP;
+	}
+
 	/* Set command flag if not a request */
-	if (!data->req) {
+	if (data->op == BT_ATT_OP_WRITE_CMD) {
 		flags |= BT_GATT_WRITE_FLAG_CMD;
+	} else if (data->op == BT_ATT_OP_EXEC_WRITE_REQ) {
+		flags |= BT_GATT_WRITE_FLAG_EXECUTE;
+	} else {
+		__ASSERT(data->op == BT_ATT_OP_WRITE_REQ, "Invalid data->op: %u", data->op);
 	}
 
 	/* Write attribute value */
@@ -1231,14 +2248,27 @@ static u8_t write_cb(const struct bt_gatt_attr *attr, void *user_data)
 	return BT_GATT_ITER_CONTINUE;
 }
 
-static u8_t att_write_rsp(struct bt_conn *conn, u8_t req, u8_t rsp,
-			  u16_t handle, u16_t offset, const void *value,
-			  u8_t len)
+static bool is_gatt_request(uint8_t op)
+{
+	switch (op) {
+	case BT_ATT_OP_WRITE_CMD:
+		return false;
+	default:
+		return true;
+	}
+}
+
+static uint8_t perform_write(struct bt_att_chan *chan, uint8_t op, uint16_t handle,
+			     uint16_t offset, const void *value, uint16_t len)
 {
 	struct write_data data;
 
-	if (!bt_gatt_change_aware(conn, req ? true : false)) {
-		return BT_ATT_ERR_DB_OUT_OF_SYNC;
+	if (!bt_gatt_change_aware(chan->att->conn, is_gatt_request(op))) {
+		if (!atomic_test_and_set_bit(chan->flags, ATT_OUT_OF_SYNC_SENT)) {
+			return BT_ATT_ERR_DB_OUT_OF_SYNC;
+		} else {
+			return 0;
+		}
 	}
 
 	if (!handle) {
@@ -1247,16 +2277,8 @@ static u8_t att_write_rsp(struct bt_conn *conn, u8_t req, u8_t rsp,
 
 	(void)memset(&data, 0, sizeof(data));
 
-	/* Only allocate buf if required to respond */
-	if (rsp) {
-		data.buf = bt_att_create_pdu(conn, rsp, 0);
-		if (!data.buf) {
-			return BT_ATT_ERR_UNLIKELY;
-		}
-	}
-
-	data.conn = conn;
-	data.req = req;
+	data.conn = chan->att->conn;
+	data.op = op;
 	data.offset = offset;
 	data.value = value;
 	data.len = len;
@@ -1264,58 +2286,77 @@ static u8_t att_write_rsp(struct bt_conn *conn, u8_t req, u8_t rsp,
 
 	bt_gatt_foreach_attr(handle, handle, write_cb, &data);
 
-	if (data.err) {
-		/* In case of error discard data and respond with an error */
-		if (rsp) {
-			net_buf_unref(data.buf);
-			/* Respond here since handle is set */
-			send_err_rsp(conn, req, handle, data.err);
-		}
-		return req == BT_ATT_OP_EXEC_WRITE_REQ ? data.err : 0;
-	}
+	return data.err;
+}
 
-	if (data.buf) {
-		bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf,
-				 att_rsp_sent);
+static uint8_t att_write_req(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	uint16_t handle;
+	uint8_t err;
+
+	handle = net_buf_pull_le16(buf);
+
+	LOG_DBG("handle 0x%04x", handle);
+
+	err = perform_write(chan, BT_ATT_OP_WRITE_REQ, handle, 0, buf->data, buf->len);
+	if (err == 0) {
+		buf = bt_att_chan_create_pdu(chan, BT_ATT_OP_WRITE_RSP, 0);
+		if (buf == NULL) {
+			LOG_ERR("Unable to create rsp PDU");
+			return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
+		}
+		bt_att_chan_send_rsp(chan, buf);
+	} else {
+		send_err_rsp(chan, BT_ATT_OP_WRITE_REQ, handle, err);
 	}
 
 	return 0;
 }
 
-static u8_t att_write_req(struct bt_att *att, struct net_buf *buf)
-{
-	struct bt_conn *conn = att->chan.chan.conn;
-	u16_t handle;
-
-	handle = net_buf_pull_le16(buf);
-
-	BT_DBG("handle 0x%04x", handle);
-
-	return att_write_rsp(conn, BT_ATT_OP_WRITE_REQ, BT_ATT_OP_WRITE_RSP,
-			     handle, 0, buf->data, buf->len);
-}
-
 #if CONFIG_BT_ATT_PREPARE_COUNT > 0
 struct prep_data {
+	struct bt_att *att;
 	struct bt_conn *conn;
 	struct net_buf *buf;
 	const void *value;
-	u8_t len;
-	u16_t offset;
-	u8_t err;
+	uint16_t len;
+	uint16_t offset;
+	uint8_t err;
 };
 
-static u8_t prep_write_cb(const struct bt_gatt_attr *attr, void *user_data)
+static uint8_t prep_write_cb(const struct bt_gatt_attr *attr, uint16_t handle,
+			     void *user_data)
 {
 	struct prep_data *data = user_data;
 	struct bt_attr_data *attr_data;
 	int write;
 
-	BT_DBG("handle 0x%04x offset %u", attr->handle, data->offset);
+	LOG_DBG("handle 0x%04x offset %u", handle, data->offset);
 
 	/* Check attribute permissions */
-	data->err = check_perm(data->conn, attr, BT_GATT_PERM_WRITE_MASK);
+	data->err = bt_gatt_check_perm(data->conn, attr,
+				       BT_GATT_PERM_WRITE_MASK);
 	if (data->err) {
+		return BT_GATT_ITER_STOP;
+	}
+
+	/* Check the attribute authorization logic */
+	if (!bt_gatt_attr_write_authorize(data->conn, attr)) {
+		data->err = BT_ATT_ERR_AUTHORIZATION;
+		return BT_GATT_ITER_STOP;
+	}
+
+	if (sys_slist_len(&data->att->prep_queue) >= (size_t)PREP_QUEUE_MAX) {
+		LOG_WRN_RATELIMIT("Per-connection prepare queue limit (%d) reached for %s",
+				  PREP_QUEUE_MAX, bt_conn_dst_str(data->conn));
+		data->err = BT_ATT_ERR_PREPARE_QUEUE_FULL;
+		return BT_GATT_ITER_STOP;
+	}
+
+	/* Copy data into the outstanding queue */
+	data->buf = net_buf_alloc(&prep_pool, K_NO_WAIT);
+	if (!data->buf) {
+		data->err = BT_ATT_ERR_PREPARE_QUEUE_FULL;
 		return BT_GATT_ITER_STOP;
 	}
 
@@ -1328,20 +2369,14 @@ static u8_t prep_write_cb(const struct bt_gatt_attr *attr, void *user_data)
 	write = attr->write(data->conn, attr, data->value, data->len,
 			    data->offset, BT_GATT_WRITE_FLAG_PREPARE);
 	if (write != 0) {
+		net_buf_drop(&data->buf);
 		data->err = err_to_att(write);
 		return BT_GATT_ITER_STOP;
 	}
 
 append:
-	/* Copy data into the outstanding queue */
-	data->buf = net_buf_alloc(&prep_pool, K_NO_WAIT);
-	if (!data->buf) {
-		data->err = BT_ATT_ERR_PREPARE_QUEUE_FULL;
-		return BT_GATT_ITER_STOP;
-	}
-
 	attr_data = net_buf_user_data(data->buf);
-	attr_data->handle = attr->handle;
+	attr_data->handle = handle;
 	attr_data->offset = data->offset;
 
 	net_buf_add_mem(data->buf, data->value, data->len);
@@ -1351,15 +2386,18 @@ append:
 	return BT_GATT_ITER_CONTINUE;
 }
 
-static u8_t att_prep_write_rsp(struct bt_att *att, u16_t handle, u16_t offset,
-			       const void *value, u8_t len)
+static uint8_t att_prep_write_rsp(struct bt_att_chan *chan, uint16_t handle,
+			       uint16_t offset, const void *value, uint16_t len)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
 	struct prep_data data;
 	struct bt_att_prepare_write_rsp *rsp;
 
-	if (!bt_gatt_change_aware(conn, true)) {
-		return BT_ATT_ERR_DB_OUT_OF_SYNC;
+	if (!bt_gatt_change_aware(chan->att->conn, true)) {
+		if (!atomic_test_and_set_bit(chan->flags, ATT_OUT_OF_SYNC_SENT)) {
+			return BT_ATT_ERR_DB_OUT_OF_SYNC;
+		} else {
+			return 0;
+		}
 	}
 
 	if (!handle) {
@@ -1368,7 +2406,8 @@ static u8_t att_prep_write_rsp(struct bt_att *att, u16_t handle, u16_t offset,
 
 	(void)memset(&data, 0, sizeof(data));
 
-	data.conn = conn;
+	data.att = chan->att;
+	data.conn = chan->att->conn;
 	data.offset = offset;
 	data.value = value;
 	data.len = len;
@@ -1378,20 +2417,20 @@ static u8_t att_prep_write_rsp(struct bt_att *att, u16_t handle, u16_t offset,
 
 	if (data.err) {
 		/* Respond here since handle is set */
-		send_err_rsp(conn, BT_ATT_OP_PREPARE_WRITE_REQ, handle,
+		send_err_rsp(chan, BT_ATT_OP_PREPARE_WRITE_REQ, handle,
 			     data.err);
 		return 0;
 	}
 
-	BT_DBG("buf %p handle 0x%04x offset %u", data.buf, handle, offset);
+	LOG_DBG("buf %p handle 0x%04x offset %u", data.buf, handle, offset);
 
 	/* Store buffer in the outstanding queue */
-	net_buf_put(&att->prep_queue, data.buf);
+	net_buf_slist_put(&chan->att->prep_queue, net_buf_take(&data.buf));
 
 	/* Generate response */
-	data.buf = bt_att_create_pdu(conn, BT_ATT_OP_PREPARE_WRITE_RSP, 0);
+	data.buf = att_create_rsp_pdu(chan, BT_ATT_OP_PREPARE_WRITE_RSP);
 	if (!data.buf) {
-		return BT_ATT_ERR_UNLIKELY;
+		return BT_ATT_ERR_INSUFFICIENT_RESOURCES;
 	}
 
 	rsp = net_buf_add(data.buf, sizeof(*rsp));
@@ -1400,148 +2439,207 @@ static u8_t att_prep_write_rsp(struct bt_att *att, u16_t handle, u16_t offset,
 	net_buf_add(data.buf, len);
 	memcpy(rsp->value, value, len);
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, data.buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, data.buf);
 
 	return 0;
 }
-#endif /* CONFIG_BT_ATT_PREPARE_COUNT */
 
-static u8_t att_prepare_write_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_prepare_write_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-#if CONFIG_BT_ATT_PREPARE_COUNT == 0
-	return BT_ATT_ERR_NOT_SUPPORTED;
-#else
 	struct bt_att_prepare_write_req *req;
-	u16_t handle, offset;
+	uint16_t handle, offset;
 
 	req = net_buf_pull_mem(buf, sizeof(*req));
 
 	handle = sys_le16_to_cpu(req->handle);
 	offset = sys_le16_to_cpu(req->offset);
 
-	BT_DBG("handle 0x%04x offset %u", handle, offset);
+	LOG_DBG("handle 0x%04x offset %u", handle, offset);
 
-	return att_prep_write_rsp(att, handle, offset, buf->data, buf->len);
-#endif /* CONFIG_BT_ATT_PREPARE_COUNT */
+	return att_prep_write_rsp(chan, handle, offset, buf->data, buf->len);
 }
 
-#if CONFIG_BT_ATT_PREPARE_COUNT > 0
-static u8_t att_exec_write_rsp(struct bt_att *att, u8_t flags)
+static uint8_t exec_write_reassemble(uint16_t handle, uint16_t offset,
+				     sys_slist_t *list,
+				     struct net_buf_simple *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
-	struct net_buf *buf;
-	u8_t err = 0U;
+	struct net_buf *entry, *next;
+	sys_snode_t *prev;
 
-	while ((buf = net_buf_get(&att->prep_queue, K_NO_WAIT))) {
-		struct bt_attr_data *data = net_buf_user_data(buf);
+	prev = NULL;
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(list, entry, next, node) {
+		struct bt_attr_data *tmp_data = net_buf_user_data(entry);
 
-		BT_DBG("buf %p handle 0x%04x offset %u", buf, data->handle,
-		       data->offset);
+		LOG_DBG("entry %p handle 0x%04x, offset %u", entry, tmp_data->handle,
+			tmp_data->offset);
 
-		/* Just discard the data if an error was set */
-		if (!err && flags == BT_ATT_FLAG_EXEC) {
-			err = att_write_rsp(conn, BT_ATT_OP_EXEC_WRITE_REQ, 0,
-					    data->handle, data->offset,
-					    buf->data, buf->len);
-			if (err) {
-				/* Respond here since handle is set */
-				send_err_rsp(conn, BT_ATT_OP_EXEC_WRITE_REQ,
-					     data->handle, err);
+		if (tmp_data->handle == handle) {
+			if (tmp_data->offset == 0) {
+				/* Multiple writes to the same handle can occur
+				 * in a prepare write queue. If the offset is 0,
+				 * that should mean that it's a new write to the
+				 * same handle, and we break to process the
+				 * first write.
+				 */
+
+				LOG_DBG("tmp_data->offset == 0");
+				break;
 			}
+
+			if (tmp_data->offset != buf->len + offset) {
+				/* We require that the offset is increasing
+				 * properly to avoid badly reassembled buffers
+				 */
+
+				LOG_DBG("Bad offset %u (%u, %u)", tmp_data->offset, buf->len,
+					offset);
+
+				return BT_ATT_ERR_INVALID_OFFSET;
+			}
+
+			if (buf->len + entry->len > buf->size) {
+				return BT_ATT_ERR_INVALID_ATTRIBUTE_LEN;
+			}
+
+			net_buf_simple_add_mem(buf, entry->data, entry->len);
+			sys_slist_remove(list, prev, &entry->node);
+			net_buf_unref(entry);
+		} else {
+			prev = &entry->node;
+		}
+	}
+
+	return BT_ATT_ERR_SUCCESS;
+}
+
+static uint8_t att_exec_write_rsp(struct bt_att_chan *chan, uint8_t flags)
+{
+	bool prepared = !sys_slist_is_empty(&chan->att->prep_queue);
+	struct net_buf *buf;
+
+	if (flags != BT_ATT_FLAG_EXEC) {
+		/* Core v6.3 Vol 3 Part F 3.4.6.3: the prepared values are
+		 * discarded, the queue is cleared and the response is sent.
+		 */
+		net_buf_slist_purge(&chan->att->prep_queue);
+		if (prepared) {
+			bt_gatt_execute_write_ended(att_chan_get_conn(chan),
+						    BT_GATT_EXECUTE_WRITE_CANCELLED, 0U);
+		}
+		goto rsp;
+	}
+
+	/* The following code will iterate on all prepare writes in the
+	 * prep_queue, and reassemble those that share the same handle.
+	 * Once a handle has been reassembled, it is sent to the upper layers,
+	 * and the next handle is processed
+	 */
+	while (!sys_slist_is_empty(&chan->att->prep_queue)) {
+		struct bt_attr_data *data;
+		uint16_t handle;
+		uint8_t err;
+
+		NET_BUF_SIMPLE_DEFINE_STATIC(reassembled_data,
+					     MIN(BT_ATT_MAX_ATTRIBUTE_LEN,
+						 CONFIG_BT_ATT_PREPARE_COUNT * BT_ATT_BUF_SIZE));
+
+		buf = net_buf_slist_get(&chan->att->prep_queue);
+		data = net_buf_user_data(buf);
+		handle = data->handle;
+
+		LOG_DBG("buf %p handle 0x%04x offset %u", buf, handle, data->offset);
+
+		net_buf_simple_reset(&reassembled_data);
+		net_buf_simple_add_mem(&reassembled_data, buf->data, buf->len);
+
+		err = exec_write_reassemble(handle, data->offset,
+					    &chan->att->prep_queue,
+					    &reassembled_data);
+		if (err != BT_ATT_ERR_SUCCESS) {
+			/* Discard queued buffers */
+			net_buf_unref(buf);
+			net_buf_slist_purge(&chan->att->prep_queue);
+			bt_gatt_execute_write_ended(att_chan_get_conn(chan),
+						    BT_GATT_EXECUTE_WRITE_FAILED, err);
+			send_err_rsp(chan, BT_ATT_OP_EXEC_WRITE_REQ,
+				     handle, err);
+			return 0;
 		}
 
+		err = perform_write(chan, BT_ATT_OP_EXEC_WRITE_REQ, handle, data->offset,
+				    reassembled_data.data, reassembled_data.len);
 		net_buf_unref(buf);
+		if (err != BT_ATT_ERR_SUCCESS) {
+			/* Core v6.3 Vol 3 Part F 3.4.6.3: the queue is cleared
+			 * and only an Error Response is sent.
+			 */
+			net_buf_slist_purge(&chan->att->prep_queue);
+			bt_gatt_execute_write_ended(att_chan_get_conn(chan),
+						    BT_GATT_EXECUTE_WRITE_FAILED, err);
+			send_err_rsp(chan, BT_ATT_OP_EXEC_WRITE_REQ, handle, err);
+			return 0;
+		}
 	}
 
-	if (err) {
-		return 0;
+	if (prepared) {
+		bt_gatt_execute_write_ended(att_chan_get_conn(chan), BT_GATT_EXECUTE_WRITE_WRITTEN,
+					    0U);
 	}
 
+rsp:
 	/* Generate response */
-	buf = bt_att_create_pdu(conn, BT_ATT_OP_EXEC_WRITE_RSP, 0);
+	buf = att_create_rsp_pdu(chan, BT_ATT_OP_EXEC_WRITE_RSP);
 	if (!buf) {
 		return BT_ATT_ERR_UNLIKELY;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, buf, att_rsp_sent);
+	bt_att_chan_send_rsp(chan, buf);
 
 	return 0;
 }
-#endif /* CONFIG_BT_ATT_PREPARE_COUNT */
 
-
-static u8_t att_exec_write_req(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_exec_write_req(struct bt_att_chan *chan, struct net_buf *buf)
 {
-#if CONFIG_BT_ATT_PREPARE_COUNT == 0
-	return BT_ATT_ERR_NOT_SUPPORTED;
-#else
 	struct bt_att_exec_write_req *req;
 
 	req = (void *)buf->data;
 
-	BT_DBG("flags 0x%02x", req->flags);
+	LOG_DBG("flags 0x%02x", req->flags);
 
-	return att_exec_write_rsp(att, req->flags);
-#endif /* CONFIG_BT_ATT_PREPARE_COUNT */
+	return att_exec_write_rsp(chan, req->flags);
 }
+#endif /* CONFIG_BT_ATT_PREPARE_COUNT > 0 */
 
-static u8_t att_write_cmd(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_write_cmd(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
-	u16_t handle;
+	uint16_t handle;
 
 	handle = net_buf_pull_le16(buf);
 
-	BT_DBG("handle 0x%04x", handle);
+	LOG_DBG("handle 0x%04x", handle);
 
-	return att_write_rsp(conn, 0, 0, handle, 0, buf->data, buf->len);
-}
-
-#if defined(CONFIG_BT_SIGNING)
-static u8_t att_signed_write_cmd(struct bt_att *att, struct net_buf *buf)
-{
-	struct bt_conn *conn = att->chan.chan.conn;
-	struct bt_att_signed_write_cmd *req;
-	u16_t handle;
-	int err;
-
-	req = (void *)buf->data;
-
-	handle = sys_le16_to_cpu(req->handle);
-
-	BT_DBG("handle 0x%04x", handle);
-
-	/* Verifying data requires full buffer including attribute header */
-	net_buf_push(buf, sizeof(struct bt_att_hdr));
-	err = bt_smp_sign_verify(conn, buf);
-	if (err) {
-		BT_ERR("Error verifying data");
-		/* No response for this command */
-		return 0;
+	if (perform_write(chan, BT_ATT_OP_WRITE_CMD, handle, 0, buf->data, buf->len)) {
+		/* Nothing we can do here, as this is a write command */
 	}
 
-	net_buf_pull(buf, sizeof(struct bt_att_hdr));
-	net_buf_pull(buf, sizeof(*req));
-
-	return att_write_rsp(conn, 0, 0, handle, 0, buf->data,
-			     buf->len - sizeof(struct bt_att_signature));
+	return 0;
 }
-#endif /* CONFIG_BT_SIGNING */
 
 #if defined(CONFIG_BT_GATT_CLIENT)
-#if defined(CONFIG_BT_SMP)
-static int att_change_security(struct bt_conn *conn, u8_t err)
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+static int att_change_security(struct bt_conn *conn, uint8_t err)
 {
 	bt_security_t sec;
 
 	switch (err) {
 	case BT_ATT_ERR_INSUFFICIENT_ENCRYPTION:
-		if (conn->sec_level >= BT_SECURITY_MEDIUM)
+		if (conn->sec_level >= BT_SECURITY_L2) {
 			return -EALREADY;
-		sec = BT_SECURITY_MEDIUM;
+		}
+		sec = BT_SECURITY_L2;
 		break;
 	case BT_ATT_ERR_AUTHENTICATION:
-		if (conn->sec_level < BT_SECURITY_MEDIUM) {
+		if (conn->sec_level < BT_SECURITY_L2) {
 			/* BLUETOOTH SPECIFICATION Version 4.2 [Vol 3, Part C]
 			 * page 375:
 			 *
@@ -1552,8 +2650,8 @@ static int att_change_security(struct bt_conn *conn, u8_t err)
 			 * "Insufficient Authentication" does not indicate that
 			 * MITM protection is required.
 			 */
-			sec = BT_SECURITY_MEDIUM;
-		} else if (conn->sec_level < BT_SECURITY_HIGH) {
+			sec = BT_SECURITY_L2;
+		} else if (conn->sec_level < BT_SECURITY_L3) {
 			/* BLUETOOTH SPECIFICATION Version 4.2 [Vol 3, Part C]
 			 * page 375:
 			 *
@@ -1567,8 +2665,8 @@ static int att_change_security(struct bt_conn *conn, u8_t err)
 			 * 'Insufficient Authentication' indicates that MITM
 			 * protection is required.
 			 */
-			sec = BT_SECURITY_HIGH;
-		} else if (conn->sec_level < BT_SECURITY_FIPS) {
+			sec = BT_SECURITY_L3;
+		} else if (conn->sec_level < BT_SECURITY_L4) {
 			/* BLUETOOTH SPECIFICATION Version 4.2 [Vol 3, Part C]
 			 * page 375:
 			 *
@@ -1578,7 +2676,7 @@ static int att_change_security(struct bt_conn *conn, u8_t err)
 			 * shall be rejected with the error code ''Insufficient
 			 * Authentication'.
 			 */
-			sec = BT_SECURITY_FIPS;
+			sec = BT_SECURITY_L4;
 		} else {
 			return -EALREADY;
 		}
@@ -1587,169 +2685,208 @@ static int att_change_security(struct bt_conn *conn, u8_t err)
 		return -EINVAL;
 	}
 
-	return bt_conn_security(conn, sec);
+	return bt_conn_set_security(conn, sec);
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
 
-static u8_t att_error_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_error_rsp(struct bt_att_chan *chan, struct net_buf *buf)
 {
 	struct bt_att_error_rsp *rsp;
-	u8_t err;
+	uint8_t err;
 
 	rsp = (void *)buf->data;
 
-	BT_DBG("request 0x%02x handle 0x%04x error 0x%02x", rsp->request,
-	       sys_le16_to_cpu(rsp->handle), rsp->error);
+	LOG_DBG("request 0x%02x handle 0x%04x error 0x%02x", rsp->request,
+		sys_le16_to_cpu(rsp->handle), rsp->error);
 
-	if (!att->req) {
+	/* Don't retry if there is no req pending or it has been cancelled.
+	 *
+	 * BLUETOOTH SPECIFICATION Version 5.2 [Vol 3, Part F]
+	 * page 1423:
+	 *
+	 * If an error code is received in the ATT_ERROR_RSP PDU that is not
+	 * understood by the client, for example an error code that was reserved
+	 * for future use that is now being used in a future version of the
+	 * specification, then the ATT_ERROR_RSP PDU shall still be considered to
+	 * state that the given request cannot be performed for an unknown reason.
+	 */
+	if (!chan->req || chan->req == &cancel || !rsp->error) {
 		err = BT_ATT_ERR_UNLIKELY;
 		goto done;
 	}
 
-	if (att->req->buf) {
-		/* Restore state to be resent */
-		net_buf_simple_restore(&att->req->buf->b, &att->req->state);
-	}
-
 	err = rsp->error;
-#if defined(CONFIG_BT_SMP)
-	if (att->req->retrying) {
-		goto done;
-	}
 
-	/* Check if security needs to be changed */
-	if (!att_change_security(att->chan.chan.conn, err)) {
-		att->req->retrying = true;
-		/* Wait security_changed: TODO: Handle fail case */
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+	int ret;
+
+	/* Check if error can be handled by elevating security. */
+	ret = att_change_security(att_chan_get_conn(chan), err);
+	if (ret == 0 || ret == -EBUSY) {
+		/* ATT timeout work is normally cancelled in att_handle_rsp.
+		 * However retrying is special case, so the timeout shall
+		 * be cancelled here.
+		 */
+		k_work_cancel_delayable(&chan->timeout_work);
+
+		chan->req->retrying = true;
 		return 0;
 	}
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
 
 done:
-	return att_handle_rsp(att, NULL, 0, err);
+	return att_handle_rsp(chan, NULL, 0, err);
 }
 
-static u8_t att_handle_find_info_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_find_info_rsp(struct bt_att_chan *chan,
+				     struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_find_type_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_find_type_rsp(struct bt_att_chan *chan,
+				     struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_read_type_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_read_type_rsp(struct bt_att_chan *chan,
+				     struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_read_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_read_rsp(struct bt_att_chan *chan,
+				struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_read_blob_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_read_blob_rsp(struct bt_att_chan *chan,
+				     struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
 #if defined(CONFIG_BT_GATT_READ_MULTIPLE)
-static u8_t att_handle_read_mult_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_read_mult_rsp(struct bt_att_chan *chan,
+				     struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
+
 #endif /* CONFIG_BT_GATT_READ_MULTIPLE */
 
-static u8_t att_handle_read_group_rsp(struct bt_att *att, struct net_buf *buf)
+#if defined(CONFIG_BT_GATT_READ_MULT_VAR_LEN)
+static uint8_t att_handle_read_mult_vl_rsp(struct bt_att_chan *chan,
+					struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
+}
+#endif /* CONFIG_BT_GATT_READ_MULT_VAR_LEN */
+
+static uint8_t att_handle_read_group_rsp(struct bt_att_chan *chan,
+				      struct net_buf *buf)
+{
+	LOG_DBG("");
+
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_write_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_write_rsp(struct bt_att_chan *chan,
+				 struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_prepare_write_rsp(struct bt_att *att,
+static uint8_t att_handle_prepare_write_rsp(struct bt_att_chan *chan,
 					 struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_handle_exec_write_rsp(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_handle_exec_write_rsp(struct bt_att_chan *chan,
+				      struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
-static u8_t att_notify(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_notify(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
-	u16_t handle;
+	uint16_t handle;
 
 	handle = net_buf_pull_le16(buf);
 
-	BT_DBG("handle 0x%04x", handle);
+	LOG_DBG("chan %p handle 0x%04x", chan, handle);
 
-	bt_gatt_notification(conn, handle, buf->data, buf->len);
+	bt_gatt_notification(chan->att->conn, handle, buf->data, buf->len);
 
 	return 0;
 }
 
-static u8_t att_indicate(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_indicate(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	struct bt_conn *conn = att->chan.chan.conn;
-	u16_t handle;
+	uint16_t handle;
 
 	handle = net_buf_pull_le16(buf);
 
-	BT_DBG("handle 0x%04x", handle);
+	LOG_DBG("chan %p handle 0x%04x", chan, handle);
 
-	bt_gatt_notification(conn, handle, buf->data, buf->len);
+	bt_gatt_notification(chan->att->conn, handle, buf->data, buf->len);
 
-	buf = bt_att_create_pdu(conn, BT_ATT_OP_CONFIRM, 0);
+	buf = bt_att_chan_create_pdu(chan, BT_ATT_OP_CONFIRM, 0);
 	if (!buf) {
+		LOG_ERR("Unable to create confirm PDU");
 		return 0;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, buf, att_cfm_sent);
+	bt_att_chan_send_rsp(chan, buf);
+
+	return 0;
+}
+
+static uint8_t att_notify_mult(struct bt_att_chan *chan, struct net_buf *buf)
+{
+	LOG_DBG("chan %p", chan);
+
+	bt_gatt_mult_notification(chan->att->conn, buf->data, buf->len);
 
 	return 0;
 }
 #endif /* CONFIG_BT_GATT_CLIENT */
 
-static u8_t att_confirm(struct bt_att *att, struct net_buf *buf)
+static uint8_t att_confirm(struct bt_att_chan *chan, struct net_buf *buf)
 {
-	BT_DBG("");
+	LOG_DBG("");
 
-	return att_handle_rsp(att, buf->data, buf->len, 0);
+	return att_handle_rsp(chan, buf->data, buf->len, 0);
 }
 
 static const struct att_handler {
-	u8_t       op;
-	u8_t       expect_len;
+	uint8_t       op;
+	uint8_t       expect_len;
 	att_type_t type;
-	u8_t       (*func)(struct bt_att *att, struct net_buf *buf);
+	uint8_t       (*func)(struct bt_att_chan *chan, struct net_buf *buf);
 } handlers[] = {
 	{ BT_ATT_OP_MTU_REQ,
 		sizeof(struct bt_att_exchange_mtu_req),
@@ -1781,6 +2918,12 @@ static const struct att_handler {
 		ATT_REQUEST,
 		att_read_mult_req },
 #endif /* CONFIG_BT_GATT_READ_MULTIPLE */
+#if defined(CONFIG_BT_GATT_READ_MULT_VAR_LEN)
+	{ BT_ATT_OP_READ_MULT_VL_REQ,
+		BT_ATT_READ_MULT_MIN_LEN_REQ,
+		ATT_REQUEST,
+		att_read_mult_vl_req },
+#endif /* CONFIG_BT_GATT_READ_MULT_VAR_LEN */
 	{ BT_ATT_OP_READ_GROUP_REQ,
 		sizeof(struct bt_att_read_group_req),
 		ATT_REQUEST,
@@ -1789,6 +2932,7 @@ static const struct att_handler {
 		sizeof(struct bt_att_write_req),
 		ATT_REQUEST,
 		att_write_req },
+#if CONFIG_BT_ATT_PREPARE_COUNT > 0
 	{ BT_ATT_OP_PREPARE_WRITE_REQ,
 		sizeof(struct bt_att_prepare_write_req),
 		ATT_REQUEST,
@@ -1797,6 +2941,7 @@ static const struct att_handler {
 		sizeof(struct bt_att_exec_write_req),
 		ATT_REQUEST,
 		att_exec_write_req },
+#endif /* CONFIG_BT_ATT_PREPARE_COUNT > 0 */
 	{ BT_ATT_OP_CONFIRM,
 		0,
 		ATT_CONFIRMATION,
@@ -1805,13 +2950,6 @@ static const struct att_handler {
 		sizeof(struct bt_att_write_cmd),
 		ATT_COMMAND,
 		att_write_cmd },
-#if defined(CONFIG_BT_SIGNING)
-	{ BT_ATT_OP_SIGNED_WRITE_CMD,
-		(sizeof(struct bt_att_write_cmd) +
-		 sizeof(struct bt_att_signature)),
-		ATT_COMMAND,
-		att_signed_write_cmd },
-#endif /* CONFIG_BT_SIGNING */
 #if defined(CONFIG_BT_GATT_CLIENT)
 	{ BT_ATT_OP_ERROR_RSP,
 		sizeof(struct bt_att_error_rsp),
@@ -1826,7 +2964,7 @@ static const struct att_handler {
 		ATT_RESPONSE,
 		att_handle_find_info_rsp },
 	{ BT_ATT_OP_FIND_TYPE_RSP,
-		sizeof(struct bt_att_find_type_rsp),
+		sizeof(struct bt_att_handle_group),
 		ATT_RESPONSE,
 		att_handle_find_type_rsp },
 	{ BT_ATT_OP_READ_TYPE_RSP,
@@ -1834,19 +2972,25 @@ static const struct att_handler {
 		ATT_RESPONSE,
 		att_handle_read_type_rsp },
 	{ BT_ATT_OP_READ_RSP,
-		sizeof(struct bt_att_read_rsp),
+		0,
 		ATT_RESPONSE,
 		att_handle_read_rsp },
 	{ BT_ATT_OP_READ_BLOB_RSP,
-		sizeof(struct bt_att_read_blob_rsp),
+		0,
 		ATT_RESPONSE,
 		att_handle_read_blob_rsp },
 #if defined(CONFIG_BT_GATT_READ_MULTIPLE)
 	{ BT_ATT_OP_READ_MULT_RSP,
-		sizeof(struct bt_att_read_mult_rsp),
+		0,
 		ATT_RESPONSE,
 		att_handle_read_mult_rsp },
 #endif /* CONFIG_BT_GATT_READ_MULTIPLE */
+#if defined(CONFIG_BT_GATT_READ_MULT_VAR_LEN)
+	{ BT_ATT_OP_READ_MULT_VL_RSP,
+		sizeof(struct bt_att_read_mult_vl_rsp),
+		ATT_RESPONSE,
+		att_handle_read_mult_vl_rsp },
+#endif /* CONFIG_BT_GATT_READ_MULT_VAR_LEN */
 	{ BT_ATT_OP_READ_GROUP_RSP,
 		sizeof(struct bt_att_read_group_rsp),
 		ATT_RESPONSE,
@@ -1871,18 +3015,52 @@ static const struct att_handler {
 		sizeof(struct bt_att_indicate),
 		ATT_INDICATION,
 		att_indicate },
+	{ BT_ATT_OP_NOTIFY_MULT,
+		sizeof(struct bt_att_notify_mult),
+		ATT_NOTIFICATION,
+		att_notify_mult },
 #endif /* CONFIG_BT_GATT_CLIENT */
 };
 
-static att_type_t att_op_get_type(u8_t op)
+static att_type_t att_op_get_type(uint8_t op)
 {
-	const struct att_handler *handler;
-	int i;
-
-	for (i = 0, handler = NULL; i < ARRAY_SIZE(handlers); i++) {
-		if (op == handlers[i].op) {
-			return handlers[i].type;
-		}
+	switch (op) {
+	case BT_ATT_OP_MTU_REQ:
+	case BT_ATT_OP_FIND_INFO_REQ:
+	case BT_ATT_OP_FIND_TYPE_REQ:
+	case BT_ATT_OP_READ_TYPE_REQ:
+	case BT_ATT_OP_READ_REQ:
+	case BT_ATT_OP_READ_BLOB_REQ:
+	case BT_ATT_OP_READ_MULT_REQ:
+	case BT_ATT_OP_READ_MULT_VL_REQ:
+	case BT_ATT_OP_READ_GROUP_REQ:
+	case BT_ATT_OP_WRITE_REQ:
+	case BT_ATT_OP_PREPARE_WRITE_REQ:
+	case BT_ATT_OP_EXEC_WRITE_REQ:
+		return ATT_REQUEST;
+	case BT_ATT_OP_CONFIRM:
+		return ATT_CONFIRMATION;
+	case BT_ATT_OP_WRITE_CMD:
+		return ATT_COMMAND;
+	case BT_ATT_OP_ERROR_RSP:
+	case BT_ATT_OP_MTU_RSP:
+	case BT_ATT_OP_FIND_INFO_RSP:
+	case BT_ATT_OP_FIND_TYPE_RSP:
+	case BT_ATT_OP_READ_TYPE_RSP:
+	case BT_ATT_OP_READ_RSP:
+	case BT_ATT_OP_READ_BLOB_RSP:
+	case BT_ATT_OP_READ_MULT_RSP:
+	case BT_ATT_OP_READ_MULT_VL_RSP:
+	case BT_ATT_OP_READ_GROUP_RSP:
+	case BT_ATT_OP_WRITE_RSP:
+	case BT_ATT_OP_PREPARE_WRITE_RSP:
+	case BT_ATT_OP_EXEC_WRITE_RSP:
+		return ATT_RESPONSE;
+	case BT_ATT_OP_NOTIFY:
+	case BT_ATT_OP_NOTIFY_MULT:
+		return ATT_NOTIFICATION;
+	case BT_ATT_OP_INDICATE:
+		return ATT_INDICATION;
 	}
 
 	if (op & ATT_CMD_MASK) {
@@ -1894,19 +3072,31 @@ static att_type_t att_op_get_type(u8_t op)
 
 static int bt_att_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
-	struct bt_att *att = ATT_CHAN(chan);
+	struct bt_att_chan *att_chan = ATT_CHAN(chan);
+	struct bt_conn *conn = att_chan_get_conn(att_chan);
 	struct bt_att_hdr *hdr;
 	const struct att_handler *handler;
-	u8_t err;
+	uint8_t err;
 	size_t i;
 
 	if (buf->len < sizeof(*hdr)) {
-		BT_ERR("Too small ATT PDU received");
+		LOG_ERR("Too small ATT PDU received");
 		return 0;
 	}
 
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
-	BT_DBG("Received ATT code 0x%02x len %u", hdr->code, buf->len);
+	LOG_DBG("Received ATT chan %p code 0x%02x len %zu", att_chan, hdr->code,
+		net_buf_frags_len(buf));
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		LOG_DBG("not connected: conn %p state %u", conn, conn->state);
+		return 0;
+	}
+
+	if (!att_chan->att) {
+		LOG_DBG("Ignore recv on detached ATT chan");
+		return 0;
+	}
 
 	for (i = 0, handler = NULL; i < ARRAY_SIZE(handlers); i++) {
 		if (hdr->code == handlers[i].op) {
@@ -1916,85 +3106,161 @@ static int bt_att_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 	}
 
 	if (!handler) {
-		BT_WARN("Unknown ATT code 0x%02x", hdr->code);
-		if (att_op_get_type(hdr->code) != ATT_COMMAND) {
-			send_err_rsp(chan->conn, hdr->code, 0,
+		LOG_WRN("Unhandled ATT code 0x%02x", hdr->code);
+		if (att_op_get_type(hdr->code) != ATT_COMMAND &&
+		    att_op_get_type(hdr->code) != ATT_INDICATION) {
+			send_err_rsp(att_chan, hdr->code, 0,
 				     BT_ATT_ERR_NOT_SUPPORTED);
 		}
 		return 0;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_ATT_ENFORCE_FLOW)) {
-		if (handler->type == ATT_REQUEST &&
-		    atomic_test_and_set_bit(att->flags, ATT_PENDING_RSP)) {
-			BT_WARN("Ignoring unexpected request");
-			return 0;
-		} else if (handler->type == ATT_INDICATION &&
-			   atomic_test_and_set_bit(att->flags,
-						   ATT_PENDING_CFM)) {
-			BT_WARN("Ignoring unexpected indication");
-			return 0;
-		}
-	}
-
 	if (buf->len < handler->expect_len) {
-		BT_ERR("Invalid len %u for code 0x%02x", buf->len, hdr->code);
+		LOG_ERR("Invalid len %u for code 0x%02x", buf->len, hdr->code);
 		err = BT_ATT_ERR_INVALID_PDU;
 	} else {
-		err = handler->func(att, buf);
+		err = handler->func(att_chan, buf);
 	}
 
 	if (handler->type == ATT_REQUEST && err) {
-		BT_DBG("ATT error 0x%02x", err);
-		send_err_rsp(chan->conn, hdr->code, 0, err);
+		LOG_DBG("ATT error 0x%02x", err);
+		send_err_rsp(att_chan, hdr->code, 0, err);
 	}
 
 	return 0;
 }
 
-static struct bt_att *att_chan_get(struct bt_conn *conn)
+/* Get the Unenhanced ATT bearer */
+static struct bt_att_chan *att_get_uatt_chan(struct bt_conn *conn)
 {
 	struct bt_l2cap_chan *chan;
-	struct bt_att *att;
-
-	if (conn->state != BT_CONN_CONNECTED) {
-		BT_WARN("Not connected");
-		return NULL;
-	}
 
 	chan = bt_l2cap_le_lookup_rx_cid(conn, BT_L2CAP_CID_ATT);
-	if (!chan) {
-		BT_ERR("Unable to find ATT channel");
+	if (chan == NULL) {
 		return NULL;
 	}
 
-	att = ATT_CHAN(chan);
-	if (atomic_test_bit(att->flags, ATT_DISCONNECTED)) {
-		BT_WARN("ATT context flagged as disconnected");
-		return NULL;
-	}
-
-	return att;
+	return ATT_CHAN(chan);
 }
 
-struct net_buf *bt_att_create_pdu(struct bt_conn *conn, u8_t op, size_t len)
+/* Disconnect processing frees a bearer only after L2CAP has taken it off the
+ * connection and att_chan_detach() off the ATT context, both under the host
+ * lock, and the ATT context only after its last bearer. A thread other than
+ * the RX workqueue holds the host lock from calling this until it is done with
+ * the returned context, so that neither can be freed meanwhile.
+ */
+static struct bt_att *att_get(struct bt_conn *conn)
 {
-	struct bt_att_hdr *hdr;
-	struct net_buf *buf;
+	struct bt_att_chan *att_chan;
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		LOG_WRN("Not connected");
+		return NULL;
+	}
+
+	att_chan = att_get_uatt_chan(conn);
+	if (att_chan == NULL) {
+		LOG_ERR("Unable to find ATT channel");
+		return NULL;
+	}
+
+	if (!atomic_test_bit(att_chan->flags, ATT_CONNECTED)) {
+		LOG_ERR("ATT channel not connected");
+		return NULL;
+	}
+
+	return att_chan->att;
+}
+
+/* Find a bearer that the PDU fits in. Called with the host lock held, see
+ * att_get().
+ */
+static struct bt_att_chan *att_pdu_chan(struct bt_conn *conn, uint8_t op, size_t len)
+{
 	struct bt_att *att;
+	struct bt_att_chan *chan, *tmp;
 
-	att = att_chan_get(conn);
-	if (!att) {
+	att = att_get(conn);
+	if (att == NULL) {
 		return NULL;
 	}
 
-	if (len + sizeof(op) > att->chan.tx.mtu) {
-		BT_WARN("ATT MTU exceeded, max %u, wanted %zu",
-			att->chan.tx.mtu, len + sizeof(op));
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		if (len + sizeof(op) <= bt_att_mtu(chan)) {
+			return chan;
+		}
+	}
+
+	LOG_WRN("No ATT channel for MTU %zu", len + sizeof(op));
+
+	return NULL;
+}
+
+struct net_buf *bt_att_create_pdu(struct bt_conn *conn, uint8_t op, size_t len)
+{
+	struct bt_att_chan *chan;
+	struct net_buf *buf;
+
+	/* This allocator should _not_ be used for RSPs. */
+
+	/* Look for a bearer first, so as not to wait for a buffer that
+	 * nothing can send
+	 */
+	bt_dev_lock();
+	chan = att_pdu_chan(conn, op, len);
+	bt_dev_unlock();
+
+	if (chan == NULL) {
 		return NULL;
 	}
 
-	buf = bt_l2cap_create_pdu(NULL, 0);
+	/* The allocation may wait, so it is done without the host lock */
+	buf = att_pdu_alloc(op);
+	if (buf == NULL) {
+		return NULL;
+	}
+
+	/* The bearer may have gone while the allocation waited */
+	bt_dev_lock();
+
+	chan = att_pdu_chan(conn, op, len);
+	if (chan != NULL) {
+		att_pdu_init(chan, buf, op);
+	}
+
+	bt_dev_unlock();
+
+	if (chan == NULL) {
+		net_buf_unref(buf);
+		return NULL;
+	}
+
+	return buf;
+}
+
+static struct net_buf *att_create_rsp_pdu(struct bt_att_chan *chan, uint8_t op)
+{
+	size_t headroom;
+	struct bt_att_hdr *hdr;
+	struct bt_att_tx_meta_data *data;
+	struct net_buf *buf;
+
+	buf = net_buf_alloc(&att_pool, BT_ATT_TIMEOUT);
+	if (!buf) {
+		LOG_ERR("Unable to allocate buffer for op 0x%02x", op);
+		return NULL;
+	}
+
+	headroom = BT_L2CAP_BUF_SIZE(0);
+
+	if (bt_att_is_enhanced(chan)) {
+		headroom += BT_L2CAP_SDU_HDR_SIZE;
+	}
+
+	net_buf_reserve(buf, headroom);
+
+	data = att_get_tx_meta_data(buf);
+	data->att_chan = chan;
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = op;
@@ -2004,50 +3270,71 @@ struct net_buf *bt_att_create_pdu(struct bt_conn *conn, u8_t op, size_t len)
 
 static void att_reset(struct bt_att *att)
 {
-	struct bt_att_req *req, *tmp;
-	int i;
 #if CONFIG_BT_ATT_PREPARE_COUNT > 0
-	struct net_buf *buf;
-
 	/* Discard queued buffers */
-	while ((buf = k_fifo_get(&att->prep_queue, K_NO_WAIT))) {
-		net_buf_unref(buf);
-	}
-#endif
+	net_buf_slist_purge(&att->prep_queue);
+#endif /* CONFIG_BT_ATT_PREPARE_COUNT > 0 */
 
-	atomic_set_bit(att->flags, ATT_DISCONNECTED);
+#if defined(CONFIG_BT_EATT)
+	struct k_work_sync sync;
 
-	/* Ensure that any waiters are woken up */
-	for (i = 0; i < CONFIG_BT_ATT_TX_MAX; i++) {
-		k_sem_give(&att->tx_sem);
-	}
+	(void)k_work_cancel_delayable_sync(&att->eatt.connection_work, &sync);
+#endif /* CONFIG_BT_EATT */
+
+	net_buf_fifo_purge(&att->tx_queue);
 
 	/* Notify pending requests */
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->reqs, req, tmp, node) {
+	while (!sys_slist_is_empty(&att->reqs)) {
+		struct bt_att_req *req;
+		sys_snode_t *node;
+
+		node = sys_slist_get_not_empty(&att->reqs);
+		req = CONTAINER_OF(node, struct bt_att_req, node);
 		if (req->func) {
-			req->func(NULL, BT_ATT_ERR_UNLIKELY, NULL, 0, req);
+			req->func(att->conn, -ECONNRESET, NULL, 0,
+				  req->user_data);
 		}
 
-		att_req_destroy(req);
+		bt_att_req_free(req);
 	}
 
-	/* Reset list */
-	sys_slist_init(&att->reqs);
+	/* FIXME: `att->conn` is not reference counted. Consider using `bt_conn_ref`
+	 * and `bt_conn_unref` to follow convention.
+	 */
+	att->conn = NULL;
+	k_mem_slab_free(&att_slab, (void *)att);
+}
 
-	if (!att->req) {
-		return;
+static void att_chan_detach(struct bt_att_chan *chan)
+{
+	LOG_DBG("chan %p", chan);
+
+	/* Lookups on other threads walk the bearers under the host lock */
+	bt_dev_lock();
+	sys_slist_find_and_remove(&chan->att->chans, &chan->node);
+	bt_dev_unlock();
+
+	/* Release pending buffers */
+	net_buf_fifo_purge(&chan->tx_queue);
+
+	if (chan->req) {
+		/* Notify outstanding request */
+		att_handle_rsp(chan, NULL, 0, -ECONNRESET);
 	}
 
-	/* Notify outstanding request */
-	att_handle_rsp(att, NULL, 0, BT_ATT_ERR_UNLIKELY);
+	bt_dev_lock();
+	chan->att = NULL;
+	atomic_clear_bit(chan->flags, ATT_CONNECTED);
+	bt_dev_unlock();
 }
 
 static void att_timeout(struct k_work *work)
 {
-	struct bt_att *att = CONTAINER_OF(work, struct bt_att, timeout_work);
-	struct bt_l2cap_le_chan *ch = &att->chan;
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct bt_att_chan *chan = CONTAINER_OF(dwork, struct bt_att_chan, timeout_work);
 
-	BT_ERR("ATT Timeout");
+	LOG_ERR("ATT Timeout for device %s. Disconnecting...",
+		bt_conn_dst_str(chan->att->conn));
 
 	/* BLUETOOTH SPECIFICATION Version 4.2 [Vol 3, Part F] page 480:
 	 *
@@ -2057,188 +3344,1012 @@ static void att_timeout(struct k_work *work)
 	 * requests, commands, indications or notifications shall be sent to the
 	 * target device on this ATT Bearer.
 	 */
-	att_reset(att);
 
-	/* Consider the channel disconnected */
-	bt_gatt_disconnected(ch->chan.conn);
-	ch->chan.conn = NULL;
+	/* The timeout state is local and can block new ATT operations, but does not affect the
+	 * remote side. Disconnecting the GATT connection upon ATT timeout simplifies error handling
+	 * for developers. This reduces rare failure conditions to a common one, allowing developers
+	 * to handle unexpected disconnections without needing special cases for ATT timeouts.
+	 */
+	att_disconnect(chan);
+}
+
+static struct bt_att_chan *att_get_fixed_chan(struct bt_conn *conn)
+{
+	struct bt_l2cap_chan *chan;
+
+	chan = bt_l2cap_le_lookup_tx_cid(conn, BT_L2CAP_CID_ATT);
+	__ASSERT(chan, "No ATT channel found");
+
+	return ATT_CHAN(chan);
+}
+
+static void att_chan_attach(struct bt_att *att, struct bt_att_chan *chan)
+{
+	LOG_DBG("att %p chan %p flags %lu", att, chan, atomic_get(chan->flags));
+
+	/* Lookups on other threads walk the bearers under the host lock */
+	bt_dev_lock();
+
+	if (sys_slist_is_empty(&att->chans)) {
+		/* Init general queues when attaching the first channel */
+		k_fifo_init(&att->tx_queue);
+#if CONFIG_BT_ATT_PREPARE_COUNT > 0
+		sys_slist_init(&att->prep_queue);
+#endif
+	}
+
+	sys_slist_prepend(&att->chans, &chan->node);
+
+	bt_dev_unlock();
 }
 
 static void bt_att_connected(struct bt_l2cap_chan *chan)
 {
-	struct bt_att *att = ATT_CHAN(chan);
-	struct bt_l2cap_le_chan *ch = BT_L2CAP_LE_CHAN(chan);
+	struct bt_att_chan *att_chan = ATT_CHAN(chan);
 
-	BT_DBG("chan %p cid 0x%04x", ch, ch->tx.cid);
+	LOG_DBG("chan %p cid 0x%04x", chan, att_chan_get_tx_cid(att_chan));
 
-#if CONFIG_BT_ATT_PREPARE_COUNT > 0
-	k_fifo_init(&att->prep_queue);
-#endif
+	atomic_set_bit(att_chan->flags, ATT_CONNECTED);
 
-	ch->tx.mtu = BT_ATT_DEFAULT_LE_MTU;
-	ch->rx.mtu = BT_ATT_DEFAULT_LE_MTU;
+	att_chan_mtu_updated(att_chan);
 
-	k_delayed_work_init(&att->timeout_work, att_timeout);
-	sys_slist_init(&att->reqs);
+	k_work_init_delayable(&att_chan->timeout_work, att_timeout);
+
+	bt_gatt_connected(att_chan_get_conn(att_chan));
 }
 
 static void bt_att_disconnected(struct bt_l2cap_chan *chan)
 {
-	struct bt_att *att = ATT_CHAN(chan);
-	struct bt_l2cap_le_chan *ch = BT_L2CAP_LE_CHAN(chan);
+	struct bt_att_chan *att_chan = ATT_CHAN(chan);
+	struct bt_att *att = att_chan->att;
 
-	BT_DBG("chan %p cid 0x%04x", ch, ch->tx.cid);
+	LOG_DBG("chan %p cid 0x%04x", chan, att_chan_get_tx_cid(att_chan));
+
+	if (!att_chan->att) {
+		LOG_DBG("Ignore disconnect on detached ATT chan");
+		return;
+	}
+
+	att_chan_detach(att_chan);
+
+	/* Don't reset if there are still channels to be used */
+	if (!sys_slist_is_empty(&att->chans)) {
+		return;
+	}
 
 	att_reset(att);
 
-	bt_gatt_disconnected(ch->chan.conn);
+	bt_gatt_disconnected(att_chan_get_conn(att_chan));
 }
 
 #if defined(CONFIG_BT_SMP)
-static void bt_att_encrypt_change(struct bt_l2cap_chan *chan,
-				  u8_t hci_status)
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+static uint8_t att_req_retry(struct bt_att_chan *att_chan)
 {
-	struct bt_att *att = ATT_CHAN(chan);
-	struct bt_l2cap_le_chan *ch = BT_L2CAP_LE_CHAN(chan);
-	struct bt_conn *conn = ch->chan.conn;
+	struct bt_att_req *req = att_chan->req;
+	struct net_buf *buf;
 
-	BT_DBG("chan %p conn %p handle %u sec_level 0x%02x status 0x%02x", ch,
-	       conn, conn->handle, conn->sec_level, hci_status);
+	/* Resend buffer */
+	if (!req->encode) {
+		/* This request does not support resending */
+		return BT_ATT_ERR_AUTHENTICATION;
+	}
+
+
+	buf = bt_att_chan_create_pdu(att_chan, req->att_op, req->len);
+	if (!buf) {
+		LOG_ERR("Unable to create retry PDU (%u)", req->att_op);
+		return BT_ATT_ERR_UNLIKELY;
+	}
+
+	if (req->encode(buf, req->len, req->user_data)) {
+		net_buf_unref(buf);
+		return BT_ATT_ERR_UNLIKELY;
+	}
+
+	if (chan_send(att_chan, buf)) {
+		net_buf_unref(buf);
+		return BT_ATT_ERR_UNLIKELY;
+	}
+
+	return BT_ATT_ERR_SUCCESS;
+}
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
+
+static void bt_att_encrypt_change(struct bt_l2cap_chan *chan,
+				  uint8_t hci_status)
+{
+	struct bt_att_chan *att_chan = ATT_CHAN(chan);
+	struct bt_conn *conn = att_chan_get_conn(att_chan);
+
+	LOG_DBG("chan %p conn %p handle %u sec_level 0x%02x status 0x%02x %s", chan, conn,
+		conn->handle, conn->sec_level, hci_status, bt_hci_err_to_str(hci_status));
+
+	if (!att_chan->att) {
+		LOG_DBG("Ignore encrypt change on detached ATT chan");
+		return;
+	}
 
 	/*
 	 * If status (HCI status of security procedure) is non-zero, notify
 	 * outstanding request about security failure.
 	 */
 	if (hci_status) {
-		att_handle_rsp(att, NULL, 0, BT_ATT_ERR_AUTHENTICATION);
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+		if (att_chan->req && att_chan->req->retrying) {
+			att_handle_rsp(att_chan, NULL, 0,
+				       BT_ATT_ERR_AUTHENTICATION);
+		}
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
+
 		return;
 	}
 
-	if (conn->sec_level == BT_SECURITY_LOW) {
+	bt_gatt_encrypt_change(conn);
+
+	if (conn->sec_level == BT_SECURITY_L1) {
 		return;
 	}
 
-	if (!att->req || !att->req->retrying) {
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+	uint8_t err;
+
+	if (!(att_chan->req && att_chan->req->retrying)) {
 		return;
 	}
 
-	k_sem_take(&att->tx_sem, K_FOREVER);
-	if (!att_is_connected(att)) {
-		BT_WARN("Disconnected");
-		k_sem_give(&att->tx_sem);
-		return;
+	LOG_DBG("Retrying");
+
+	err = att_req_retry(att_chan);
+	if (err) {
+		LOG_DBG("Retry failed (%d)", err);
+		att_handle_rsp(att_chan, NULL, 0, err);
 	}
-
-	BT_DBG("Retrying");
-
-	/* Resend buffer */
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, att->req->buf,
-			 att_cb(att->req->buf));
-	att->req->buf = NULL;
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
 }
 #endif /* CONFIG_BT_SMP */
 
-static int bt_att_accept(struct bt_conn *conn, struct bt_l2cap_chan **chan)
+static void bt_att_status(struct bt_l2cap_chan *ch, atomic_t *status)
 {
-	int i;
-	static struct bt_l2cap_chan_ops ops = {
-		.connected = bt_att_connected,
-		.disconnected = bt_att_disconnected,
-		.recv = bt_att_recv,
+	struct bt_att_chan *chan = ATT_CHAN(ch);
+	struct bt_att_req *req;
+
+	LOG_DBG("chan %p status %p", ch, status);
+
+	if (!atomic_test_bit(status, BT_L2CAP_STATUS_OUT)) {
+		return;
+	}
+
+	if (!chan->att) {
+		LOG_DBG("Ignore status on detached ATT chan");
+		return;
+	}
+
+	/* If there is a request pending don't attempt to send */
+	if (chan->req) {
+		return;
+	}
+
+	/* Pull next request from the list */
+	req = get_first_req_matching_chan(&chan->att->reqs, chan);
+	if (req == NULL) {
+		return;
+	}
+
+	if (bt_att_chan_req_send(chan, req) == 0) {
+		return;
+	}
+
+	/* Prepend back to the list as it could not be sent */
+	sys_slist_prepend(&chan->att->reqs, &req->node);
+}
+
+static void att_chan_free(struct bt_att_chan *chan)
+{
+	/* Drop any pending/in-flight ATT TX metadata still referencing this
+	 * channel, so the deferred att_on_sent_cb()/bt_att_sent() work cannot
+	 * dereference the channel after it is freed here. Bluetooth uses a
+	 * cooperative system workqueue, so this runs serialized with
+	 * att_tx_destroy_work_handler() and aligned pointer writes are atomic.
+	 */
+	ARRAY_FOR_EACH(tx_meta_data_storage, i) {
+		if (tx_meta_data_storage[i].att_chan == chan) {
+			tx_meta_data_storage[i].att_chan = NULL;
+		}
+	}
+
+	k_mem_slab_free(&chan_slab, (void *)chan);
+}
+
+static void bt_att_released(struct bt_l2cap_chan *ch)
+{
+	struct bt_att_chan *chan = ATT_CHAN(ch);
+
+	LOG_DBG("chan %p", chan);
+
+	att_chan_free(chan);
+}
+
+#if defined(CONFIG_BT_EATT)
+static void bt_att_reconfigured(struct bt_l2cap_chan *l2cap_chan)
+{
+	struct bt_att_chan *att_chan = ATT_CHAN(l2cap_chan);
+
+	LOG_DBG("chan %p", att_chan);
+
+	att_chan_mtu_updated(att_chan);
+}
+#endif /* CONFIG_BT_EATT */
+
+static const struct bt_l2cap_chan_ops att_chan_ops = {
+	.connected = bt_att_connected,
+	.disconnected = bt_att_disconnected,
+	.recv = bt_att_recv,
+	.sent = bt_att_sent,
+	.status = bt_att_status,
 #if defined(CONFIG_BT_SMP)
-		.encrypt_change = bt_att_encrypt_change,
+	.encrypt_change = bt_att_encrypt_change,
 #endif /* CONFIG_BT_SMP */
-	};
+	.released = bt_att_released,
+#if defined(CONFIG_BT_EATT)
+	.reconfigured = bt_att_reconfigured,
+#endif /* CONFIG_BT_EATT */
+};
 
-	BT_DBG("conn %p handle %u", conn, conn->handle);
+static struct bt_att_chan *att_chan_new(struct bt_att *att, atomic_val_t flags)
+{
+	int quota = 0;
+	struct bt_att_chan *chan;
 
-	for (i = 0; i < ARRAY_SIZE(bt_req_pool); i++) {
-		struct bt_att *att = &bt_req_pool[i];
-
-		if (att->chan.chan.conn) {
-			continue;
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (chan->att == att) {
+			quota++;
 		}
 
-		(void)memset(att, 0, sizeof(*att));
-		att->chan.chan.ops = &ops;
-		k_sem_init(&att->tx_sem, CONFIG_BT_ATT_TX_MAX,
-			   CONFIG_BT_ATT_TX_MAX);
+		if (quota == ATT_CHAN_MAX) {
+			LOG_DBG("Maximum number of channels reached: %d", quota);
+			return NULL;
+		}
+	}
 
-		*chan = &att->chan.chan;
+	if (k_mem_slab_alloc(&chan_slab, (void **)&chan, K_NO_WAIT)) {
+		LOG_WRN("No available ATT channel for conn %p", att->conn);
+		return NULL;
+	}
 
+	(void)memset(chan, 0, sizeof(*chan));
+	att_chan_get_l2cap(chan)->ops = &att_chan_ops;
+	k_fifo_init(&chan->tx_queue);
+	atomic_set(chan->flags, flags);
+	chan->att = att;
+	att_chan_attach(att, chan);
+
+	if (bt_att_is_enhanced(chan)) {
+		/* EATT: The MTU will be sent in the ECRED conn req/rsp PDU. The
+		 * TX MTU is received on L2CAP-level.
+		 */
+		att_chan_set_rx_mtu(chan, BT_LOCAL_ATT_MTU_EATT);
+	} else {
+		/* UATT: L2CAP Basic is not able to communicate the L2CAP MTU
+		 * without help. ATT has to manage the MTU. The initial MTU is
+		 * defined by spec.
+		 */
+		att_chan_set_tx_mtu(chan, BT_ATT_DEFAULT_LE_MTU);
+		att_chan_set_rx_mtu(chan, BT_ATT_DEFAULT_LE_MTU);
+	}
+
+	return chan;
+}
+
+#if defined(CONFIG_BT_EATT)
+size_t bt_eatt_count(struct bt_conn *conn)
+{
+	struct bt_att *att;
+	struct bt_att_chan *chan;
+	size_t eatt_count = 0;
+
+	if (!conn) {
 		return 0;
 	}
 
-	BT_ERR("No available ATT context for conn %p", conn);
+	bt_dev_lock();
 
-	return -ENOMEM;
-}
-
-void bt_att_init(void)
-{
-	static struct bt_l2cap_fixed_chan chan = {
-		.cid		= BT_L2CAP_CID_ATT,
-		.accept		= bt_att_accept,
-	};
-
-	bt_l2cap_le_fixed_chan_register(&chan);
-
-	bt_gatt_init();
-}
-
-u16_t bt_att_get_mtu(struct bt_conn *conn)
-{
-	struct bt_att *att;
-
-	att = att_chan_get(conn);
-	if (!att) {
+	att = att_get(conn);
+	if (att == NULL) {
+		bt_dev_unlock();
 		return 0;
 	}
 
-	/* tx and rx MTU shall be symmetric */
-	return att->chan.tx.mtu;
-}
-
-int bt_att_send(struct bt_conn *conn, struct net_buf *buf, bt_conn_tx_cb_t cb)
-{
-	struct bt_att *att;
-	struct bt_att_hdr *hdr;
-
-	if (!conn || !buf) {
-		return -EINVAL;
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (bt_att_is_enhanced(chan) &&
+		    atomic_test_bit(chan->flags, ATT_CONNECTED)) {
+			eatt_count++;
+		}
 	}
 
-	att = att_chan_get(conn);
+	bt_dev_unlock();
+
+	return eatt_count;
+}
+
+static void att_enhanced_connection_work_handler(struct k_work *work)
+{
+	const struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	const struct bt_att *att = CONTAINER_OF(dwork, struct bt_att, eatt.connection_work);
+	const int err = bt_eatt_connect(att->conn, att->eatt.chans_to_connect);
+
+	if (err == -ENOMEM) {
+		LOG_DBG("Failed to connect %d EATT channels, central has probably "
+		       "already established some.",
+		       att->eatt.chans_to_connect);
+	} else if (err < 0) {
+		LOG_WRN("Failed to connect %d EATT channels (err: %d)", att->eatt.chans_to_connect,
+			err);
+	}
+
+}
+#endif /* CONFIG_BT_EATT */
+
+static struct bt_att *att_new(struct bt_conn *conn)
+{
+	struct bt_att *att;
+
+	if (k_mem_slab_alloc(&att_slab, (void **)&att, K_NO_WAIT)) {
+		LOG_ERR("No available ATT context for conn %p", conn);
+		return NULL;
+	}
+
+	(void)memset(att, 0, sizeof(*att));
+	att->conn = conn;
+	sys_slist_init(&att->reqs);
+	sys_slist_init(&att->chans);
+
+#if defined(CONFIG_BT_EATT)
+	k_work_init_delayable(&att->eatt.connection_work,
+			      att_enhanced_connection_work_handler);
+#endif /* CONFIG_BT_EATT */
+
+	return att;
+}
+
+static int bt_att_accept(struct bt_conn *conn, struct bt_l2cap_chan **ch)
+{
+	struct bt_att *att;
+	struct bt_att_chan *chan;
+
+	LOG_DBG("conn %p handle %u", conn, conn->handle);
+
+	att = att_new(conn);
+	if (att == NULL) {
+		return -ENOMEM;
+	}
+
+	att_handle_rsp_thread = k_current_get();
+
+	chan = att_chan_new(att, 0);
+	if (!chan) {
+		k_mem_slab_free(&att_slab, (void *)att);
+		return -ENOMEM;
+	}
+
+	*ch = att_chan_get_l2cap(chan);
+
+	return 0;
+}
+
+/* The L2CAP channel section is sorted lexicographically. Make sure that ATT fixed channel will be
+ * placed as the last one to ensure that SMP channel is properly initialized before bt_att_connected
+ * tries to send security request.
+ */
+BT_L2CAP_FIXED_CHANNEL_DEFINE(z_att_fixed_chan) = {
+	.cid = BT_L2CAP_CID_ATT,
+	.accept = bt_att_accept,
+};
+
+#if defined(CONFIG_BT_EATT)
+static k_timeout_t credit_based_connection_delay(struct bt_conn *conn)
+{
+	/*
+	 * 5.3 Vol 3, Part G, Section 5.4 L2CAP COLLISION MITIGATION
+	 * ... In this situation, the Central may retry
+	 * immediately but the Peripheral shall wait a minimum of 100 ms before retrying;
+	 * on LE connections, the Peripheral shall wait at least 2 *
+	 * (connPeripheralLatency + 1) * connInterval if that is longer.
+	 */
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && conn->role == BT_CONN_ROLE_CENTRAL) {
+		return K_NO_WAIT;
+	} else if (IS_ENABLED(CONFIG_BT_PERIPHERAL)) {
+		uint8_t random;
+		int err;
+
+		err = bt_rand(&random, sizeof(random));
+		if (err) {
+			random = 0;
+		}
+
+		const uint8_t rand_delay = random & 0x7; /* Small random delay for IOP */
+		/* The maximum value of (latency + 1) * 2 multiplied with the
+		 * maximum connection interval has a maximum value of
+		 * 4000000000 which can be stored in 32-bits, so this won't
+		 * result in an overflow
+		 */
+		const uint32_t calculated_delay_us =
+			2 * (conn->le.latency + 1) * conn->le.interval_us;
+		const uint32_t calculated_delay_ms = calculated_delay_us / USEC_PER_MSEC;
+
+		return K_MSEC(MAX(100, calculated_delay_ms + rand_delay));
+	}
+
+	/* Must be either central or peripheral */
+	__ASSERT_NO_MSG(false);
+	CODE_UNREACHABLE;
+}
+
+static int att_schedule_eatt_connect(struct bt_conn *conn, uint8_t chans_to_connect)
+{
+	struct bt_att *att = att_get(conn);
+
 	if (!att) {
 		return -ENOTCONN;
 	}
 
-	/* Don't use tx_sem if caller has set it own callback */
-	if (!cb) {
-		k_sem_take(&att->tx_sem, K_FOREVER);
-		if (!att_is_connected(att)) {
-			BT_WARN("Disconnected");
-			k_sem_give(&att->tx_sem);
-			return -ENOTCONN;
+	att->eatt.chans_to_connect = chans_to_connect;
+
+	return bt_work_reschedule(&att->eatt.connection_work, credit_based_connection_delay(conn));
+}
+
+static void handle_potential_collision(struct bt_att *att)
+{
+	__ASSERT_NO_MSG(att);
+
+	int err;
+	size_t to_connect = att->eatt.prev_conn_req_missing_chans;
+
+	if (att->eatt.prev_conn_rsp_result == BT_L2CAP_LE_ERR_NO_RESOURCES &&
+	    att->eatt.prev_conn_req_result == BT_L2CAP_LE_ERR_NO_RESOURCES) {
+		LOG_DBG("Credit based connection request collision detected");
+
+		/* Reset to not keep retrying on repeated failures */
+		att->eatt.prev_conn_rsp_result = 0;
+		att->eatt.prev_conn_req_result = 0;
+		att->eatt.prev_conn_req_missing_chans = 0;
+
+		if (to_connect == 0) {
+			return;
+		}
+
+		err = att_schedule_eatt_connect(att->conn, to_connect);
+		if (err < 0) {
+			LOG_ERR("Failed to schedule EATT connection retry (err: %d)", err);
+		}
+	}
+}
+
+static void ecred_connect_req_cb(struct bt_conn *conn, uint16_t result, uint16_t psm)
+{
+	struct bt_att *att = att_get(conn);
+
+	if (!att) {
+		return;
+	}
+
+	if (psm != BT_EATT_PSM) {
+		/* Collision mitigation is only a requirement on the EATT PSM */
+		return;
+	}
+
+	att->eatt.prev_conn_rsp_result = result;
+
+	handle_potential_collision(att);
+}
+
+static void ecred_connect_rsp_cb(struct bt_conn *conn, uint16_t result,
+				 uint8_t attempted_to_connect, uint8_t succeeded_to_connect,
+				 uint16_t psm)
+{
+	struct bt_att *att = att_get(conn);
+
+	if (!att) {
+		return;
+	}
+
+	if (psm != BT_EATT_PSM) {
+		/* Collision mitigation is only a requirement on the EATT PSM */
+		return;
+	}
+
+	att->eatt.prev_conn_req_result = result;
+	att->eatt.prev_conn_req_missing_chans =
+		attempted_to_connect - succeeded_to_connect;
+
+	handle_potential_collision(att);
+}
+
+/* Allocate up to @p count bearers and give them to L2CAP with the request
+ * @p buf, which is consumed. Called with the host lock held, so that the ATT
+ * context is not freed meanwhile and a bearer is never attached to it without
+ * L2CAP having it as well. Returns the number of bearers, or a negative error.
+ */
+static int eatt_chans_connect(struct bt_conn *conn, size_t count, struct net_buf *buf)
+{
+	struct bt_l2cap_chan *chan[BT_L2CAP_ECRED_CHAN_MAX_PER_REQ + 1] = {};
+	struct bt_att_chan *att_chan;
+	struct bt_att *att;
+	size_t i;
+	int err;
+
+	att = att_get(conn);
+	if (att == NULL) {
+		net_buf_unref(buf);
+		return -ENOTCONN;
+	}
+
+	for (i = 0U; i < count; i++) {
+		att_chan = att_chan_new(att, BIT(ATT_ENHANCED));
+		if (att_chan == NULL) {
+			break;
+		}
+
+		chan[i] = att_chan_get_l2cap(att_chan);
+	}
+
+	if (i == 0U) {
+		net_buf_unref(buf);
+		return 0;
+	}
+
+	err = bt_l2cap_ecred_chan_connect_req(conn, chan, BT_EATT_PSM, buf);
+	if (err < 0) {
+		/* L2CAP has none of them */
+		while (i > 0U) {
+			i--;
+			att_chan_detach(ATT_CHAN(chan[i]));
+			att_chan_free(ATT_CHAN(chan[i]));
+		}
+
+		return err;
+	}
+
+	return (int)i;
+}
+
+int bt_eatt_connect(struct bt_conn *conn, size_t num_channels)
+{
+	struct net_buf *buf;
+	bool requested = false;
+	size_t count;
+	int ret;
+
+	if (!conn) {
+		return -EINVAL;
+	}
+
+	/* Check the encryption level for EATT */
+	if (bt_conn_get_security(conn) < BT_SECURITY_L2) {
+		/* Vol 3, Part G, Section 5.3.2 Channel Requirements states:
+		 * The channel shall be encrypted.
+		 */
+		return -EPERM;
+	}
+
+	if (num_channels > CONFIG_BT_EATT_MAX || num_channels == 0) {
+		return -EINVAL;
+	}
+
+	/* One request at a time. The allocation of the request may wait, so it
+	 * comes first, without the host lock.
+	 */
+	while (num_channels > 0U) {
+		count = MIN(num_channels, BT_L2CAP_ECRED_CHAN_MAX_PER_REQ);
+
+		buf = bt_l2cap_ecred_conn_req_alloc(count);
+		if (buf == NULL) {
+			return -ENOMEM;
+		}
+
+		bt_dev_lock();
+		ret = eatt_chans_connect(conn, count, buf);
+		bt_dev_unlock();
+
+		if (ret < 0) {
+			return ret;
+		}
+
+		if (ret == 0) {
+			/* No bearer left */
+			return requested ? 0 : -ENOMEM;
+		}
+
+		requested = true;
+
+		if ((size_t)ret < count) {
+			/* No bearer left for another request */
+			break;
+		}
+
+		num_channels -= count;
+	}
+
+	return 0;
+}
+
+#if defined(CONFIG_BT_EATT_AUTO_CONNECT)
+static void eatt_auto_connect(struct bt_conn *conn, bt_security_t level,
+			      enum bt_security_err err)
+{
+	int eatt_err;
+
+	if (!bt_conn_is_le(conn) || (err != 0) || level < BT_SECURITY_L2 ||
+	    !bt_att_fixed_chan_only(conn)) {
+		return;
+	}
+
+	eatt_err = att_schedule_eatt_connect(conn, CONFIG_BT_EATT_MAX);
+	if (eatt_err < 0) {
+		LOG_WRN("Automatic creation of EATT bearers failed on "
+			"connection %s with error %d", bt_conn_dst_str(conn), eatt_err);
+	}
+}
+
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+	.security_changed = eatt_auto_connect,
+};
+
+#endif /* CONFIG_BT_EATT_AUTO_CONNECT */
+
+int bt_eatt_disconnect(struct bt_conn *conn)
+{
+	struct bt_att_chan *chan;
+	struct bt_att *att;
+	int err = -ENOTCONN;
+
+	if (!conn) {
+		return -EINVAL;
+	}
+
+	att = att_get(conn);
+	if (att == NULL) {
+		return -ENOTCONN;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (bt_att_is_enhanced(chan)) {
+			err = bt_l2cap_chan_disconnect(att_chan_get_l2cap(chan));
 		}
 	}
 
-	hdr = (void *)buf->data;
+	return err;
+}
 
-	BT_DBG("code 0x%02x", hdr->code);
+#if defined(CONFIG_BT_TESTING)
+int bt_eatt_disconnect_one(struct bt_conn *conn)
+{
+	struct bt_att *att;
+	struct bt_att_chan *chan;
 
-	if (hdr->code == BT_ATT_OP_SIGNED_WRITE_CMD) {
-		int err;
+	if (!conn) {
+		return -EINVAL;
+	}
 
-		err = bt_smp_sign(conn, buf);
-		if (err) {
-			BT_ERR("Error signing data");
-			k_sem_give(&att->tx_sem);
+	att = att_get(conn);
+	if (att == NULL) {
+		return -ENOTCONN;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (bt_att_is_enhanced(chan)) {
+			return bt_l2cap_chan_disconnect(att_chan_get_l2cap(chan));
+		}
+	}
+
+	return -ENOTCONN;
+}
+
+int bt_eatt_reconfigure(struct bt_conn *conn, uint16_t mtu)
+{
+	struct bt_att_chan *att_chan;
+	struct bt_att *att;
+	struct bt_l2cap_chan *chans[CONFIG_BT_EATT_MAX + 1] = {};
+	size_t offset = 0;
+	size_t i = 0;
+	int err;
+
+	att = att_get(conn);
+	if (att == NULL) {
+		return -ENOTCONN;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, att_chan, node) {
+		if (bt_att_is_enhanced(att_chan)) {
+			chans[i] = att_chan_get_l2cap(att_chan);
+			i++;
+		}
+	}
+
+	while (offset < i) {
+		/* bt_l2cap_ecred_chan_reconfigure() uses the first BT_L2CAP_ECRED_CHAN_MAX_PER_REQ
+		 * elements of the array or until a null-terminator is reached.
+		 */
+		err = bt_l2cap_ecred_chan_reconfigure(&chans[offset], mtu);
+		if (err < 0) {
 			return err;
 		}
+
+		offset += BT_L2CAP_ECRED_CHAN_MAX_PER_REQ;
 	}
 
-	bt_l2cap_send_cb(conn, BT_L2CAP_CID_ATT, buf, cb ? cb : att_cb(buf));
+	return 0;
+}
+#endif /* CONFIG_BT_TESTING */
+#endif /* CONFIG_BT_EATT */
+
+static int bt_eatt_accept(struct bt_conn *conn, struct bt_l2cap_server *server,
+			  struct bt_l2cap_chan **chan)
+{
+	struct bt_att_chan *att_chan = att_get_fixed_chan(conn);
+	struct bt_att *att = att_chan->att;
+
+	LOG_DBG("conn %p handle %u", conn, conn->handle);
+
+	att_chan = att_chan_new(att, BIT(ATT_ENHANCED));
+	if (att_chan) {
+		*chan = att_chan_get_l2cap(att_chan);
+		return 0;
+	}
+
+	return -ENOMEM;
+}
+
+static void bt_eatt_init(void)
+{
+	int err;
+	static struct bt_l2cap_server eatt_l2cap = {
+		.psm = BT_EATT_PSM,
+		.sec_level = BT_SECURITY_L2,
+		.accept = bt_eatt_accept,
+	};
+
+	LOG_DBG("");
+
+	err = bt_l2cap_server_register(&eatt_l2cap);
+	if (err < 0 && err != -EALREADY) {
+		LOG_ERR("EATT Server registration failed %d", err);
+	}
+
+#if defined(CONFIG_BT_EATT)
+	static const struct bt_l2cap_ecred_cb cb = {
+		.ecred_conn_rsp = ecred_connect_rsp_cb,
+		.ecred_conn_req = ecred_connect_req_cb,
+	};
+
+	bt_l2cap_register_ecred_cb(&cb);
+#endif /* CONFIG_BT_EATT */
+}
+
+void bt_att_init(void)
+{
+	bt_gatt_init();
+
+	if (IS_ENABLED(CONFIG_BT_EATT)) {
+		bt_eatt_init();
+	}
+
+#if CONFIG_BT_ATT_PREPARE_COUNT > 0
+	if (CONFIG_BT_ATT_PREPARE_COUNT > PREP_QUEUE_MAX * CONFIG_BT_MAX_CONN) {
+		LOG_WRN("%d of %d prepare write buffers are unusable (limit %d per connection)",
+			CONFIG_BT_ATT_PREPARE_COUNT - PREP_QUEUE_MAX * CONFIG_BT_MAX_CONN,
+			CONFIG_BT_ATT_PREPARE_COUNT, PREP_QUEUE_MAX);
+	}
+#endif /* CONFIG_BT_ATT_PREPARE_COUNT > 0 */
+}
+
+uint16_t bt_att_get_mtu(struct bt_conn *conn)
+{
+	struct bt_att_chan *chan, *tmp;
+	struct bt_att *att;
+	uint16_t mtu = 0;
+
+	bt_dev_lock();
+
+	att = att_get(conn);
+	if (att == NULL) {
+		bt_dev_unlock();
+		return 0;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		if (bt_att_mtu(chan) > mtu) {
+			mtu = bt_att_mtu(chan);
+		}
+	}
+
+	bt_dev_unlock();
+
+	return mtu;
+}
+
+uint16_t bt_att_get_uatt_mtu(struct bt_conn *conn)
+{
+	struct bt_att_chan *chan, *tmp;
+	struct bt_att *att;
+	uint16_t mtu;
+
+	bt_dev_lock();
+
+	att = att_get(conn);
+	if (att == NULL) {
+		bt_dev_unlock();
+		return 0;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		if (!bt_att_is_enhanced(chan)) {
+			mtu = bt_att_mtu(chan);
+			bt_dev_unlock();
+			return mtu;
+		}
+	}
+
+	bt_dev_unlock();
+
+	LOG_WRN("No UATT channel found in %p", conn);
+
+	return 0;
+}
+
+int bt_att_get_max_notify_size(struct bt_conn *conn, enum bt_att_chan_opt chan_opt)
+{
+	/* Opcode (1 octet) + attribute handle (2 octets) */
+	const uint16_t att_ntf_hdr_size = sizeof(struct bt_att_hdr) + sizeof(struct bt_att_notify);
+	struct bt_att_chan *chan, *tmp;
+	struct bt_att *att;
+	uint16_t mtu = 0;
+
+	if (conn == NULL) {
+		return -EINVAL;
+	}
+
+	if (!bt_conn_is_le(conn)) {
+		LOG_DBG("conn %p is not LE ACL", conn);
+		return -EINVAL;
+	}
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		LOG_DBG("conn %p is not connected (%d)", conn, conn->state);
+		return -ENOTCONN;
+	}
+
+	if ((!IS_ENABLED(CONFIG_BT_EATT) && (chan_opt & BT_ATT_CHAN_OPT_ENHANCED_ONLY) != 0) ||
+	    !(chan_opt == BT_ATT_CHAN_OPT_NONE || chan_opt == BT_ATT_CHAN_OPT_UNENHANCED_ONLY ||
+	      chan_opt == BT_ATT_CHAN_OPT_ENHANCED_ONLY)) {
+		LOG_DBG("Invalid channel options %d for conn %p", chan_opt, conn);
+		return -EINVAL;
+	}
+
+	bt_dev_lock();
+
+	att = att_get(conn);
+	if (att == NULL) {
+		bt_dev_unlock();
+		LOG_DBG("Could not get ATT for conn %p", conn);
+		return -ENOTCONN;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		if (att_chan_matches_chan_opt(chan, chan_opt) && (bt_att_mtu(chan) > mtu)) {
+			mtu = bt_att_mtu(chan);
+		}
+	}
+
+	bt_dev_unlock();
+
+	if (mtu > att_ntf_hdr_size) {
+		return (int)(mtu - att_ntf_hdr_size);
+	}
+
+	return 0;
+}
+
+static void att_chan_mtu_updated(struct bt_att_chan *updated_chan)
+{
+	struct bt_att *att = updated_chan->att;
+	struct bt_att_chan *chan, *tmp;
+	uint16_t max_tx = 0, max_rx = 0;
+
+	/* Get maximum MTU's of other channels */
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		if (chan == updated_chan) {
+			continue;
+		}
+		max_tx = MAX(max_tx, att_chan_get_tx_mtu(chan));
+		max_rx = MAX(max_rx, att_chan_get_rx_mtu(chan));
+	}
+
+	/* If either maximum MTU has changed */
+	if ((att_chan_get_tx_mtu(updated_chan) > max_tx) ||
+	    (att_chan_get_rx_mtu(updated_chan) > max_rx)) {
+		max_tx = MAX(max_tx, att_chan_get_tx_mtu(updated_chan));
+		max_rx = MAX(max_rx, att_chan_get_rx_mtu(updated_chan));
+		bt_gatt_att_max_mtu_changed(att->conn, max_tx, max_rx);
+	}
+}
+
+struct bt_att_req *bt_att_req_alloc(k_timeout_t timeout)
+{
+	struct bt_att_req *req = NULL;
+	k_tid_t current_thread = k_current_get();
+
+	if (current_thread == att_handle_rsp_thread ||
+	    current_thread == k_work_queue_thread_get(&k_sys_work_q)) {
+		/* bt_att_req are released by the att_handle_rsp_thread.
+		 * A blocking allocation the same thread would cause a
+		 * deadlock.
+		 *
+		 * Likewise, the system work queue is used for
+		 * tx_processor(), which is needed to send currently
+		 * pending requests. Blocking here in a situation where
+		 * all the request holding a bt_att_req have yet to go
+		 * through the tx_processor() would cause a deadlock.
+		 *
+		 * Note the att_handle_rsp_thread might be the system
+		 * work queue thread or the dedicated BT RX WQ thread,
+		 * depending on kconfig.
+		 */
+		LOG_DBG("Timeout discarded. No blocking on BT RX WQ or SYS WQ threads.");
+		timeout = K_NO_WAIT;
+	}
+
+	/* Reserve space for request */
+	if (k_mem_slab_alloc(&req_slab, (void **)&req, timeout)) {
+		LOG_DBG("No space for req");
+		return NULL;
+	}
+
+	LOG_DBG("req %p", req);
+
+	memset(req, 0, sizeof(*req));
+
+	return req;
+}
+
+void bt_att_req_free(struct bt_att_req *req)
+{
+	LOG_DBG("req %p", req);
+
+	net_buf_drop(&req->buf);
+
+	k_mem_slab_free(&req_slab, (void *)req);
+}
+
+int bt_att_send(struct bt_conn *conn, struct net_buf *buf)
+{
+	struct bt_att *att;
+
+	__ASSERT_NO_MSG(conn);
+	__ASSERT_NO_MSG(buf);
+
+	/* Disconnect processing frees the ATT context on the RX workqueue
+	 * without the host lock. Take the host lock before the lookup so that
+	 * L2CAP does not wait for it later, and keep the RX workqueue out with
+	 * the scheduler lock.
+	 */
+	bt_dev_lock();
+	k_sched_lock();
+
+	att = att_get(conn);
+	if (!att) {
+		k_sched_unlock();
+		bt_dev_unlock();
+		net_buf_unref(buf);
+		return -ENOTCONN;
+	}
+
+	k_fifo_put(&att->tx_queue, net_buf_take(&buf));
+	att_send_process(att);
+
+	k_sched_unlock();
+	bt_dev_unlock();
 
 	return 0;
 }
@@ -2247,49 +4358,199 @@ int bt_att_req_send(struct bt_conn *conn, struct bt_att_req *req)
 {
 	struct bt_att *att;
 
-	BT_DBG("conn %p req %p", conn, req);
+	LOG_DBG("conn %p req %p", conn, req);
 
-	if (!conn || !req) {
-		return -EINVAL;
-	}
+	__ASSERT_NO_MSG(conn);
+	__ASSERT_NO_MSG(req);
 
-	att = att_chan_get(conn);
+	/* att_handle_rsp() processes the request queue on the RX workqueue
+	 * without the host lock, relying on cooperative scheduling: hold the
+	 * scheduler lock as well so that it cannot preempt a preemptible
+	 * caller mid-update.
+	 */
+	bt_dev_lock();
+	k_sched_lock();
+
+	att = att_get(conn);
 	if (!att) {
+		k_sched_unlock();
+		bt_dev_unlock();
 		return -ENOTCONN;
 	}
 
-	/* Check if there is a request outstanding */
-	if (att->req) {
-		/* Queue the request to be send later */
-		sys_slist_append(&att->reqs, &req->node);
-		return 0;
+	sys_slist_append(&att->reqs, &req->node);
+	att_req_send_process(att);
+
+	k_sched_unlock();
+	bt_dev_unlock();
+
+	return 0;
+}
+
+static bool bt_att_chan_req_cancel(struct bt_att_chan *chan,
+				   struct bt_att_req *req)
+{
+	if (chan->req != req) {
+		return false;
 	}
 
-	return att_send_req(att, req);
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+	/* A request waiting for a security retry has already had its error
+	 * response consumed and its timeout stopped, so neither a response
+	 * nor a timeout is left to clear the placeholder: release the bearer
+	 * now and let the next queued request use it.
+	 */
+	if (req->retrying) {
+		chan->req = NULL;
+		bt_att_req_free(req);
+		att_req_send_process(chan->att);
+
+		return true;
+	}
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
+
+	chan->req = &cancel;
+
+	bt_att_req_free(req);
+
+	return true;
 }
 
 void bt_att_req_cancel(struct bt_conn *conn, struct bt_att_req *req)
 {
 	struct bt_att *att;
+	struct bt_att_chan *chan, *tmp;
 
-	BT_DBG("req %p", req);
+	LOG_DBG("req %p", req);
 
 	if (!conn || !req) {
 		return;
 	}
 
-	att = att_chan_get(conn);
+	att = att_get(conn);
 	if (!att) {
 		return;
 	}
 
-	/* Check if request is outstanding */
-	if (att->req == req) {
-		att->req = NULL;
-	} else {
-		/* Remove request from the list */
-		sys_slist_find_and_remove(&att->reqs, &req->node);
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
+		/* Check if request is outstanding */
+		if (bt_att_chan_req_cancel(chan, req)) {
+			return;
+		}
 	}
 
-	att_req_destroy(req);
+	/* Remove request from the list */
+	sys_slist_find_and_remove(&att->reqs, &req->node);
+
+	bt_att_req_free(req);
+}
+
+struct bt_att_req *bt_att_find_req_by_user_data(struct bt_conn *conn, const void *user_data)
+{
+	struct bt_att *att;
+	struct bt_att_chan *chan;
+	struct bt_att_req *req;
+
+	if (user_data == NULL) {
+		return NULL;
+	}
+
+	att = att_get(conn);
+	if (!att) {
+		return NULL;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (chan->req != NULL && chan->req->user_data == user_data) {
+			return chan->req;
+		}
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->reqs, req, node) {
+		if (req->user_data == user_data) {
+			return req;
+		}
+	}
+
+	return NULL;
+}
+
+bool bt_att_fixed_chan_only(struct bt_conn *conn)
+{
+#if defined(CONFIG_BT_EATT)
+	return bt_eatt_count(conn) == 0;
+#else
+	return true;
+#endif /* CONFIG_BT_EATT */
+}
+
+void bt_att_clear_out_of_sync_sent(struct bt_conn *conn)
+{
+	struct bt_att *att = att_get(conn);
+	struct bt_att_chan *chan;
+
+	if (!att) {
+		return;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		atomic_clear_bit(chan->flags, ATT_OUT_OF_SYNC_SENT);
+	}
+}
+
+bool bt_att_out_of_sync_sent_on_fixed(struct bt_conn *conn)
+{
+	struct bt_att_chan *att_chan;
+
+	att_chan = att_get_uatt_chan(conn);
+	if (att_chan == NULL) {
+		return false;
+	}
+
+	return atomic_test_bit(att_chan->flags, ATT_OUT_OF_SYNC_SENT);
+}
+
+void bt_att_set_tx_meta_data(struct net_buf *buf, bt_gatt_complete_func_t func, void *user_data,
+			     enum bt_att_chan_opt chan_opt)
+{
+	struct bt_att_tx_meta_data *data = att_get_tx_meta_data(buf);
+
+	data->func = func;
+	data->user_data = user_data;
+	data->attr_count = 1;
+	data->chan_opt = chan_opt;
+}
+
+void bt_att_increment_tx_meta_data_attr_count(struct net_buf *buf, uint16_t attr_count)
+{
+	struct bt_att_tx_meta_data *data = att_get_tx_meta_data(buf);
+
+	data->attr_count += attr_count;
+}
+
+bool bt_att_tx_meta_data_match(const struct net_buf *buf, bt_gatt_complete_func_t func,
+			       const void *user_data, enum bt_att_chan_opt chan_opt)
+{
+	const struct bt_att_tx_meta_data *meta = att_get_tx_meta_data(buf);
+
+	return ((meta->func == func) &&
+		(meta->user_data == user_data) &&
+		(meta->chan_opt == chan_opt));
+}
+
+bool bt_att_chan_opt_valid(struct bt_conn *conn, enum bt_att_chan_opt chan_opt)
+{
+	if ((chan_opt & (BT_ATT_CHAN_OPT_ENHANCED_ONLY | BT_ATT_CHAN_OPT_UNENHANCED_ONLY)) ==
+	    (BT_ATT_CHAN_OPT_ENHANCED_ONLY | BT_ATT_CHAN_OPT_UNENHANCED_ONLY)) {
+		/* Enhanced and Unenhanced are mutually exclusive */
+		return false;
+	}
+
+	/* Choosing EATT requires EATT channels connected and encryption enabled */
+	if (chan_opt & BT_ATT_CHAN_OPT_ENHANCED_ONLY) {
+		return (bt_conn_get_security(conn) > BT_SECURITY_L1) &&
+		       !bt_att_fixed_chan_only(conn);
+	}
+
+	return true;
 }

@@ -8,7 +8,7 @@
 
 #define NET_LOG_LEVEL CONFIG_NET_L2_ETHERNET_LOG_LEVEL
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_test, NET_LOG_LEVEL);
 
 #include <zephyr/types.h>
@@ -16,17 +16,18 @@ LOG_MODULE_REGISTER(net_test, NET_LOG_LEVEL);
 #include <stddef.h>
 #include <string.h>
 #include <errno.h>
-#include <misc/printk.h>
-#include <linker/sections.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/linker/sections.h>
+#include <zephyr/random/random.h>
 
-#include <ztest.h>
+#include <zephyr/ztest.h>
 
-#include <net/buf.h>
-#include <net/net_ip.h>
-#include <net/net_pkt.h>
-#include <net/ethernet.h>
-#include <net/dummy.h>
-#include <net/net_l2.h>
+#include <zephyr/net_buf.h>
+#include <zephyr/net/net_ip.h>
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/dummy.h>
+#include <zephyr/net/net_l2.h>
 
 #include "ipv6.h"
 
@@ -39,24 +40,24 @@ LOG_MODULE_REGISTER(net_test, NET_LOG_LEVEL);
 #define DBG(fmt, ...)
 #endif
 
-#define PORT 9999
+#define TEST_PORT 9999
 
 static char *test_data = "Test data to be sent";
 
 /* Interface 1 addresses */
-static struct in6_addr my_addr1 = { { { 0x20, 0x01, 0x0d, 0xb8, 1, 0, 0, 0,
+static struct net_in6_addr my_addr1 = { { { 0x20, 0x01, 0x0d, 0xb8, 1, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0, 0x1 } } };
 
 /* Interface 2 addresses */
-static struct in6_addr my_addr2 = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+static struct net_in6_addr my_addr2 = { { { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0, 0x1 } } };
 
 /* Destination address for test packets */
-static struct in6_addr dst_addr = { { { 0x20, 0x01, 0x0d, 0xb8, 9, 0, 0, 0,
+static struct net_in6_addr dst_addr = { { { 0x20, 0x01, 0x0d, 0xb8, 9, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0, 0x1 } } };
 
 /* Extra address is assigned to ll_addr */
-static struct in6_addr ll_addr = { { { 0xfe, 0x80, 0x43, 0xb8, 0, 0, 0, 0,
+static struct net_in6_addr ll_addr = { { { 0xfe, 0x80, 0x43, 0xb8, 0, 0, 0, 0,
 				       0, 0, 0, 0xf2, 0xaa, 0x29, 0x02,
 				       0x04 } } };
 
@@ -69,9 +70,15 @@ static bool test_failed;
 static bool test_started;
 static bool do_timestamp;
 static bool timestamp_cb_called;
+static int self_unregister_called;
+static int unregister_other_called;
+static int unregistered_target_called;
 static struct net_if_timestamp_cb timestamp_cb;
 static struct net_if_timestamp_cb timestamp_cb_2;
 static struct net_if_timestamp_cb timestamp_cb_3;
+static struct net_if_timestamp_cb timestamp_cb_self_unregister;
+static struct net_if_timestamp_cb timestamp_cb_unregister_other;
+static struct net_if_timestamp_cb timestamp_cb_unregister_target;
 
 static K_SEM_DEFINE(wait_data, 0, UINT_MAX);
 
@@ -79,7 +86,7 @@ static K_SEM_DEFINE(wait_data, 0, UINT_MAX);
 
 struct eth_context {
 	struct net_if *iface;
-	u8_t mac_addr[6];
+	uint8_t mac_addr[6];
 };
 
 static struct eth_context eth_context;
@@ -87,8 +94,8 @@ static struct eth_context eth_context2;
 
 static void eth_iface_init(struct net_if *iface)
 {
-	struct device *dev = net_if_get_device(iface);
-	struct eth_context *context = dev->driver_data;
+	const struct device *dev = net_if_get_device(iface);
+	struct eth_context *context = dev->data;
 
 	net_if_set_link_addr(iface, context->mac_addr,
 			     sizeof(context->mac_addr),
@@ -97,7 +104,7 @@ static void eth_iface_init(struct net_if *iface)
 	ethernet_init(iface);
 }
 
-static int eth_tx(struct device *dev, struct net_pkt *pkt)
+static int eth_tx(const struct device *dev, struct net_pkt *pkt)
 {
 	if (!pkt->buffer) {
 		DBG("No data to send!\n");
@@ -120,19 +127,20 @@ static int eth_tx(struct device *dev, struct net_pkt *pkt)
 	return 0;
 }
 
-static enum ethernet_hw_caps eth_get_capabilities(struct device *dev)
+static enum ethernet_hw_caps eth_get_capabilities(const struct device *dev __unused,
+						  struct net_if *iface __unused)
 {
 	return 0;
 }
 
-static struct ethernet_api api_funcs = {
+static DEVICE_API(ethernet, api_funcs) = {
 	.iface_api.init = eth_iface_init,
 
 	.get_capabilities = eth_get_capabilities,
 	.send = eth_tx,
 };
 
-static void generate_mac(u8_t *mac_addr)
+static void generate_mac(uint8_t *mac_addr)
 {
 	/* 00-00-5E-00-53-xx Documentation RFC 7042 */
 	mac_addr[0] = 0x00;
@@ -140,24 +148,24 @@ static void generate_mac(u8_t *mac_addr)
 	mac_addr[2] = 0x5E;
 	mac_addr[3] = 0x00;
 	mac_addr[4] = 0x53;
-	mac_addr[5] = sys_rand32_get();
+	mac_addr[5] = sys_rand8_get();
 }
 
-static int eth_init(struct device *dev)
+static int eth_init(const struct device *dev)
 {
-	struct eth_context *context = dev->driver_data;
+	struct eth_context *context = dev->data;
 
 	generate_mac(context->mac_addr);
 
 	return 0;
 }
 
-ETH_NET_DEVICE_INIT(eth_test, "eth_test", eth_init, &eth_context,
-		    NULL, CONFIG_ETH_INIT_PRIORITY, &api_funcs,
+ETH_NET_DEVICE_INIT(eth_test, "eth_test", eth_init, NULL,
+		    &eth_context, NULL, CONFIG_ETH_INIT_PRIORITY, &api_funcs,
 		    NET_ETH_MTU);
 
-ETH_NET_DEVICE_INIT(eth_test2, "eth_test2", eth_init, &eth_context2,
-		    NULL, CONFIG_ETH_INIT_PRIORITY, &api_funcs,
+ETH_NET_DEVICE_INIT(eth_test2, "eth_test2", eth_init, NULL,
+		    &eth_context2, NULL, CONFIG_ETH_INIT_PRIORITY, &api_funcs,
 		    NET_ETH_MTU);
 
 static void timestamp_callback(struct net_pkt *pkt)
@@ -170,7 +178,7 @@ static void timestamp_callback(struct net_pkt *pkt)
 		 */
 		zassert_true(pkt->timestamp.nanosecond > pkt->timestamp.second,
 			     "Timestamp not working ok (%d < %d)\n",
-			     pkt->timestamp.nanosecond, pkt->timestamp.second);
+			     (int)pkt->timestamp.nanosecond, (int)pkt->timestamp.second);
 	}
 
 	/* The pkt was ref'ed in send_some_data()() */
@@ -181,7 +189,7 @@ static void timestamp_callback(struct net_pkt *pkt)
 	}
 }
 
-static void timestamp_setup(void)
+void test_timestamp_setup(void)
 {
 	struct net_if *iface;
 	struct net_pkt *pkt;
@@ -200,7 +208,7 @@ static void timestamp_setup(void)
 	net_if_call_timestamp_cb(pkt);
 
 	zassert_true(timestamp_cb_called, "Timestamp callback not called\n");
-	zassert_equal(atomic_get(&pkt->atomic_ref), 0, "Pkt %p not released\n");
+	zassert_equal(atomic_get(&pkt->atomic_ref), 0, "Pkt %p not released\n", pkt);
 }
 
 static void timestamp_callback_2(struct net_pkt *pkt)
@@ -213,7 +221,7 @@ static void timestamp_callback_2(struct net_pkt *pkt)
 		 */
 		zassert_true(pkt->timestamp.nanosecond > pkt->timestamp.second,
 			     "Timestamp not working ok (%d < %d)\n",
-			     pkt->timestamp.nanosecond, pkt->timestamp.second);
+			     (int)pkt->timestamp.nanosecond, (int)pkt->timestamp.second);
 	}
 
 	zassert_equal(eth_interfaces[1], net_pkt_iface(pkt),
@@ -227,7 +235,32 @@ static void timestamp_callback_2(struct net_pkt *pkt)
 	}
 }
 
-static void timestamp_setup_2nd_iface(void)
+static void timestamp_callback_self_unregister(struct net_pkt *pkt)
+{
+	self_unregister_called++;
+
+	net_if_unregister_timestamp_cb(&timestamp_cb_self_unregister);
+
+	net_pkt_unref(pkt);
+}
+
+static void timestamp_callback_unregister_target(struct net_pkt *pkt)
+{
+	unregistered_target_called++;
+
+	net_pkt_unref(pkt);
+}
+
+static void timestamp_callback_unregister_other(struct net_pkt *pkt)
+{
+	unregister_other_called++;
+
+	net_if_unregister_timestamp_cb(&timestamp_cb_unregister_target);
+
+	net_pkt_unref(pkt);
+}
+
+void test_timestamp_setup_2nd_iface(void)
 {
 	struct net_if *iface;
 	struct net_pkt *pkt;
@@ -246,10 +279,10 @@ static void timestamp_setup_2nd_iface(void)
 	net_if_call_timestamp_cb(pkt);
 
 	zassert_true(timestamp_cb_called, "Timestamp callback not called\n");
-	zassert_equal(atomic_get(&pkt->atomic_ref), 0, "Pkt %p not released\n");
+	zassert_equal(atomic_get(&pkt->atomic_ref), 0, "Pkt %p not released\n", pkt);
 }
 
-static void timestamp_setup_all(void)
+void test_timestamp_setup_all(void)
 {
 	struct net_pkt *pkt;
 
@@ -271,12 +304,12 @@ static void timestamp_setup_all(void)
 	net_if_call_timestamp_cb(pkt);
 
 	zassert_true(timestamp_cb_called, "Timestamp callback not called\n");
-	zassert_equal(atomic_get(&pkt->atomic_ref), 0, "Pkt %p not released\n");
+	zassert_equal(atomic_get(&pkt->atomic_ref), 0, "Pkt %p not released\n", pkt);
 
 	net_if_unregister_timestamp_cb(&timestamp_cb_3);
 }
 
-static void timestamp_cleanup(void)
+void test_timestamp_cleanup(void)
 {
 	struct net_if *iface;
 	struct net_pkt *pkt;
@@ -295,9 +328,67 @@ static void timestamp_cleanup(void)
 	net_if_call_timestamp_cb(pkt);
 
 	zassert_false(timestamp_cb_called, "Timestamp callback called\n");
-	zassert_false(atomic_get(&pkt->atomic_ref) < 1, "Pkt %p released\n");
+	zassert_false(atomic_get(&pkt->atomic_ref) < 1, "Pkt %p released\n", pkt);
 
 	net_pkt_unref(pkt);
+}
+
+void test_timestamp_unregister_self(void)
+{
+	struct net_if *iface = eth_interfaces[0];
+	struct net_pkt *pkt;
+
+	self_unregister_called = 0;
+
+	net_if_register_timestamp_cb(&timestamp_cb_self_unregister, NULL, iface,
+				     timestamp_callback_self_unregister);
+
+	pkt = net_pkt_alloc_on_iface(iface, K_FOREVER);
+	net_if_call_timestamp_cb(pkt);
+
+	zassert_equal(self_unregister_called, 1,
+		      "Self unregister callback count %d",
+		      self_unregister_called);
+	zassert_equal(atomic_get(&pkt->atomic_ref), 0,
+		      "Pkt %p not released\n", pkt);
+
+	pkt = net_pkt_alloc_on_iface(iface, K_FOREVER);
+	net_if_call_timestamp_cb(pkt);
+
+	zassert_equal(self_unregister_called, 1,
+		      "Self unregister callback called after removal");
+	zassert_true(atomic_get(&pkt->atomic_ref) > 0,
+		     "Pkt %p released\n", pkt);
+
+	net_pkt_unref(pkt);
+}
+
+void test_timestamp_unregister_other(void)
+{
+	struct net_if *iface = eth_interfaces[0];
+	struct net_pkt *pkt;
+
+	unregister_other_called = 0;
+	unregistered_target_called = 0;
+
+	net_if_register_timestamp_cb(&timestamp_cb_unregister_target, NULL, iface,
+				     timestamp_callback_unregister_target);
+	net_if_register_timestamp_cb(&timestamp_cb_unregister_other, NULL, iface,
+				     timestamp_callback_unregister_other);
+
+	pkt = net_pkt_alloc_on_iface(iface, K_FOREVER);
+	net_if_call_timestamp_cb(pkt);
+
+	zassert_equal(unregister_other_called, 1,
+		      "Unregister-other callback count %d",
+		      unregister_other_called);
+	zassert_equal(unregistered_target_called, 0,
+		      "Removed callback was still invoked");
+	zassert_equal(atomic_get(&pkt->atomic_ref), 0,
+		      "Pkt %p not released\n", pkt);
+
+	net_if_unregister_timestamp_cb(&timestamp_cb_unregister_other);
+	net_if_unregister_timestamp_cb(&timestamp_cb_unregister_target);
 }
 
 struct user_data {
@@ -340,7 +431,7 @@ static void iface_cb(struct net_if *iface, void *user_data)
 	ud->total_if_count++;
 }
 
-static void address_setup(void)
+void test_address_setup(void)
 {
 	struct net_if_addr *ifaddr;
 	struct net_if *iface1, *iface2;
@@ -363,7 +454,7 @@ static void address_setup(void)
 		zassert_not_null(ifaddr, "addr1\n");
 	}
 
-	/* For testing purposes we need to set the adddresses preferred */
+	/* For testing purposes we need to set the addresses preferred */
 	ifaddr->addr_state = NET_ADDR_PREFERRED;
 
 	ifaddr = net_if_ipv6_addr_add(iface1, &ll_addr,
@@ -396,21 +487,19 @@ static void address_setup(void)
 	test_failed = false;
 }
 
-static bool add_neighbor(struct net_if *iface, struct in6_addr *addr)
+static bool add_neighbor(struct net_if *iface, struct net_in6_addr *addr)
 {
-	struct net_linkaddr_storage llstorage;
 	struct net_linkaddr lladdr;
 	struct net_nbr *nbr;
 
-	llstorage.addr[0] = 0x01;
-	llstorage.addr[1] = 0x02;
-	llstorage.addr[2] = 0x33;
-	llstorage.addr[3] = 0x44;
-	llstorage.addr[4] = 0x05;
-	llstorage.addr[5] = 0x06;
+	lladdr.addr[0] = 0x01;
+	lladdr.addr[1] = 0x02;
+	lladdr.addr[2] = 0x33;
+	lladdr.addr[3] = 0x44;
+	lladdr.addr[4] = 0x05;
+	lladdr.addr[5] = 0x06;
 
 	lladdr.len = 6U;
-	lladdr.addr = llstorage.addr;
 	lladdr.type = NET_LINK_ETHERNET;
 
 	nbr = net_ipv6_nbr_add(iface, addr, &lladdr, false,
@@ -426,44 +515,40 @@ static bool add_neighbor(struct net_if *iface, struct in6_addr *addr)
 
 static void send_some_data(struct net_if *iface)
 {
-	struct sockaddr_in6 dst_addr6 = {
-		.sin6_family = AF_INET6,
-		.sin6_port = htons(PORT),
+	struct net_sockaddr_in6 dst_addr6 = {
+		.sin6_family = NET_AF_INET6,
+		.sin6_port = net_htons(TEST_PORT),
 	};
-	struct sockaddr_in6 src_addr6 = {
-		.sin6_family = AF_INET6,
+	struct net_sockaddr_in6 src_addr6 = {
+		.sin6_family = NET_AF_INET6,
 		.sin6_port = 0,
 	};
-	bool timestamp = true;
 	int ret;
 
-	ret = net_context_get(AF_INET6, SOCK_DGRAM, IPPROTO_UDP,
+	ret = net_context_get(NET_AF_INET6, NET_SOCK_DGRAM, NET_IPPROTO_UDP,
 			      &udp_v6_ctx);
 	zassert_equal(ret, 0, "Create IPv6 UDP context failed\n");
 
-	memcpy(&src_addr6.sin6_addr, &my_addr1, sizeof(struct in6_addr));
-	memcpy(&dst_addr6.sin6_addr, &dst_addr, sizeof(struct in6_addr));
+	memcpy(&src_addr6.sin6_addr, &my_addr1, sizeof(struct net_in6_addr));
+	memcpy(&dst_addr6.sin6_addr, &dst_addr, sizeof(struct net_in6_addr));
 
-	ret = net_context_bind(udp_v6_ctx, (struct sockaddr *)&src_addr6,
-			       sizeof(struct sockaddr_in6));
+	ret = net_context_bind(udp_v6_ctx, (struct net_sockaddr *)&src_addr6,
+			       sizeof(struct net_sockaddr_in6));
 	zassert_equal(ret, 0, "Context bind failure test failed\n");
 
 	ret = add_neighbor(iface, &dst_addr);
 	zassert_true(ret, "Cannot add neighbor\n");
 
-	net_context_set_option(udp_v6_ctx, NET_OPT_TIMESTAMP,
-			       &timestamp, sizeof(timestamp));
-
 	ret = net_context_sendto(udp_v6_ctx, test_data, strlen(test_data),
-				 (struct sockaddr *)&dst_addr6,
-				 sizeof(struct sockaddr_in6),
+				 (struct net_sockaddr *)&dst_addr6,
+				 sizeof(struct net_sockaddr_in6),
 				 NULL, K_NO_WAIT, NULL);
 	zassert_true(ret > 0, "Send UDP pkt failed\n");
 
 	net_context_unref(udp_v6_ctx);
 }
 
-static void check_timestamp_before_enabling(void)
+void test_check_timestamp_before_enabling(void)
 {
 	test_started = true;
 	do_timestamp = false;
@@ -476,7 +561,7 @@ static void check_timestamp_before_enabling(void)
 	}
 }
 
-static void check_timestamp_after_enabling(void)
+void test_check_timestamp_after_enabling(void)
 {
 	test_started = true;
 	do_timestamp = true;
@@ -489,17 +574,16 @@ static void check_timestamp_after_enabling(void)
 	}
 }
 
-void test_main(void)
+ZTEST(net_tx_timestamp, test_tx_timestamp)
 {
-	ztest_test_suite(net_tx_timestamp_test,
-			 ztest_unit_test(address_setup),
-			 ztest_unit_test(check_timestamp_before_enabling),
-			 ztest_unit_test(timestamp_setup),
-			 ztest_unit_test(timestamp_setup_2nd_iface),
-			 ztest_unit_test(timestamp_setup_all),
-			 ztest_unit_test(check_timestamp_after_enabling),
-			 ztest_unit_test(timestamp_cleanup)
-			 );
-
-	ztest_run_test_suite(net_tx_timestamp_test);
+	test_address_setup();
+	test_check_timestamp_before_enabling();
+	test_timestamp_setup();
+	test_timestamp_setup_2nd_iface();
+	test_timestamp_setup_all();
+	test_check_timestamp_after_enabling();
+	test_timestamp_cleanup();
+	test_timestamp_unregister_self();
+	test_timestamp_unregister_other();
 }
+ZTEST_SUITE(net_tx_timestamp, NULL, NULL, NULL, NULL, NULL);

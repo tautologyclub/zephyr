@@ -5,10 +5,17 @@
 
 #include <zephyr/types.h>
 #include <stdio.h>
-#include <xtensa_api.h>
-#include <kernel_arch_data.h>
-#include <misc/__assert.h>
-/*
+#include <zephyr/arch/xtensa/irq.h>
+#include <zephyr/sys/__assert.h>
+
+#include <kernel_arch_func.h>
+
+#include <xtensa_internal.h>
+
+#include <zephyr/logging/log.h>
+LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
+
+/**
  * @internal
  *
  * @brief Set an interrupt's priority
@@ -23,11 +30,8 @@
  * Valid values are from 1 to 6. Interrupts of priority 1 are not masked when
  * interrupts are locked system-wide, so care must be taken when using them.
  * ISR installed with priority 0 interrupts cannot make kernel calls.
- *
- * @return N/A
  */
-
-void z_irq_priority_set(unsigned int irq, unsigned int prio, u32_t flags)
+void z_irq_priority_set(unsigned int irq, unsigned int prio, uint32_t flags)
 {
 	__ASSERT(prio < XCHAL_EXCM_LEVEL + 1,
 		 "invalid priority %d! values must be less than %d\n",
@@ -37,15 +41,70 @@ void z_irq_priority_set(unsigned int irq, unsigned int prio, u32_t flags)
 	 */
 }
 
-#ifdef CONFIG_DYNAMIC_INTERRUPTS
-int z_arch_irq_connect_dynamic(unsigned int irq, unsigned int priority,
-			      void (*routine)(void *parameter), void *parameter,
-			      u32_t flags)
+void z_irq_spurious(const void *arg)
 {
-	ARG_UNUSED(flags);
-	ARG_UNUSED(priority);
+	int irqs, ie;
 
-	z_isr_install(irq, routine, parameter);
-	return irq;
+	ARG_UNUSED(arg);
+
+	__asm__ volatile("rsr.interrupt %0" : "=r"(irqs));
+	__asm__ volatile("rsr.intenable %0" : "=r"(ie));
+	LOG_ERR(" ** Spurious INTERRUPT(s) %p, INTENABLE = %p",
+		(void *)irqs, (void *)ie);
+
+#if XCHAL_NUM_INTERRUPTS > 32
+	__asm__ volatile("rsr.interrupt1 %0" : "=r"(irqs));
+	__asm__ volatile("rsr.intenable1 %0" : "=r"(ie));
+	LOG_ERR(" ** Spurious INTERRUPT1(s) %p, INTENABLE1 = %p",
+		(void *)irqs, (void *)ie);
+#endif
+
+#if XCHAL_NUM_INTERRUPTS > 64
+	__asm__ volatile("rsr.interrupt2 %0" : "=r"(irqs));
+	__asm__ volatile("rsr.intenable2 %0" : "=r"(ie));
+	LOG_ERR(" ** Spurious INTERRUPT2(s) %p, INTENABLE2 = %p",
+		(void *)irqs, (void *)ie);
+#endif
+
+#if XCHAL_NUM_INTERRUPTS > 96
+	__asm__ volatile("rsr.interrupt3 %0" : "=r"(irqs));
+	__asm__ volatile("rsr.intenable3 %0" : "=r"(ie));
+	LOG_ERR(" ** Spurious INTERRUPT3(s) %p, INTENABLE3 = %p",
+		(void *)irqs, (void *)ie);
+#endif
+
+	xtensa_fatal_error(K_ERR_SPURIOUS_IRQ, NULL);
 }
-#endif /* CONFIG_DYNAMIC_INTERRUPTS */
+
+int xtensa_irq_is_enabled(unsigned int irq)
+{
+	uint32_t ie;
+
+#if XCHAL_NUM_INTERRUPTS > 32
+	switch (irq >> 5) {
+	case 0:
+		__asm__ volatile("rsr.intenable  %0" : "=r"(ie));
+		break;
+	case 1:
+		__asm__ volatile("rsr.intenable1 %0" : "=r"(ie));
+		break;
+#if XCHAL_NUM_INTERRUPTS > 64
+	case 2:
+		__asm__ volatile("rsr.intenable2 %0" : "=r"(ie));
+		break;
+#endif
+#if XCHAL_NUM_INTERRUPTS > 96
+	case 3:
+		__asm__ volatile("rsr.intenable3 %0" : "=r"(ie));
+		break;
+#endif
+	default:
+		ie = 0;
+		break;
+	}
+#else
+	__asm__ volatile("rsr.intenable %0" : "=r"(ie));
+#endif
+
+	return (ie & (1 << (irq & 31U))) != 0U;
+}

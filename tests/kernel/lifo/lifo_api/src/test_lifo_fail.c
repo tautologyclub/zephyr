@@ -6,23 +6,35 @@
 
 #include "test_lifo.h"
 
-#define TIMEOUT 100
+#define TIMEOUT K_MSEC(100)
 
 /*test cases*/
 /**
- * @addtogroup kernel_lifo_tests
+ * @addtogroup tests_kernel_lifo
  * @{
  */
 
 /**
- * @brief Test LIFO get fail
- * @details verify zephyr k_lifo_get, it returns NULL
- * when there is no data to read
- * @see k_lifo_init(), k_lifo_get()
+ * @brief Verify k_lifo_get() on an empty LIFO returns NULL.
+ *
+ * @details
+ * When no data is queued, k_lifo_get() must return NULL rather than block
+ * indefinitely or return stale data. The contract is checked both with
+ * K_NO_WAIT (immediate) and with a finite timeout that is allowed to expire.
+ *
+ * Test steps:
+ * - Initialize an empty LIFO.
+ * - Call k_lifo_get() with K_NO_WAIT and verify it returns NULL.
+ * - Call k_lifo_get() with a finite timeout and verify it returns NULL.
+ *
+ * Expected result:
+ * - Both k_lifo_get() calls return NULL.
+ *
+ * @see k_lifo_get()
  */
-void test_lifo_get_fail(void *p1, void *p2, void *p3)
+ZTEST(lifo_fail, test_lifo_get_fail)
 {
-	struct k_lifo lifo;
+	static struct k_lifo lifo;
 
 	k_lifo_init(&lifo);
 	/**TESTPOINT: lifo get returns NULL*/
@@ -33,3 +45,5 @@ void test_lifo_get_fail(void *p1, void *p2, void *p3)
 /**
  * @}
  */
+
+ZTEST_SUITE(lifo_fail, NULL, NULL, NULL, NULL, NULL);

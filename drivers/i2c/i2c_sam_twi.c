@@ -1,28 +1,34 @@
 /*
  * Copyright (c) 2017 Piotr Mienkowski
+ * Copyright (c) 2023 Gerson Fernando Budke
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+
+#define DT_DRV_COMPAT atmel_sam_i2c_twi
 
 /** @file
  * @brief I2C bus (TWI) driver for Atmel SAM MCU family.
  *
  * Limitations:
- * - Only I2C Master Mode with 7 bit addressing is currently supported.
+ * - Only I2C Controller Mode with 7 bit addressing is currently supported.
  * - No reentrancy support.
  */
 
 #include <errno.h>
-#include <misc/__assert.h>
+#include <zephyr/sys/__assert.h>
 #include <stdbool.h>
-#include <kernel.h>
-#include <device.h>
-#include <init.h>
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/init.h>
 #include <soc.h>
-#include <i2c.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/pinctrl.h>
+#include <zephyr/drivers/clock_control/atmel_sam_pmc.h>
 
 #define LOG_LEVEL CONFIG_I2C_LOG_LEVEL
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/irq.h>
 LOG_MODULE_REGISTER(i2c_sam_twi);
 
 #include "i2c-priv.h"
@@ -38,49 +44,59 @@ LOG_MODULE_REGISTER(i2c_sam_twi);
 struct i2c_sam_twi_dev_cfg {
 	Twi *regs;
 	void (*irq_config)(void);
-	u32_t bitrate;
-	const struct soc_gpio_pin *pin_list;
-	u8_t pin_list_size;
-	u8_t periph_id;
-	u8_t irq_id;
+	uint32_t bitrate;
+	const struct atmel_sam_pmc_config clock_cfg;
+	const struct pinctrl_dev_config *pcfg;
+	uint8_t irq_id;
 };
 
 struct twi_msg {
 	/* Buffer containing data to read or write */
-	u8_t *buf;
+	uint8_t *buf;
 	/* Length of the buffer */
-	u32_t len;
+	uint32_t len;
 	/* Index of the next byte to be read/written from/to the buffer */
-	u32_t idx;
+	uint32_t idx;
 	/* Value of TWI_SR at the end of the message */
-	u32_t twi_sr;
+	uint32_t twi_sr;
 	/* Transfer flags as defined in the i2c.h file */
-	u8_t flags;
+	uint8_t flags;
 };
 
 /* Device run time data */
 struct i2c_sam_twi_dev_data {
+	struct k_sem lock;
 	struct k_sem sem;
 	struct twi_msg msg;
 };
 
-#define DEV_NAME(dev) ((dev)->config->name)
-#define DEV_CFG(dev) \
-	((const struct i2c_sam_twi_dev_cfg *const)(dev)->config->config_info)
-#define DEV_DATA(dev) \
-	((struct i2c_sam_twi_dev_data *const)(dev)->driver_data)
-
-static int i2c_clk_set(Twi *const twi, u32_t speed)
+static int i2c_clk_set(const struct device *dev, Twi * const twi, uint32_t speed)
 {
-	u32_t ck_div = 0U;
-	u32_t cl_div;
+	uint32_t ck_div = 0U;
+	uint32_t cl_div;
 	bool div_completed = false;
+
+#ifdef SOC_ATMEL_SAM_MCK_FREQ_HZ
+	ARG_UNUSED(dev);
+
+	const uint32_t rate = SOC_ATMEL_SAM_MCK_FREQ_HZ;
+#else
+	const struct i2c_sam_twi_dev_cfg *const config = dev->config;
+	uint32_t rate;
+	int ret;
+
+	ret = clock_control_get_rate(SAM_DT_PMC_CONTROLLER,
+				     (clock_control_subsys_t)&config->clock_cfg, &rate);
+	if (ret) {
+		return ret;
+	}
+#endif
 
 	/*  From the datasheet "TWI Clock Waveform Generator Register"
 	 *  T_low = ( ( CLDIV × 2^CKDIV ) + 4 ) × T_MCK
 	 */
 	while (!div_completed) {
-		cl_div =   ((SOC_ATMEL_SAM_MCK_FREQ_HZ / (speed * 2U)) - 4)
+		cl_div =   ((rate / (speed * 2U)) - 4)
 			 / (1 << ck_div);
 
 		if (cl_div <= 255U) {
@@ -102,15 +118,18 @@ static int i2c_clk_set(Twi *const twi, u32_t speed)
 	return 0;
 }
 
-static int i2c_sam_twi_configure(struct device *dev, u32_t config)
+static int i2c_sam_twi_configure(const struct device *dev, uint32_t config)
 {
-	const struct i2c_sam_twi_dev_cfg *const dev_cfg = DEV_CFG(dev);
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
+	const struct i2c_sam_twi_dev_cfg *const dev_cfg = dev->config;
+	struct i2c_sam_twi_dev_data *const dev_data = dev->data;
 	Twi *const twi = dev_cfg->regs;
-	u32_t bitrate;
+	uint32_t bitrate;
 	int ret;
 
-	if (!(config & I2C_MODE_MASTER)) {
-		LOG_ERR("Master Mode is not enabled");
+	if (!(config & I2C_MODE_CONTROLLER)) {
+		LOG_ERR("Controller Mode is not enabled");
 		return -EIO;
 	}
 
@@ -133,24 +152,30 @@ static int i2c_sam_twi_configure(struct device *dev, u32_t config)
 		return -EIO;
 	}
 
+	k_sem_take(&dev_data->lock, K_FOREVER);
+
 	/* Setup clock waveform */
-	ret = i2c_clk_set(twi, bitrate);
+	ret = i2c_clk_set(dev, twi, bitrate);
 	if (ret < 0) {
-		return ret;
+		goto unlock;
 	}
 
-	/* Disable Slave Mode */
+	/* Disable Target Mode */
 	twi->TWI_CR = TWI_CR_SVDIS;
 
-	/* Enable Master Mode */
+	/* Enable Controller Mode */
 	twi->TWI_CR = TWI_CR_MSEN;
 
-	return 0;
+	ret = 0;
+unlock:
+	k_sem_give(&dev_data->lock);
+
+	return ret;
 }
 
-static void write_msg_start(Twi *const twi, struct twi_msg *msg, u8_t daddr)
+static void write_msg_start(Twi *const twi, struct twi_msg *msg, uint8_t daddr)
 {
-	/* Set slave address and number of internal address bytes. */
+	/* Set target address and number of internal address bytes. */
 	twi->TWI_MMR = TWI_MMR_DADR(daddr);
 
 	/* Write first data byte on I2C bus */
@@ -160,11 +185,11 @@ static void write_msg_start(Twi *const twi, struct twi_msg *msg, u8_t daddr)
 	twi->TWI_IER = TWI_IER_TXRDY | TWI_IER_TXCOMP | TWI_IER_NACK;
 }
 
-static void read_msg_start(Twi *const twi, struct twi_msg *msg, u8_t daddr)
+static void read_msg_start(Twi *const twi, struct twi_msg *msg, uint8_t daddr)
 {
-	u32_t twi_cr_stop;
+	uint32_t twi_cr_stop;
 
-	/* Set slave address and number of internal address bytes */
+	/* Set target address and number of internal address bytes */
 	twi->TWI_MMR = TWI_MMR_MREAD | TWI_MMR_DADR(daddr);
 
 	/* In single data byte read the START and STOP must both be set */
@@ -176,17 +201,20 @@ static void read_msg_start(Twi *const twi, struct twi_msg *msg, u8_t daddr)
 	twi->TWI_IER = TWI_IER_RXRDY | TWI_IER_TXCOMP | TWI_IER_NACK;
 }
 
-static int i2c_sam_twi_transfer(struct device *dev, struct i2c_msg *msgs,
-				u8_t num_msgs, u16_t addr)
+static int i2c_sam_twi_transfer(const struct device *dev,
+				struct i2c_msg *msgs,
+				uint8_t num_msgs, uint16_t addr)
 {
-	const struct i2c_sam_twi_dev_cfg *const dev_cfg = DEV_CFG(dev);
-	struct i2c_sam_twi_dev_data *const dev_data = DEV_DATA(dev);
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
+	const struct i2c_sam_twi_dev_cfg *const dev_cfg = dev->config;
+	struct i2c_sam_twi_dev_data *const dev_data = dev->data;
 	Twi *const twi = dev_cfg->regs;
+	int ret;
 
 	__ASSERT_NO_MSG(msgs);
-	if (!num_msgs) {
-		return 0;
-	}
+
+	k_sem_take(&dev_data->lock, K_FOREVER);
 
 	/* Clear pending interrupts, such as NACK. */
 	(void)twi->TWI_SR;
@@ -205,7 +233,7 @@ static int i2c_sam_twi_transfer(struct device *dev, struct i2c_msg *msgs,
 		 * REMARK: Dirty workaround:
 		 *
 		 * The controller does not have a documented, generic way to
-		 * issue RESTART when changing transfer direction as master.
+		 * issue RESTART when changing transfer direction as controller.
 		 * Send a stop condition in such a case.
 		 */
 		if (num_msgs > 1) {
@@ -225,28 +253,45 @@ static int i2c_sam_twi_transfer(struct device *dev, struct i2c_msg *msgs,
 
 		if (dev_data->msg.twi_sr > 0) {
 			/* Something went wrong */
-			return -EIO;
+			ret = -EIO;
+			goto unlock;
 		}
 	}
 
-	return 0;
+	ret = 0;
+unlock:
+	k_sem_give(&dev_data->lock);
+
+	return ret;
 }
 
-static void i2c_sam_twi_isr(void *arg)
+static void i2c_sam_twi_isr(const struct device *dev)
 {
-	struct device *dev = (struct device *)arg;
-	const struct i2c_sam_twi_dev_cfg *const dev_cfg = DEV_CFG(dev);
-	struct i2c_sam_twi_dev_data *const dev_data = DEV_DATA(dev);
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
+	const struct i2c_sam_twi_dev_cfg *const dev_cfg = dev->config;
+	struct i2c_sam_twi_dev_data *const dev_data = dev->data;
 	Twi *const twi = dev_cfg->regs;
 	struct twi_msg *msg = &dev_data->msg;
-	u32_t isr_status;
+	uint32_t sr;
+	uint32_t isr_status;
 
 	/* Retrieve interrupt status */
-	isr_status = twi->TWI_SR & twi->TWI_IMR;
+	sr = twi->TWI_SR;
+	isr_status = sr & twi->TWI_IMR;
+
+	/*
+	 * The master receiver does not stretch SCL when RHR is not read in time, so
+	 * late servicing overwrites bytes. OVRE is clear-on-read: latch it here and
+	 * let the transfer run to its STOP.
+	 */
+	if (sr & TWI_SR_OVRE) {
+		msg->twi_sr |= TWI_SR_OVRE;
+	}
 
 	/* Not Acknowledged */
 	if (isr_status & TWI_SR_NACK) {
-		msg->twi_sr = isr_status;
+		msg->twi_sr |= isr_status;
 		goto tx_comp;
 	}
 
@@ -263,7 +308,7 @@ static void i2c_sam_twi_isr(void *arg)
 
 	/* Byte sent */
 	if (isr_status & TWI_SR_TXRDY) {
-		if (msg->idx == msg->len) {
+		if (msg->idx == msg->len || msg->len == 0) {
 			if (msg->flags & I2C_MSG_STOP) {
 				/* Send a STOP condition on the TWI */
 				twi->TWI_CR = TWI_CR_STOP;
@@ -292,106 +337,84 @@ tx_comp:
 	k_sem_give(&dev_data->sem);
 }
 
-static int i2c_sam_twi_initialize(struct device *dev)
+static int i2c_sam_twi_initialize(const struct device *dev)
 {
-	const struct i2c_sam_twi_dev_cfg *const dev_cfg = DEV_CFG(dev);
-	struct i2c_sam_twi_dev_data *const dev_data = DEV_DATA(dev);
+	DEVICE_DT_INST_ASSUME_ANY(dev);
+
+	const struct i2c_sam_twi_dev_cfg *const dev_cfg = dev->config;
+	struct i2c_sam_twi_dev_data *const dev_data = dev->data;
 	Twi *const twi = dev_cfg->regs;
-	u32_t bitrate_cfg;
+	uint32_t bitrate_cfg;
 	int ret;
 
 	/* Configure interrupts */
 	dev_cfg->irq_config();
 
-	/* Initialize semaphore */
+	/* Initialize semaphores */
+	k_sem_init(&dev_data->lock, 1, 1);
 	k_sem_init(&dev_data->sem, 0, 1);
 
 	/* Connect pins to the peripheral */
-	soc_gpio_list_configure(dev_cfg->pin_list, dev_cfg->pin_list_size);
+	ret = pinctrl_apply_state(dev_cfg->pcfg, PINCTRL_STATE_DEFAULT);
+	if (ret < 0) {
+		return ret;
+	}
 
-	/* Enable module's clock */
-	soc_pmc_peripheral_enable(dev_cfg->periph_id);
+	/* Enable TWI clock in PMC */
+	(void)clock_control_on(SAM_DT_PMC_CONTROLLER,
+			       (clock_control_subsys_t)&dev_cfg->clock_cfg);
 
 	/* Reset TWI module */
 	twi->TWI_CR = TWI_CR_SWRST;
 
 	bitrate_cfg = i2c_map_dt_bitrate(dev_cfg->bitrate);
 
-	ret = i2c_sam_twi_configure(dev, I2C_MODE_MASTER | bitrate_cfg);
+	ret = i2c_sam_twi_configure(dev, I2C_MODE_CONTROLLER | bitrate_cfg);
 	if (ret < 0) {
-		LOG_ERR("Failed to initialize %s device", DEV_NAME(dev));
+		LOG_ERR("Failed to initialize %s device", dev->name);
 		return ret;
 	}
 
 	/* Enable module's IRQ */
 	irq_enable(dev_cfg->irq_id);
 
-	LOG_INF("Device %s initialized", DEV_NAME(dev));
+	LOG_INF("Device %s initialized", dev->name);
 
 	return 0;
 }
 
-static const struct i2c_driver_api i2c_sam_twi_driver_api = {
+static DEVICE_API(i2c, i2c_sam_twi_driver_api) = {
 	.configure = i2c_sam_twi_configure,
 	.transfer = i2c_sam_twi_transfer,
-};
-
-/* I2C0 */
-
-#ifdef CONFIG_I2C_0
-static struct device DEVICE_NAME_GET(i2c0_sam);
-
-static void i2c0_sam_irq_config(void)
-{
-	IRQ_CONNECT(DT_I2C_0_IRQ, DT_I2C_0_IRQ_PRI, i2c_sam_twi_isr,
-		    DEVICE_GET(i2c0_sam), 0);
-}
-
-static const struct soc_gpio_pin pins_twi0[] = PINS_TWI0;
-
-static const struct i2c_sam_twi_dev_cfg i2c0_sam_config = {
-	.regs = (Twi *)DT_I2C_0_BASE_ADDRESS,
-	.irq_config = i2c0_sam_irq_config,
-	.periph_id = DT_I2C_0_PERIPHERAL_ID,
-	.irq_id = DT_I2C_0_IRQ,
-	.pin_list = pins_twi0,
-	.pin_list_size = ARRAY_SIZE(pins_twi0),
-	.bitrate = DT_I2C_0_BITRATE,
-};
-
-static struct i2c_sam_twi_dev_data i2c0_sam_data;
-
-DEVICE_AND_API_INIT(i2c0_sam, CONFIG_I2C_0_NAME, &i2c_sam_twi_initialize,
-		    &i2c0_sam_data, &i2c0_sam_config, POST_KERNEL,
-		    CONFIG_I2C_INIT_PRIORITY, &i2c_sam_twi_driver_api);
+#ifdef CONFIG_I2C_RTIO
+	.iodev_submit = i2c_iodev_submit_fallback,
 #endif
-
-/* I2C1 */
-
-#ifdef CONFIG_I2C_1
-static struct device DEVICE_NAME_GET(i2c1_sam);
-
-static void i2c1_sam_irq_config(void)
-{
-	IRQ_CONNECT(DT_I2C_1_IRQ, DT_I2C_1_IRQ_PRI, i2c_sam_twi_isr,
-		    DEVICE_GET(i2c1_sam), 0);
-}
-
-static const struct soc_gpio_pin pins_twi1[] = PINS_TWI1;
-
-static const struct i2c_sam_twi_dev_cfg i2c1_sam_config = {
-	.regs = (Twi *)DT_I2C_1_BASE_ADDRESS,
-	.irq_config = i2c1_sam_irq_config,
-	.periph_id = DT_I2C_1_PERIPHERAL_ID,
-	.irq_id = DT_I2C_1_IRQ,
-	.pin_list = pins_twi1,
-	.pin_list_size = ARRAY_SIZE(pins_twi1),
-	.bitrate = DT_I2C_1_BITRATE,
 };
 
-static struct i2c_sam_twi_dev_data i2c1_sam_data;
+#define I2C_TWI_SAM_INIT(n)						\
+	PINCTRL_DT_INST_DEFINE(n);					\
+	static void i2c##n##_sam_irq_config(void)			\
+	{								\
+		IRQ_CONNECT(DT_INST_IRQN(n), DT_INST_IRQ(n, priority),	\
+			    i2c_sam_twi_isr,				\
+			    DEVICE_DT_INST_GET(n), 0);			\
+	}								\
+									\
+	static const struct i2c_sam_twi_dev_cfg i2c##n##_sam_config = {	\
+		.regs = (Twi *)DT_INST_REG_ADDR(n),			\
+		.irq_config = i2c##n##_sam_irq_config,			\
+		.clock_cfg = SAM_DT_INST_CLOCK_PMC_CFG(n),		\
+		.irq_id = DT_INST_IRQN(n),				\
+		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),		\
+		.bitrate = DT_INST_PROP(n, clock_frequency),		\
+	};								\
+									\
+	static struct i2c_sam_twi_dev_data i2c##n##_sam_data;		\
+									\
+	I2C_DEVICE_DT_INST_DEFINE(n, i2c_sam_twi_initialize,		\
+			    NULL,					\
+			    &i2c##n##_sam_data, &i2c##n##_sam_config,	\
+			    POST_KERNEL, CONFIG_I2C_INIT_PRIORITY,	\
+			    &i2c_sam_twi_driver_api);
 
-DEVICE_AND_API_INIT(i2c1_sam, CONFIG_I2C_1_NAME, &i2c_sam_twi_initialize,
-		    &i2c1_sam_data, &i2c1_sam_config, POST_KERNEL,
-		    CONFIG_I2C_INIT_PRIORITY, &i2c_sam_twi_driver_api);
-#endif
+DT_INST_FOREACH_STATUS_OKAY(I2C_TWI_SAM_INIT)

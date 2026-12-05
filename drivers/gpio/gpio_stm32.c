@@ -1,23 +1,38 @@
 /*
  * Copyright (c) 2016 Open-RnD Sp. z o.o.
+ * Copyright (C) 2025 Savoir-faire Linux, Inc.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/* Define for grep-ability, even though this will not be used */
+#define DT_DRV_COMPAT st_stm32_gpio
+
 #include <errno.h>
 
-#include <kernel.h>
-#include <device.h>
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
 #include <soc.h>
-#include <gpio.h>
-#include <clock_control/stm32_clock_control.h>
-#include <pinmux/stm32/pinmux_stm32.h>
-#include <pinmux.h>
-#include <misc/util.h>
-#include <interrupt_controller/exti_stm32.h>
+#include <stm32_bitops.h>
+#include <stm32_common.h>
+#include <stm32_ll_bus.h>
+#include <stm32_ll_exti.h>
+#include <stm32_ll_gpio.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/clock_control/stm32_clock_control.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/drivers/interrupt_controller/gpio_intc_stm32.h>
+#include <zephyr/pm/device.h>
+#include <zephyr/pm/device_runtime.h>
+#include <zephyr/dt-bindings/gpio/stm32-gpio.h>
 
+#include "stm32_hsem.h"
 #include "gpio_stm32.h"
-#include "gpio_utils.h"
+#include <zephyr/drivers/gpio/gpio_utils.h>
+
+#include <zephyr/logging/log.h>
+
+LOG_MODULE_REGISTER(stm32, CONFIG_GPIO_LOG_LEVEL);
 
 /**
  * @brief Common GPIO driver for STM32 MCUs.
@@ -26,467 +41,484 @@
 /**
  * @brief EXTI interrupt callback
  */
-static void gpio_stm32_isr(int line, void *arg)
+static void gpio_stm32_isr(gpio_port_pins_t pin, void *arg)
 {
-	struct device *dev = arg;
-	struct gpio_stm32_data *data = dev->driver_data;
+	const struct device *dev = arg;
+	struct gpio_stm32_data *data = dev->data;
 
-	if ((BIT(line) & data->cb_pins) != 0) {
-		gpio_fire_callbacks(&data->cb, dev, BIT(line));
-	}
+	gpio_fire_callbacks(&data->cb, dev, pin);
 }
 
 /**
  * @brief Common gpio flags to custom flags
  */
-const int gpio_stm32_flags_to_conf(int flags, int *pincfg)
+static int gpio_stm32_flags_to_conf(gpio_flags_t flags, pinctrl_soc_pin_t *pincfg)
 {
-	int direction = flags & GPIO_DIR_MASK;
-	int pud = flags & GPIO_PUD_MASK;
+	gpio_flags_t pupd = flags & (GPIO_PULL_UP | GPIO_PULL_DOWN);
+	pinctrl_soc_pin_t cfg;
 
-	if (pincfg == NULL) {
-		return -EINVAL;
-	}
+	if ((flags & GPIO_OUTPUT) != 0) {
+		/* Output only or Output/Input */
+		cfg = STM32_PINCFG_MODE_OUTPUT;
 
-	if (direction == GPIO_DIR_OUT) {
-		*pincfg = STM32_PINCFG_MODE_OUTPUT;
-	} else {
-		/* pull-{up,down} maybe? */
-		*pincfg = STM32_PINCFG_MODE_INPUT;
-		if (pud == GPIO_PUD_PULL_UP) {
-			*pincfg |= STM32_PINCFG_PULL_UP;
-		} else if (pud == GPIO_PUD_PULL_DOWN) {
-			*pincfg |= STM32_PINCFG_PULL_DOWN;
+		if ((flags & GPIO_SINGLE_ENDED) == 0) {
+			cfg |= STM32_PINCFG_PUSH_PULL;
+		} else if ((flags & GPIO_LINE_OPEN_DRAIN) != 0) {
+			cfg |= STM32_PINCFG_OPEN_DRAIN;
 		} else {
-			/* floating */
-			*pincfg |= STM32_PINCFG_FLOATING;
+			/* Open Source - not supported */
+			return -ENOTSUP;
 		}
+
+		if ((flags & GPIO_OUTPUT_INIT_HIGH) != 0) {
+			cfg |= STM32_ODR_1;
+		} else if ((flags & GPIO_OUTPUT_INIT_LOW) != 0) {
+			cfg |= STM32_ODR_0;
+		} else {
+			/* No output level specified */
+		}
+
+		if (IS_ENABLED(CONFIG_SOC_SERIES_STM32F1X)) {
+			/*
+			 * STM32F1 series does not support PU/PD in Output mode.
+			 *
+			 * The GPIO driver has historically ignored PU/PD in this
+			 * situation: keep ignoring it for backwards compatibility
+			 * even though we ought to return -ENOTSUP here instead.
+			 *
+			 * Clear PU/PD flags possibly provided by the caller such
+			 * that the code below does nothing - OR'ing PU/PD flags
+			 * in the configuration would mess things up because that
+			 * bit is shared with ODR on STM32F1.
+			 */
+			LOG_WRN("STM32F1: ignoring GPIO_PULL_UP/DOWN on OUTPUT pin");
+			pupd = 0;
+		}
+	} else if ((flags & GPIO_INPUT) != 0) {
+		/* Input */
+		if (pupd != 0) {
+			cfg = STM32_PINCFG_MODE_INPUT_PUPD;
+		} else {
+			cfg = STM32_PINCFG_MODE_INPUT_FLOAT;
+		}
+	} else {
+		/* Deactivated: Analog/Hi-Z (PU/PD not supported) */
+		if (pupd != 0) {
+			return -ENOTSUP;
+		}
+
+		cfg = STM32_PINCFG_MODE_ANALOG;
 	}
+
+	if (pupd == GPIO_PULL_UP) {
+		cfg |= STM32_PINCFG_PULL_UP;
+	} else if (pupd == GPIO_PULL_DOWN) {
+		cfg |= STM32_PINCFG_PULL_DOWN;
+	} else {
+		/* No pull-up/down */
+	}
+
+#if !defined(CONFIG_SOC_SERIES_STM32F1X)
+	cfg |= _VAL2FLD(STM32_OSPEEDR,
+			(flags >> STM32_GPIO_SPEED_SHIFT) & STM32_GPIO_SPEED_MASK);
+#endif /* !CONFIG_SOC_SERIES_STM32F1X */
+
+	*pincfg = cfg;
 
 	return 0;
 }
 
+#if defined(CONFIG_GPIO_GET_CONFIG) && !defined(CONFIG_SOC_SERIES_STM32F1X)
 /**
- * @brief Translate pin to pinval that the LL library needs
+ * @brief Custom stm32 flags to zephyr
  */
-static inline u32_t stm32_pinval_get(int pin)
+static int gpio_stm32_pincfg_to_flags(struct gpio_stm32_pin pin_cfg,
+				      gpio_flags_t *out_flags)
 {
-	u32_t pinval;
+	gpio_flags_t flags = 0;
 
+	if (pin_cfg.mode == LL_GPIO_MODE_OUTPUT) {
+		flags |= GPIO_OUTPUT;
+		if (pin_cfg.type == LL_GPIO_OUTPUT_OPENDRAIN) {
+			flags |= GPIO_OPEN_DRAIN;
+		}
+
+		if (pin_cfg.out_state == 0) {
+			flags |= GPIO_OUTPUT_INIT_LOW;
+		} else {
+			flags |= GPIO_OUTPUT_INIT_HIGH;
+		}
+	} else if (pin_cfg.mode == LL_GPIO_MODE_INPUT) {
+		flags |= GPIO_INPUT;
 #ifdef CONFIG_SOC_SERIES_STM32F1X
-	pinval = (1 << pin) << GPIO_PIN_MASK_POS;
-	if (pin < 8) {
-		pinval |= 1 << pin;
-	} else {
-		pinval |= (1 << (pin % 8)) | 0x04000000;
-	}
-#else
-	pinval = 1 << pin;
+	} else if (pin_cfg.mode == LL_GPIO_MODE_FLOATING) {
+		flags |= GPIO_INPUT;
 #endif
-	return pinval;
-}
-
-/**
- * @brief Configure the hardware.
- */
-int gpio_stm32_configure(u32_t *base_addr, int pin, int conf, int altf)
-{
-	GPIO_TypeDef *gpio = (GPIO_TypeDef *)base_addr;
-
-	int pin_ll = stm32_pinval_get(pin);
-#ifdef CONFIG_SOC_SERIES_STM32F1X
-	ARG_UNUSED(altf);
-
-	u32_t temp = conf & (STM32_MODE_INOUT_MASK << STM32_MODE_INOUT_SHIFT);
-
-	if (temp == STM32_MODE_INPUT) {
-		temp = conf & (STM32_CNF_IN_MASK << STM32_CNF_IN_SHIFT);
-
-		if (temp == STM32_CNF_IN_ANALOG) {
-			LL_GPIO_SetPinMode(gpio, pin_ll, LL_GPIO_MODE_ANALOG);
-		} else if (temp == STM32_CNF_IN_FLOAT) {
-			LL_GPIO_SetPinMode(gpio, pin_ll, LL_GPIO_MODE_FLOATING);
-		} else {
-			LL_GPIO_SetPinMode(gpio, pin_ll, LL_GPIO_MODE_INPUT);
-
-			temp = conf & (STM32_PUPD_MASK << STM32_PUPD_SHIFT);
-
-			if (temp == STM32_PUPD_PULL_UP) {
-				LL_GPIO_SetPinPull(gpio, pin_ll, LL_GPIO_PULL_UP);
-			} else {
-				LL_GPIO_SetPinPull(gpio, pin_ll, LL_GPIO_PULL_DOWN);
-			}
-		}
-
 	} else {
-		temp = conf & (STM32_CNF_OUT_1_MASK << STM32_CNF_OUT_1_SHIFT);
-
-		if (temp == STM32_CNF_GP_OUTPUT) {
-			LL_GPIO_SetPinMode(gpio, pin_ll, LL_GPIO_MODE_OUTPUT);
-		} else {
-			LL_GPIO_SetPinMode(gpio, pin_ll, LL_GPIO_MODE_ALTERNATE);
-		}
-
-		temp = conf & (STM32_CNF_OUT_0_MASK << STM32_CNF_OUT_0_SHIFT);
-
-		if (temp == STM32_CNF_PUSH_PULL) {
-			LL_GPIO_SetPinOutputType(gpio, pin_ll, LL_GPIO_OUTPUT_PUSHPULL);
-		} else {
-			LL_GPIO_SetPinOutputType(gpio, pin_ll, LL_GPIO_OUTPUT_OPENDRAIN);
-		}
-
-		temp = conf & (STM32_MODE_OSPEED_MASK << STM32_MODE_OSPEED_SHIFT);
-
-		if (temp == STM32_MODE_OUTPUT_MAX_2) {
-			LL_GPIO_SetPinSpeed(gpio, pin_ll, LL_GPIO_SPEED_FREQ_LOW);
-		} else if (temp == STM32_MODE_OUTPUT_MAX_10) {
-			LL_GPIO_SetPinSpeed(gpio, pin_ll, LL_GPIO_SPEED_FREQ_MEDIUM);
-		} else {
-			LL_GPIO_SetPinSpeed(gpio, pin_ll, LL_GPIO_SPEED_FREQ_HIGH);
-		}
-	}
-#else
-	unsigned int mode, otype, ospeed, pupd;
-
-	mode = conf & (STM32_MODER_MASK << STM32_MODER_SHIFT);
-	otype = conf & (STM32_OTYPER_MASK << STM32_OTYPER_SHIFT);
-	ospeed = conf & (STM32_OSPEEDR_MASK << STM32_OSPEEDR_SHIFT);
-	pupd = conf & (STM32_PUPDR_MASK << STM32_PUPDR_SHIFT);
-
-	LL_GPIO_SetPinMode(gpio, pin_ll, mode >> STM32_MODER_SHIFT);
-
-	if (STM32_MODER_ALT_MODE == mode) {
-		if (pin < 8) {
-			LL_GPIO_SetAFPin_0_7(gpio, pin_ll, altf);
-		} else {
-			LL_GPIO_SetAFPin_8_15(gpio, pin_ll, altf);
-		}
+		flags |= GPIO_DISCONNECTED;
 	}
 
-	LL_GPIO_SetPinOutputType(gpio, pin_ll, otype >> STM32_OTYPER_SHIFT);
+	if (pin_cfg.pupd == LL_GPIO_PULL_UP) {
+		flags |= GPIO_PULL_UP;
+	} else if (pin_cfg.pupd == LL_GPIO_PULL_DOWN) {
+		flags |= GPIO_PULL_DOWN;
+	}
 
-	LL_GPIO_SetPinSpeed(gpio, pin_ll, ospeed >> STM32_OSPEEDR_SHIFT);
-
-	LL_GPIO_SetPinPull(gpio, pin_ll, pupd >> STM32_PUPDR_SHIFT);
-
-#endif /* CONFIG_SOC_SERIES_STM32F1X */
+	*out_flags = flags;
 
 	return 0;
 }
+#endif /* CONFIG_GPIO_GET_CONFIG */
 
-/**
- * @brief Enable EXTI of the specific line
- */
-const int gpio_stm32_enable_int(int port, int pin)
+__maybe_unused static inline uint32_t ll_gpio_get_pin_pull(GPIO_TypeDef *GPIOx, uint32_t Pin)
 {
-#if defined(CONFIG_SOC_SERIES_STM32F2X) || \
-	defined(CONFIG_SOC_SERIES_STM32F3X) || \
-	defined(CONFIG_SOC_SERIES_STM32F4X) || \
-	defined(CONFIG_SOC_SERIES_STM32F7X) || \
-	defined(CONFIG_SOC_SERIES_STM32L4X)
-	struct device *clk = device_get_binding(STM32_CLOCK_CONTROL_NAME);
-	struct stm32_pclken pclken = {
-		.bus = STM32_CLOCK_BUS_APB2,
-		.enr = LL_APB2_GRP1_PERIPH_SYSCFG
-	};
-	/* Enable SYSCFG clock */
-	clock_control_on(clk, (clock_control_subsys_t *) &pclken);
-#endif
-
-	uint32_t line;
-
-	if (pin > 15) {
-		return -EINVAL;
-	}
-
-#if defined(CONFIG_SOC_SERIES_STM32L0X) || \
-	defined(CONFIG_SOC_SERIES_STM32F0X)
-	line = ((pin % 4 * 4) << 16) | (pin / 4);
-#else
-	line = (0xF << ((pin % 4 * 4) + 16)) | (pin / 4);
-#endif
-
-#ifdef CONFIG_SOC_SERIES_STM32L0X
-	/*
-	 * Ports F and G are not present on some STM32L0 parts, so
-	 * for these parts port H external interrupt should be enabled
-	 * by writing value 0x5 instead of 0x7.
+#if defined(CONFIG_SOC_SERIES_STM32WB0X)
+	/* On STM32WB0, the PWRC PU/PD control registers should be used instead
+	 * of the GPIO controller registers, so we cannot use LL_GPIO_GetPinPull.
 	 */
-	if (port == STM32_PORTH) {
-		port = LL_SYSCFG_EXTI_PORTH;
+	const uint32_t gpio = (GPIOx == GPIOA) ? LL_PWR_GPIO_A : LL_PWR_GPIO_B;
+
+	if (LL_PWR_IsEnabledGPIOPullDown(gpio, Pin)) {
+		return LL_GPIO_PULL_DOWN;
+	} else if (LL_PWR_IsEnabledGPIOPullUp(gpio, Pin)) {
+		return LL_GPIO_PULL_UP;
+	} else {
+		return LL_GPIO_PULL_NO;
+	}
+#else
+	return LL_GPIO_GetPinPull(GPIOx, Pin);
+#endif /* CONFIG_SOC_SERIES_STM32WB0X */
+}
+
+static inline void gpio_stm32_disable_pin_irqs(uint32_t port, gpio_pin_t pin)
+{
+#if defined(CONFIG_EXTI_STM32)
+	if (port != stm32_exti_get_line_src_port(pin)) {
+		/* EXTI line not owned by this port - do nothing */
+		return;
 	}
 #endif
+	stm32_gpio_irq_line_t irq_line = stm32_gpio_intc_get_pin_irq_line(port, pin);
+
+	stm32_gpio_intc_disable_line(irq_line);
+	stm32_gpio_intc_remove_irq_callback(irq_line);
+	stm32_gpio_intc_select_line_trigger(irq_line, STM32_GPIO_IRQ_TRIG_NONE);
+}
+
+static int gpio_stm32_port_get_raw(const struct device *dev, uint32_t *value)
+{
+	const struct gpio_stm32_config *cfg = dev->config;
+	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
+
+	*value = LL_GPIO_ReadInputPort(gpio);
+
+	return 0;
+}
+
+static int gpio_stm32_port_set_masked_raw(const struct device *dev,
+					  gpio_port_pins_t mask,
+					  gpio_port_value_t value)
+{
+	const struct gpio_stm32_config *cfg = dev->config;
+	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
+	uint32_t port_value;
+
+	z_stm32_hsem_lock(CFG_HW_GPIO_SEMID, HSEM_LOCK_DEFAULT_RETRY);
+
+	port_value = LL_GPIO_ReadOutputPort(gpio);
+	LL_GPIO_WriteOutputPort(gpio, (port_value & ~mask) | (mask & value));
+
+	z_stm32_hsem_unlock(CFG_HW_GPIO_SEMID);
+
+	return 0;
+}
+
+static int gpio_stm32_port_set_bits_raw(const struct device *dev,
+					gpio_port_pins_t pins)
+{
+	const struct gpio_stm32_config *cfg = dev->config;
+	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
+
+	/*
+	 * On F1 series, using LL API requires a costly pin mask translation.
+	 * Skip it and use CMSIS API directly. Valid also on other series.
+	 */
+	stm32_reg_write(&gpio->BSRR, pins);
+
+	return 0;
+}
+
+static int gpio_stm32_port_clear_bits_raw(const struct device *dev,
+					  gpio_port_pins_t pins)
+{
+	const struct gpio_stm32_config *cfg = dev->config;
+	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
 
 #ifdef CONFIG_SOC_SERIES_STM32F1X
-	LL_GPIO_AF_SetEXTISource(port, line);
+	/*
+	 * On F1 series, using LL API requires a costly pin mask translation.
+	 * Skip it and use CMSIS API directly.
+	 */
+	stm32_reg_write(&gpio->BRR, pins);
 #else
-	LL_SYSCFG_SetEXTISource(port, line);
+	/* On other series, LL abstraction is needed  */
+	LL_GPIO_ResetOutputPin(gpio, pins);
 #endif
 
 	return 0;
 }
+
+static int gpio_stm32_port_toggle_bits(const struct device *dev,
+				       gpio_port_pins_t pins)
+{
+	const struct gpio_stm32_config *cfg = dev->config;
+	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
+
+	/*
+	 * On F1 series, using LL API requires a costly pin mask translation.
+	 * Skip it and use CMSIS API directly. Valid also on other series.
+	 */
+	z_stm32_hsem_lock(CFG_HW_GPIO_SEMID, HSEM_LOCK_DEFAULT_RETRY);
+	stm32_reg_write(&gpio->ODR, stm32_reg_read(&gpio->ODR) ^ pins);
+	z_stm32_hsem_unlock(CFG_HW_GPIO_SEMID);
+
+	return 0;
+}
+
 
 /**
  * @brief Configure pin or port
  */
-static int gpio_stm32_config(struct device *dev, int access_op,
-			     u32_t pin, int flags)
+static int gpio_stm32_config(const struct device *dev,
+			     gpio_pin_t pin, gpio_flags_t flags)
 {
-	const struct gpio_stm32_config *cfg = dev->config->config_info;
-	int pincfg;
-	int map_res;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -ENOTSUP;
-	}
-
-	if ((flags & GPIO_POL_MASK) == GPIO_POL_INV) {
-		/* hardware cannot invert signal */
-		return -ENOTSUP;
-	}
+	int err;
+	bool apply_out_level;
+	pinctrl_soc_pin_t pincfg;
+	struct gpio_stm32_data *data = dev->data;
 
 	/* figure out if we can map the requested GPIO
 	 * configuration
 	 */
-	map_res = gpio_stm32_flags_to_conf(flags, &pincfg);
-	if (map_res != 0) {
-		return map_res;
+	err = gpio_stm32_flags_to_conf(flags, &pincfg);
+	if (err != 0) {
+		return err;
 	}
 
-	if (gpio_stm32_configure(cfg->base, pin, pincfg, 0) != 0) {
-		return -EIO;
-	}
-
-	if ((flags & GPIO_INT) != 0) {
-
-		if (stm32_exti_set_callback(pin, cfg->port,
-					    gpio_stm32_isr, dev) != 0) {
-			return -EBUSY;
+	/* Enable device clock before configuration (requires bank writes) */
+	if ((((flags & GPIO_OUTPUT) != 0) || ((flags & GPIO_INPUT) != 0)) &&
+	    !(data->pin_has_clock_enabled & BIT(pin))) {
+		err = pm_device_runtime_get(dev);
+		if (err < 0) {
+			return err;
 		}
-
-		gpio_stm32_enable_int(cfg->port, pin);
-
-		if ((flags & GPIO_INT_EDGE) != 0) {
-			int edge = 0;
-
-			if ((flags & GPIO_INT_DOUBLE_EDGE) != 0) {
-				edge = STM32_EXTI_TRIG_RISING |
-					STM32_EXTI_TRIG_FALLING;
-			} else if ((flags & GPIO_INT_ACTIVE_HIGH) != 0) {
-				edge = STM32_EXTI_TRIG_RISING;
-			} else {
-				edge = STM32_EXTI_TRIG_FALLING;
-			}
-
-			stm32_exti_trigger(pin, edge);
-		} else {
-			/* Level trigger interrupts not supported */
-			return -ENOTSUP;
-		}
-
-		if (stm32_exti_enable(pin) != 0) {
-			return -ENOSYS;
-		}
-
+		data->pin_has_clock_enabled |= BIT(pin);
 	}
 
-	return 0;
-}
-
-/**
- * @brief Set the pin or port output
- */
-static int gpio_stm32_write(struct device *dev, int access_op,
-			    u32_t pin, u32_t value)
-{
-	const struct gpio_stm32_config *cfg = dev->config->config_info;
-	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -ENOTSUP;
-	}
-
-	pin = stm32_pinval_get(pin);
-	if (value != 0U) {
-		LL_GPIO_SetOutputPin(gpio, pin);
+	if ((flags & (GPIO_OUTPUT_INIT_HIGH | GPIO_OUTPUT_INIT_LOW)) != 0) {
+		/* Output level was specified by caller: apply it */
+		apply_out_level = true;
 	} else {
-		LL_GPIO_ResetOutputPin(gpio, pin);
+		/* No output level specified: leave it unmodified */
+		apply_out_level = false;
+	}
+
+	stm32_gpioport_configure_pin(dev, pin, pincfg, apply_out_level);
+
+#ifdef CONFIG_STM32_WKUP_PINS
+	if (flags & STM32_GPIO_WKUP) {
+		const struct gpio_stm32_config *cfg = dev->config;
+
+		/*
+		 * On some series, wake-up pins must have a specific configuration
+		 * to work properly. The following per-series checks validate that
+		 * the configuration provided by caller is correct.
+		 */
+		if (IS_ENABLED(CONFIG_SOC_SERIES_STM32WBAX) &&
+		    (flags & GPIO_OUTPUT) == 0 &&
+		    ((flags & GPIO_INPUT) == 0 || (flags & (GPIO_PULL_DOWN | GPIO_PULL_UP)) == 0)) {
+			/*
+			 * RM0493 Rev. 7 Table 93 / RM0515 Rev. 3 Table 95:
+			 * Only input pins with PU/PD and output pins are retained in Standby.
+			 * Other pins are placed in High-Z state and can't be used for wake-up.
+			 */
+			LOG_ERR("STM32WBA: wake-up pin must be configured as "
+				"output, or input+pull-up/pull-down");
+			return -EINVAL;
+		}
+
+		err = stm32_pwrc_enable_wakeup_pin(cfg->port, pin, flags);
+		if (err == -ENODEV) {
+			LOG_ERR("No wake-up pin found associated to GPIO%c pin %d",
+				('A' + cfg->port), pin);
+			return -EINVAL;
+		} else if (err < 0) {
+			LOG_ERR("Failed to configure GPIO%c pin %d as wake-up source",
+				('A' + cfg->port), pin);
+			return err;
+		}
+	}
+#endif /* CONFIG_STM32_WKUP_PINS */
+
+	/* Decrement GPIO usage count only if pin is now disconnected after being connected */
+	if (((flags & GPIO_OUTPUT) == 0) && ((flags & GPIO_INPUT) == 0) &&
+	    (data->pin_has_clock_enabled & BIT(pin))) {
+		err = pm_device_runtime_put(dev);
+		if (err < 0) {
+			return err;
+		}
+		data->pin_has_clock_enabled &= ~BIT(pin);
 	}
 
 	return 0;
 }
 
+#if defined(CONFIG_GPIO_GET_CONFIG) && !defined(CONFIG_SOC_SERIES_STM32F1X)
 /**
- * @brief Read the pin or port status
+ * @brief Get configuration of pin
  */
-static int gpio_stm32_read(struct device *dev, int access_op,
-			   u32_t pin, u32_t *value)
+static int gpio_stm32_get_config(const struct device *dev,
+				 gpio_pin_t pin, gpio_flags_t *flags)
 {
-	const struct gpio_stm32_config *cfg = dev->config->config_info;
+	const struct gpio_stm32_config *cfg = dev->config;
 	GPIO_TypeDef *gpio = (GPIO_TypeDef *)cfg->base;
+	struct gpio_stm32_pin pin_config;
+	uint32_t pin_ll;
+	int err;
 
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -ENOTSUP;
+	err = pm_device_runtime_get(dev);
+	if (err < 0) {
+		return err;
 	}
 
-	*value = (LL_GPIO_ReadInputPort(gpio) >> pin) & 0x1;
+	pin_ll = stm32_gpiomgr_pinnum_to_ll_val(pin);
+	pin_config.type = LL_GPIO_GetPinOutputType(gpio, pin_ll);
+	pin_config.pupd = ll_gpio_get_pin_pull(gpio, pin_ll);
+	pin_config.mode = LL_GPIO_GetPinMode(gpio, pin_ll);
+	pin_config.out_state = LL_GPIO_IsOutputPinSet(gpio, pin_ll);
 
-	return 0;
+	gpio_stm32_pincfg_to_flags(pin_config, flags);
+
+	return pm_device_runtime_put(dev);
+}
+#endif /* CONFIG_GPIO_GET_CONFIG */
+
+static int gpio_stm32_pin_interrupt_configure(const struct device *dev,
+					      gpio_pin_t pin,
+					      enum gpio_int_mode mode,
+					      enum gpio_int_trig trig)
+{
+	const struct gpio_stm32_config *cfg = dev->config;
+	const stm32_gpio_irq_line_t irq_line = stm32_gpio_intc_get_pin_irq_line(cfg->port, pin);
+	uint32_t irq_trigger = 0;
+	int err = 0;
+
+#ifdef CONFIG_GPIO_ENABLE_DISABLE_INTERRUPT
+	if (mode == GPIO_INT_MODE_DISABLE_ONLY) {
+		stm32_gpio_intc_disable_line(irq_line);
+		goto exit;
+	} else if (mode == GPIO_INT_MODE_ENABLE_ONLY) {
+		stm32_gpio_intc_enable_line(irq_line);
+		goto exit;
+	}
+#endif /* CONFIG_GPIO_ENABLE_DISABLE_INTERRUPT */
+
+	if (mode == GPIO_INT_MODE_DISABLED) {
+#if defined(CONFIG_STM32_WKUP_PINS)
+		/* See below for why errors are ignored */
+		(void)stm32_pwrc_set_wakeup_pin_irq_enabled(cfg->port, pin, false);
+#endif /* CONFIG_STM32_WKUP_PINS */
+		gpio_stm32_disable_pin_irqs(cfg->port, pin);
+		goto exit;
+	}
+
+	if (mode == GPIO_INT_MODE_LEVEL) {
+		/* Level-sensitive interrupts are only supported on specific series. */
+		if (!DT_HAS_COMPAT_STATUS_OKAY(st_stm32wb0_gpio_intc)) {
+			err = -ENOTSUP;
+			goto exit;
+		} else {
+			switch (trig) {
+			case GPIO_INT_TRIG_LOW:
+				irq_trigger = STM32_GPIO_IRQ_TRIG_LOW_LEVEL;
+				break;
+			case GPIO_INT_TRIG_HIGH:
+				irq_trigger = STM32_GPIO_IRQ_TRIG_HIGH_LEVEL;
+				break;
+			default:
+				err = -EINVAL;
+				goto exit;
+			}
+		}
+	} else {
+		switch (trig) {
+		case GPIO_INT_TRIG_LOW:
+			irq_trigger = STM32_GPIO_IRQ_TRIG_FALLING;
+			break;
+		case GPIO_INT_TRIG_HIGH:
+			irq_trigger = STM32_GPIO_IRQ_TRIG_RISING;
+			break;
+		case GPIO_INT_TRIG_BOTH:
+			irq_trigger = STM32_GPIO_IRQ_TRIG_BOTH;
+			break;
+		default:
+			err = -EINVAL;
+			goto exit;
+		}
+	}
+
+	if (stm32_gpio_intc_set_irq_callback(irq_line, gpio_stm32_isr, (void *)dev) != 0) {
+		err = -EBUSY;
+		goto exit;
+	}
+
+#if defined(CONFIG_EXTI_STM32)
+	stm32_exti_set_line_src_port(pin, cfg->port);
+#endif
+
+	stm32_gpio_intc_select_line_trigger(irq_line, irq_trigger);
+
+	stm32_gpio_intc_enable_line(irq_line);
+
+#if defined(CONFIG_STM32_WKUP_PINS)
+	/*
+	 * This pin has been successfully configured as interrupt source.
+	 * Also enable its capability to trigger an interrupt if it wakes
+	 * the system from a low-power state where it acts as wake-up pin.
+	 * Ignore errors: they indicate that the pin cannot wake up the
+	 * system, rather than a functional error that should be reported.
+	 */
+	(void)stm32_pwrc_set_wakeup_pin_irq_enabled(cfg->port, pin, true);
+#endif /* CONFIG_STM32_WKUP_PINS */
+
+exit:
+	return err;
 }
 
-static int gpio_stm32_manage_callback(struct device *dev,
+static int gpio_stm32_manage_callback(const struct device *dev,
 				      struct gpio_callback *callback,
 				      bool set)
 {
-	struct gpio_stm32_data *data = dev->driver_data;
+	struct gpio_stm32_data *data = dev->data;
 
 	return gpio_manage_callback(&data->cb, callback, set);
 }
 
-static int gpio_stm32_enable_callback(struct device *dev,
-				      int access_op, u32_t pin)
-{
-	struct gpio_stm32_data *data = dev->driver_data;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -ENOTSUP;
-	}
-
-	data->cb_pins |= BIT(pin);
-
-	return 0;
-}
-
-static int gpio_stm32_disable_callback(struct device *dev,
-				       int access_op, u32_t pin)
-{
-	struct gpio_stm32_data *data = dev->driver_data;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -ENOTSUP;
-	}
-
-	data->cb_pins &= ~BIT(pin);
-
-	return 0;
-}
-
-static const struct gpio_driver_api gpio_stm32_driver = {
-	.config = gpio_stm32_config,
-	.write = gpio_stm32_write,
-	.read = gpio_stm32_read,
+DEVICE_API(gpio, gpio_stm32_driver) = {
+	.pin_configure = gpio_stm32_config,
+#if defined(CONFIG_GPIO_GET_CONFIG) && !defined(CONFIG_SOC_SERIES_STM32F1X)
+	.pin_get_config = gpio_stm32_get_config,
+#endif /* CONFIG_GPIO_GET_CONFIG */
+	.port_get_raw = gpio_stm32_port_get_raw,
+	.port_set_masked_raw = gpio_stm32_port_set_masked_raw,
+	.port_set_bits_raw = gpio_stm32_port_set_bits_raw,
+	.port_clear_bits_raw = gpio_stm32_port_clear_bits_raw,
+	.port_toggle_bits = gpio_stm32_port_toggle_bits,
+	.pin_interrupt_configure = gpio_stm32_pin_interrupt_configure,
 	.manage_callback = gpio_stm32_manage_callback,
-	.enable_callback = gpio_stm32_enable_callback,
-	.disable_callback = gpio_stm32_disable_callback,
-
 };
 
-/**
- * @brief Initialize GPIO port
- *
- * Perform basic initialization of a GPIO port. The code will
- * enable the clock for corresponding peripheral.
- *
- * @param dev GPIO device struct
- *
- * @return 0
+/*
+ * GPIO port devices are not instanced by this driver.
+ * See `soc/st/stm32/common/gpioport_mgr.c` for details.
  */
-static int gpio_stm32_init(struct device *device)
-{
-	const struct gpio_stm32_config *cfg = device->config->config_info;
-
-	/* enable clock for subsystem */
-	struct device *clk =
-		device_get_binding(STM32_CLOCK_CONTROL_NAME);
-
-	if (clock_control_on(clk,
-		(clock_control_subsys_t *) &cfg->pclken) != 0) {
-		return -EIO;
-	}
-
-#ifdef PWR_CR2_IOSV
-	if (cfg->port == STM32_PORTG) {
-		/* Port G[15:2] requires external power supply */
-		/* Cf: L4XX RM, §5.1 Power supplies */
-		if (LL_APB1_GRP1_IsEnabledClock(LL_APB1_GRP1_PERIPH_PWR)) {
-			LL_PWR_EnableVddIO2();
-		} else {
-			LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_PWR);
-			LL_PWR_EnableVddIO2();
-			LL_APB1_GRP1_DisableClock(LL_APB1_GRP1_PERIPH_PWR);
-		}
-	}
-#endif /* PWR_CR2_IOSV */
-
-	return 0;
-}
-
-
-#define GPIO_DEVICE_INIT(__name, __suffix, __base_addr, __port, __cenr, __bus) \
-static const struct gpio_stm32_config gpio_stm32_cfg_## __suffix = {	\
-	.base = (u32_t *)__base_addr,				\
-	.port = __port,							\
-	.pclken = { .bus = __bus, .enr = __cenr }			\
-};									\
-static struct gpio_stm32_data gpio_stm32_data_## __suffix;		\
-DEVICE_AND_API_INIT(gpio_stm32_## __suffix,				\
-		    __name,						\
-		    gpio_stm32_init,					\
-		    &gpio_stm32_data_## __suffix,			\
-		    &gpio_stm32_cfg_## __suffix,			\
-		    POST_KERNEL,					\
-		    CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,			\
-		    &gpio_stm32_driver);
-
-
-#define GPIO_DEVICE_INIT_STM32(__suffix, __SUFFIX)				\
-	GPIO_DEVICE_INIT(DT_GPIO_STM32_GPIO##__SUFFIX##_LABEL,		\
-			__suffix,						\
-			DT_GPIO_STM32_GPIO##__SUFFIX##_BASE_ADDRESS, 	\
-			STM32_PORT##__SUFFIX,					\
-			DT_GPIO_STM32_GPIO##__SUFFIX##_CLOCK_BITS,		\
-			DT_GPIO_STM32_GPIO##__SUFFIX##_CLOCK_BUS)
-
-#ifdef CONFIG_GPIO_STM32_PORTA
-GPIO_DEVICE_INIT_STM32(a, A);
-#endif /* CONFIG_GPIO_STM32_PORTA */
-
-#ifdef CONFIG_GPIO_STM32_PORTB
-GPIO_DEVICE_INIT_STM32(b, B);
-#endif /* CONFIG_GPIO_STM32_PORTB */
-
-#ifdef CONFIG_GPIO_STM32_PORTC
-GPIO_DEVICE_INIT_STM32(c, C);
-#endif /* CONFIG_GPIO_STM32_PORTC */
-
-#ifdef CONFIG_GPIO_STM32_PORTD
-GPIO_DEVICE_INIT_STM32(d, D);
-#endif /* CONFIG_GPIO_STM32_PORTD */
-
-#ifdef CONFIG_GPIO_STM32_PORTE
-GPIO_DEVICE_INIT_STM32(e, E);
-#endif /* CONFIG_GPIO_STM32_PORTE */
-
-#ifdef CONFIG_GPIO_STM32_PORTF
-GPIO_DEVICE_INIT_STM32(f, F);
-#endif /* CONFIG_GPIO_STM32_PORTF */
-
-#ifdef CONFIG_GPIO_STM32_PORTG
-GPIO_DEVICE_INIT_STM32(g, G);
-#endif /* CONFIG_GPIO_STM32_PORTG */
-
-#ifdef CONFIG_GPIO_STM32_PORTH
-GPIO_DEVICE_INIT_STM32(h, H);
-#endif /* CONFIG_GPIO_STM32_PORTH */
-
-#ifdef CONFIG_GPIO_STM32_PORTI
-GPIO_DEVICE_INIT_STM32(i, I);
-#endif /* CONFIG_GPIO_STM32_PORTI */
-
-#ifdef CONFIG_GPIO_STM32_PORTJ
-GPIO_DEVICE_INIT_STM32(j, J);
-#endif /* CONFIG_GPIO_STM32_PORTJ */
-
-#ifdef CONFIG_GPIO_STM32_PORTK
-GPIO_DEVICE_INIT_STM32(k, K);
-#endif /* CONFIG_GPIO_STM32_PORTK */

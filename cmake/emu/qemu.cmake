@@ -1,273 +1,172 @@
 # SPDX-License-Identifier: Apache-2.0
 
-if("${ARCH}" STREQUAL "x86")
-  set_ifndef(QEMU_binary_suffix i386)
-else()
-  set_ifndef(QEMU_binary_suffix ${ARCH})
+# Assemble the QEMU command line and emit the run/debugserver targets.
+#
+# Fragments contribute to the command line through the qemu_append_*() API in
+# cmake/emu/qemu/flags.cmake rather than by appending to variables by name. The
+# pieces are concatenated in this order when the run targets are created below:
+#
+#   QEMU_UEFI_OPTION     boot through uefi-run instead of -kernel
+#   QEMU_BOARD_FLAGS     machine and CPU selection, set by the board
+#   FLAGS_DEVICE slot    emulated devices and host plumbing
+#   FLAGS_EXTRA slot     late additions, after every device
+#   TARGET_FLAGS_<t>     flags specific to one run target
+#   QEMU_SMP_FLAGS       -smp
+#   QEMU_KERNEL_OPTION   how to load the image
+#
+# Within a slot, flags keep the order in which they were contributed, so the
+# include order of the fragments below is significant.
+
+if(DEFINED QEMU_CPU_TYPE_${ARCH})
+  message(FATAL_ERROR "QEMU_CPU_TYPE_\${ARCH} has been renamed to QEMU_CPU_TYPE.")
 endif()
 
-set(qemu_alternate_path $ENV{QEMU_BIN_PATH})
-if(qemu_alternate_path)
-find_program(
-  QEMU
-  PATHS ${qemu_alternate_path}
-  NO_DEFAULT_PATH
-  NAMES qemu-system-${QEMU_binary_suffix}
-  )
-else()
-find_program(
-  QEMU
-  qemu-system-${QEMU_binary_suffix}
-  )
+if(DEFINED QEMU_FLAGS_${ARCH})
+  message(FATAL_ERROR "QEMU_FLAGS_\${ARCH} has been renamed to QEMU_BOARD_FLAGS.")
 endif()
 
-set(qemu_targets
-  run
-  debugserver
-  )
+# QEMU_CPU_TYPE names the emulated CPU for the build system's benefit: it is
+# reported in the run target's progress message. It is not passed to QEMU from
+# here. Boards that need a -cpu argument reference it when composing
+# QEMU_BOARD_FLAGS, and boards whose -machine already implies a CPU set it
+# without passing -cpu at all.
 
-set(QEMU_FLAGS -pidfile)
-if(${CMAKE_GENERATOR} STREQUAL "Unix Makefiles")
-  list(APPEND QEMU_FLAGS qemu\${QEMU_INSTANCE}.pid)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/binary.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/flags.cmake)
+
+# Boards contribute to the command line before this file runs, by appending to
+# QEMU_EXTRA_FLAGS. Seed the EXTRA slot with what they left behind.
+qemu_append_extra_flags(${QEMU_EXTRA_FLAGS})
+
+# QEMU_INSTANCE is a command line argument to *make* (not cmake). With the
+# Makefiles generator the reference must survive CMake expansion and reach the
+# generated makefile verbatim, so that appending the instance name to the pid
+# file lets several instances of the same sample run side by side.
+if(CMAKE_GENERATOR STREQUAL "Unix Makefiles")
+  set(qemu_instance "\${QEMU_INSTANCE}")
 else()
-  list(APPEND QEMU_FLAGS qemu${QEMU_INSTANCE}.pid)
+  set(qemu_instance "${QEMU_INSTANCE}")
 endif()
 
-# We can set "default" value for QEMU_PTY & QEMU_PIPE on cmake invocation.
-if(QEMU_PTY)
-  # Send console output to a pseudo-tty, used for running automated tests
-  set(CMAKE_QEMU_SERIAL0 pty)
-else()
-  if(QEMU_PIPE)
-    # Send console output to a pipe, used for running automated tests
-    set(CMAKE_QEMU_SERIAL0 pipe:${QEMU_PIPE})
+qemu_append_flags(-pidfile qemu${qemu_instance}.pid)
+
+if(CONFIG_VIRTIO_MMIO)
+  qemu_append_flags(-global virtio-mmio.force-legacy=false)
+endif()
+
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/console.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/display.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/icount.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/reboot.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/bluetooth.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/net_serial.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/can.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/x86_locore.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/ivshmem.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/nvme.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/virtio_blk.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/net_nic.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/logging.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/qemu/dumpdtb.cmake)
+
+if(CONFIG_FLASH_INTEL_PFLASH_CFI01)
+  if(CONFIG_X86)
+    # X86 Needs an initial bios file in pflash0 slot
+    qemu_append_extra_flags(
+      -drive file=${HOST_TOOLS_HOME}/usr/share/qemu/bios-256k.bin,if=pflash,format=raw,unit=0
+    )
+  endif()
+
+  qemu_append_extra_flags(
+    -drive file=${ZEPHYR_BINARY_DIR}/pflash.img,if=pflash,format=raw,unit=1
+  )
+
+  if(CONFIG_RISCV)
+    set(PFLASH_SIZE 32768)
   else()
-    set(CMAKE_QEMU_SERIAL0 mon:stdio)
+    set(PFLASH_SIZE 4096)
   endif()
-endif()
-
-# But also can set QEMU_PTY & QEMU_PIPE on *make* (not cmake) invocation,
-# like it was before cmake.
-if(${CMAKE_GENERATOR} STREQUAL "Unix Makefiles")
-  list(APPEND QEMU_FLAGS
-    -serial
-    \${if \${QEMU_PTY}, pty, \${if \${QEMU_PIPE}, pipe:\${QEMU_PIPE}, ${CMAKE_QEMU_SERIAL0}}}
-    # NB: \$ is not supported by Ninja
-    )
-else()
-  list(APPEND QEMU_FLAGS
-    -serial
-    ${CMAKE_QEMU_SERIAL0}
-    )
-endif()
-
-# Add a BT serial device when building for bluetooth, unless the
-# application explicitly opts out with NO_QEMU_SERIAL_BT_SERVER.
-if(CONFIG_BT)
-  if(NOT NO_QEMU_SERIAL_BT_SERVER)
-    list(APPEND QEMU_FLAGS -serial unix:/tmp/bt-server-bredr)
-  endif()
-endif()
-
-# If we are running a networking application in QEMU, then set proper
-# QEMU variables. This also allows two QEMUs to be hooked together and
-# pass data between them. The QEMU flags are not set for standalone
-# tests defined by CONFIG_NET_TEST.
-if(CONFIG_NETWORKING)
-  if(CONFIG_NET_QEMU_SLIP)
-    if((CONFIG_NET_SLIP_TAP) OR (CONFIG_IEEE802154_UPIPE))
-      set(QEMU_NET_STACK 1)
-    endif()
-  endif()
-endif()
-
-# TO create independent pipes for each QEMU application set QEMU_PIPE_STACK
-if(QEMU_PIPE_STACK)
-  list(APPEND qemu_targets
-    node
-    )
-
-  if(NOT QEMU_PIPE_ID)
-    set(QEMU_PIPE_ID 1)
-  endif()
-
-  list(APPEND QEMU_FLAGS
-    -serial none
-    )
-
-  list(APPEND MORE_FLAGS_FOR_node
-        -serial pipe:/tmp/hub/ip-stack-node${QEMU_PIPE_ID}
-        -pidfile qemu-node${QEMU_PIPE_ID}.pid
-        )
-
-  set(PIPE_NODE_IN  /tmp/hub/ip-stack-node${QEMU_PIPE_ID}.in)
-  set(PIPE_NODE_OUT /tmp/hub/ip-stack-node${QEMU_PIPE_ID}.out)
-
-  set(pipes
-    ${PIPE_NODE_IN}
-    ${PIPE_NODE_OUT}
-    )
-
-  set(destroy_pipe_commands
-    COMMAND ${CMAKE_COMMAND} -E remove -f ${pipes}
-    )
-
-  set(create_pipe_commands
-    COMMAND ${CMAKE_COMMAND} -E make_directory /tmp/hub
-    COMMAND mkfifo ${PIPE_NODE_IN}
-    COMMAND mkfifo ${PIPE_NODE_OUT}
-    )
-
-  set(PRE_QEMU_COMMANDS_FOR_node
-    ${destroy_pipe_commands}
-    ${create_pipe_commands}
-    )
-
-elseif(QEMU_NET_STACK)
-  list(APPEND qemu_targets
-    client
-    server
-    )
-
-  foreach(target ${qemu_targets})
-    if((${target} STREQUAL client) OR (${target} STREQUAL server))
-      list(APPEND MORE_FLAGS_FOR_${target}
-        -serial pipe:/tmp/ip-stack-${target}
-        -pidfile qemu-${target}.pid
-        )
-    else()
-      # QEMU_INSTANCE is a command line argument to *make* (not cmake). By
-      # appending the instance name to the pid file we can easily run more
-      # instances of the same sample.
-
-      if(${CMAKE_GENERATOR} STREQUAL "Unix Makefiles")
-        set(tmp_file unix:/tmp/slip.sock\${QEMU_INSTANCE})
-      else()
-        set(tmp_file unix:/tmp/slip.sock${QEMU_INSTANCE})
-      endif()
-
-      list(APPEND MORE_FLAGS_FOR_${target}
-        -serial ${tmp_file}
-        )
-    endif()
-  endforeach()
-
-
-  set(PIPE_SERVER_IN  /tmp/ip-stack-server.in)
-  set(PIPE_SERVER_OUT /tmp/ip-stack-server.out)
-  set(PIPE_CLIENT_IN  /tmp/ip-stack-client.in)
-  set(PIPE_CLIENT_OUT /tmp/ip-stack-client.out)
-
-  set(pipes
-    ${PIPE_SERVER_IN}
-    ${PIPE_SERVER_OUT}
-    ${PIPE_CLIENT_IN}
-    ${PIPE_CLIENT_OUT}
-    )
-
-  set(destroy_pipe_commands
-    COMMAND ${CMAKE_COMMAND} -E remove -f ${pipes}
-    )
-
-  # TODO: Port to Windows. Perhaps using python? Or removing the
-  # need for mkfifo and create_symlink somehow.
-  set(create_pipe_commands
-    COMMAND mkfifo ${PIPE_SERVER_IN}
-    COMMAND mkfifo ${PIPE_SERVER_OUT}
-    )
-  if(PCAP)
-    list(APPEND create_pipe_commands
-      COMMAND mkfifo ${PIPE_CLIENT_IN}
-      COMMAND mkfifo ${PIPE_CLIENT_OUT}
-      )
-  else()
-    list(APPEND create_pipe_commands
-      COMMAND ${CMAKE_COMMAND} -E create_symlink ${PIPE_SERVER_IN}  ${PIPE_CLIENT_OUT}
-      COMMAND ${CMAKE_COMMAND} -E create_symlink ${PIPE_SERVER_OUT} ${PIPE_CLIENT_IN}
-      )
-  endif()
-
-  set(PRE_QEMU_COMMANDS_FOR_server
-    ${destroy_pipe_commands}
-    ${create_pipe_commands}
-    )
-  if(PCAP)
-    # Start a monitor application to capture traffic
-    #
-    # Assumes;
-    # PCAP has been set to the file where traffic should be captured
-    # NET_TOOLS has been set to the net-tools repo path
-    # net-tools/monitor_15_4 has been built beforehand
-
-    set_ifndef(NET_TOOLS ${ZEPHYR_BASE}/../net-tools) # Default if not set
-
-    list(APPEND PRE_QEMU_COMMANDS_FOR_server
-      COMMAND ${NET_TOOLS}/monitor_15_4
-  ${PCAP}
-  /tmp/ip-stack-server
-      /tmp/ip-stack-client
-      > /dev/null &
-      # TODO: Support cleanup of the monitor_15_4 process
-      )
-  endif()
-endif(QEMU_PIPE_STACK)
-
-if(CONFIG_X86_IAMCU)
-  list(APPEND PRE_QEMU_COMMANDS
-    COMMAND
-    ${PYTHON_EXECUTABLE}
-    ${ZEPHYR_BASE}/scripts/qemu-machine-hack.py
-    $<TARGET_FILE:${logical_target_for_zephyr_elf}>
-    )
-endif()
-
-if(CONFIG_X86_64)
-  set(QEMU_KERNEL_FILE "${CMAKE_BINARY_DIR}/zephyr-qemu.elf")
+  execute_process(COMMAND ${PYTHON_EXECUTABLE} -c
+    "open('${ZEPHYR_BINARY_DIR}/pflash.img', 'wb').write(bytes([0])*${PFLASH_SIZE}*1024)"
+    COMMAND_ERROR_IS_FATAL ANY
+  )
 endif()
 
 if(NOT QEMU_PIPE)
   set(QEMU_PIPE_COMMENT "\nTo exit from QEMU enter: 'CTRL+a, x'\n")
 endif()
 
-if(CONFIG_SMP)
-  list(APPEND QEMU_SMP_FLAGS -smp cpus=${CONFIG_MP_NUM_CPUS})
+# Don't just test CONFIG_SMP, there is at least one test of the lower
+# level multiprocessor API that wants an auxiliary CPU but doesn't
+# want SMP using it.
+#
+# A board whose machine has more harts than Zephyr runs on, such as one with a
+# core of another kind in front of them, sets QEMU_SMP_FLAGS itself.
+if(NOT DEFINED QEMU_SMP_FLAGS AND CONFIG_MP_MAX_NUM_CPUS GREATER 1)
+  list(APPEND QEMU_SMP_FLAGS -smp cpus=${CONFIG_MP_MAX_NUM_CPUS})
 endif()
 
 # Use flags passed in from the environment
 set(env_qemu $ENV{QEMU_EXTRA_FLAGS})
 separate_arguments(env_qemu)
-list(APPEND QEMU_EXTRA_FLAGS ${env_qemu})
+qemu_append_extra_flags(${env_qemu})
 
-list(APPEND MORE_FLAGS_FOR_debugserver -s -S)
+# Also append QEMU flags from config
+if(NOT CONFIG_QEMU_EXTRA_FLAGS STREQUAL "")
+  set(config_qemu_flags ${CONFIG_QEMU_EXTRA_FLAGS})
+  separate_arguments(config_qemu_flags)
+  qemu_append_extra_flags(${config_qemu_flags})
+endif()
 
-# Architectures can define QEMU_KERNEL_FILE to use a specific output
-# file to pass to qemu (and a "qemu_kernel_target" target to generate
-# it), or set QEMU_KERNEL_OPTION if they want to replace the "-kernel
-# ..." option entirely.
-if(DEFINED QEMU_KERNEL_FILE)
+qemu_append_target_flags(debugserver_qemu -S)
+
+if(NOT CONFIG_QEMU_GDBSERVER_LISTEN_DEV STREQUAL "")
+  qemu_append_target_flags(debugserver_qemu -gdb "${CONFIG_QEMU_GDBSERVER_LISTEN_DEV}")
+endif()
+
+# Boards and architectures can define QEMU_KERNEL_FILE to use a specific output
+# file to pass to qemu; whatever target generates that file must be registered
+# with qemu_add_target_depends(). Alternatively they can set QEMU_KERNEL_OPTION
+# if they want to replace the "-kernel ..." option entirely.
+if(CONFIG_QEMU_UEFI_BOOT)
+  set(QEMU_UEFI_OPTION  ${PROJECT_BINARY_DIR}/${CONFIG_KERNEL_BIN_NAME}.efi)
+  list(APPEND QEMU_UEFI_OPTION --)
+elseif(DEFINED QEMU_KERNEL_FILE)
   set(QEMU_KERNEL_OPTION "-kernel;${QEMU_KERNEL_FILE}")
 elseif(NOT DEFINED QEMU_KERNEL_OPTION)
   set(QEMU_KERNEL_OPTION "-kernel;$<TARGET_FILE:${logical_target_for_zephyr_elf}>")
+elseif(DEFINED QEMU_KERNEL_OPTION)
+  string(CONFIGURE "${QEMU_KERNEL_OPTION}" QEMU_KERNEL_OPTION)
 endif()
 
+qemu_get_property(qemu_device_flags   FLAGS_DEVICE)
+qemu_get_property(qemu_extra_flags    FLAGS_EXTRA)
+qemu_get_property(qemu_target_depends TARGET_DEPENDS)
+qemu_get_run_targets(qemu_targets)
+
 foreach(target ${qemu_targets})
+  qemu_get_property(pre_commands  PRE_COMMANDS_${target})
+  qemu_get_property(post_commands POST_COMMANDS_${target})
+  qemu_get_property(target_flags  TARGET_FLAGS_${target})
+
   add_custom_target(${target}
-    ${PRE_QEMU_COMMANDS}
-    ${PRE_QEMU_COMMANDS_FOR_${target}}
+    ${pre_commands}
     COMMAND
     ${QEMU}
-    ${QEMU_FLAGS_${ARCH}}
-    ${QEMU_FLAGS}
-    ${QEMU_EXTRA_FLAGS}
-    ${MORE_FLAGS_FOR_${target}}
+    ${QEMU_UEFI_OPTION}
+    ${QEMU_BOARD_FLAGS}
+    ${qemu_device_flags}
+    ${qemu_extra_flags}
+    ${target_flags}
     ${QEMU_SMP_FLAGS}
     ${QEMU_KERNEL_OPTION}
+    ${post_commands}
     DEPENDS ${logical_target_for_zephyr_elf}
     WORKING_DIRECTORY ${APPLICATION_BINARY_DIR}
-    COMMENT "${QEMU_PIPE_COMMENT}[QEMU] CPU: ${QEMU_CPU_TYPE_${ARCH}}"
+    COMMENT "${QEMU_PIPE_COMMENT}[QEMU] CPU: ${QEMU_CPU_TYPE}"
     USES_TERMINAL
-    )
-  if(DEFINED QEMU_KERNEL_FILE)
-    add_dependencies(${target} qemu_kernel_target)
+  )
+  if(qemu_target_depends)
+    add_dependencies(${target} ${qemu_target_depends})
   endif()
 endforeach()

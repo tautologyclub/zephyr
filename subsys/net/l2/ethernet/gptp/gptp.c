@@ -4,22 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_gptp, CONFIG_NET_GPTP_LOG_LEVEL);
 
-#include <net/net_pkt.h>
-#include <ptp_clock.h>
-#include <net/ethernet_mgmt.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/drivers/ptp_clock.h>
+#include <zephyr/net/ethernet_mgmt.h>
+#include <zephyr/random/random.h>
 
-#include <net/gptp.h>
+#include <zephyr/net/gptp.h>
 
 #include "gptp_messages.h"
 #include "gptp_mi.h"
 #include "gptp_data_set.h"
 
 #include "gptp_private.h"
-
-#define NET_GPTP_STACK_SIZE 2048
 
 #if CONFIG_NET_GPTP_NUM_PORTS > 32
 /*
@@ -30,28 +30,53 @@ LOG_MODULE_REGISTER(net_gptp, CONFIG_NET_GPTP_LOG_LEVEL);
 #error Maximum number of ports exceeded. (Max is 32).
 #endif
 
-NET_STACK_DEFINE(GPTP, gptp_stack, NET_GPTP_STACK_SIZE, NET_GPTP_STACK_SIZE);
+K_KERNEL_STACK_DEFINE(gptp_stack, CONFIG_NET_GPTP_STACK_SIZE);
 K_FIFO_DEFINE(gptp_rx_queue);
 
 static k_tid_t tid;
 static struct k_thread gptp_thread_data;
 struct gptp_domain gptp_domain;
+struct gptp_clock_data gptp_clock;
 
 int gptp_get_port_number(struct net_if *iface)
 {
-	int port = net_eth_get_ptp_port(iface);
+	struct ethernet_context *ctx = net_if_l2_data(iface);
+	int port;
 
-	if (port >= GPTP_PORT_START && port < GPTP_PORT_END) {
+	NET_ASSERT(ctx != NULL);
+
+	port = ctx->gptp_port;
+
+	if (port >= GPTP_PORT_START && port <= GPTP_PORT_END) {
 		return port;
 	}
+	return -ENODEV;
+}
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
-		if (GPTP_PORT_IFACE(port) == iface) {
-			return port;
-		}
+int gptp_set_port_number(struct net_if *iface, uint16_t port)
+{
+	struct ethernet_context *ctx = net_if_l2_data(iface);
+	const struct device *clk;
+
+	NET_ASSERT(ctx != NULL);
+
+	clk = net_eth_get_ptp_clock(iface);
+	if (clk == NULL) {
+		return -ENODEV;
 	}
 
-	return -ENODEV;
+	if (port < GPTP_PORT_START ||
+	    port >= (GPTP_PORT_START + CONFIG_NET_GPTP_NUM_PORTS)) {
+		return -EINVAL;
+	}
+
+	ctx->gptp_port = port;
+
+#if defined(CONFIG_NET_GPTP_USE_DEFAULT_CLOCK_UPDATE)
+	precision_clock_ptp_init(&gptp_clock.clocks[GPTP_PORT_INDEX(port)], clk);
+#endif
+
+	return 0;
 }
 
 bool gptp_is_slave_port(int port)
@@ -68,28 +93,29 @@ static void gptp_compute_clock_identity(int port)
 {
 	struct net_if *iface = GPTP_PORT_IFACE(port);
 	struct gptp_default_ds *default_ds;
+	struct net_linkaddr *ll_addr;
 
 	default_ds = GPTP_DEFAULT_DS();
 
 	if (iface) {
-		default_ds->clk_id[0] = net_if_get_link_addr(iface)->addr[0];
-		default_ds->clk_id[1] = net_if_get_link_addr(iface)->addr[1];
-		default_ds->clk_id[2] = net_if_get_link_addr(iface)->addr[2];
+		ll_addr = net_if_get_link_addr(iface);
+
+		NET_ASSERT(ll_addr != NULL);
+
+		default_ds->clk_id[0] = ll_addr->addr[0];
+		default_ds->clk_id[1] = ll_addr->addr[1];
+		default_ds->clk_id[2] = ll_addr->addr[2];
 		default_ds->clk_id[3] = 0xFF;
 		default_ds->clk_id[4] = 0xFE;
-		default_ds->clk_id[5] = net_if_get_link_addr(iface)->addr[3];
-		default_ds->clk_id[6] = net_if_get_link_addr(iface)->addr[4];
-		default_ds->clk_id[7] = net_if_get_link_addr(iface)->addr[5];
+		default_ds->clk_id[5] = ll_addr->addr[3];
+		default_ds->clk_id[6] = ll_addr->addr[4];
+		default_ds->clk_id[7] = ll_addr->addr[5];
 	}
 }
 
-/* Note that we do not use log_strdup() here when printing msg as currently the
- * msg variable is always a const string that is not allocated from the stack.
- * If this changes at some point, then add log_strdup(msg) here.
- */
 #define PRINT_INFO(msg, hdr, pkt)				\
-	NET_DBG("Received %s seq %d pkt %p", msg,		\
-		ntohs(hdr->sequence_id), pkt)			\
+	NET_DBG("Received %s seq %d pkt %p", (const char *)msg,	\
+		net_ntohs(hdr->sequence_id), pkt)			\
 
 
 static bool gptp_handle_critical_msg(struct net_if *iface, struct net_pkt *pkt)
@@ -134,6 +160,11 @@ static bool gptp_handle_critical_msg(struct net_if *iface, struct net_pkt *pkt)
 
 static void gptp_handle_msg(struct net_pkt *pkt)
 {
+	if (GPTP_PACKET_LEN(pkt) < sizeof(struct gptp_hdr)) {
+		NET_DBG("gPTP packet too short (%zu)", GPTP_PACKET_LEN(pkt));
+		return;
+	}
+
 	struct gptp_hdr *hdr = GPTP_HDR(pkt);
 	struct gptp_pdelay_req_state *pdelay_req_state;
 	struct gptp_sync_rcv_state *sync_rcv_state;
@@ -241,7 +272,7 @@ static void gptp_handle_msg(struct net_pkt *pkt)
 		/* Keep the pkt alive until info is extracted. */
 		sync_rcv_state->rcvd_follow_up_ptr = net_pkt_ref(pkt);
 		NET_DBG("Keeping %s seq %d pkt %p", "FOLLOWUP",
-			ntohs(hdr->sequence_id), pkt);
+			net_ntohs(hdr->sequence_id), pkt);
 		break;
 
 	case GPTP_PATH_DELAY_FOLLOWUP_MESSAGE:
@@ -325,15 +356,41 @@ static void gptp_handle_msg(struct net_pkt *pkt)
 	}
 }
 
-enum net_verdict net_gptp_recv(struct net_if *iface, struct net_pkt *pkt)
+static enum net_verdict net_gptp_recv(struct net_if *iface, uint16_t ptype,
+				      struct net_pkt *pkt)
 {
 	struct gptp_hdr *hdr = GPTP_HDR(pkt);
+
+	ARG_UNUSED(ptype);
+
+	if (!(net_eth_is_addr_ptp_multicast(
+		      (struct net_eth_addr *)net_pkt_lladdr_dst(pkt)->addr) ||
+	      net_eth_is_addr_lldp_multicast(
+		      (struct net_eth_addr *)net_pkt_lladdr_dst(pkt)->addr))) {
+		return NET_DROP;
+	}
 
 	if ((hdr->ptp_version != GPTP_VERSION) ||
 			(hdr->transport_specific != GPTP_TRANSPORT_802_1_AS)) {
 		/* The stack only supports PTP V2 and transportSpecific set
 		 * to 1 with IEEE802.1AS-2011.
 		 */
+		return NET_DROP;
+	}
+
+	/* An event message is only usable with its receive timestamp; the
+	 * driver leaves it unset when the hardware stamp could not be read.
+	 */
+	if (GPTP_IS_EVENT_MSG(hdr->message_type) &&
+	    !net_pkt_is_rx_timestamping(pkt)) {
+		int port = gptp_get_port_number(iface);
+
+		NET_DBG("No RX timestamp for event message %d", hdr->message_type);
+
+		if (port != -ENODEV) {
+			GPTP_STATS_INC(port, rx_ptp_packet_discard_count);
+		}
+
 		return NET_DROP;
 	}
 
@@ -350,6 +407,8 @@ enum net_verdict net_gptp_recv(struct net_if *iface, struct net_pkt *pkt)
 	/* Message not propagated up in the stack. */
 	return NET_DROP;
 }
+
+ETH_NET_L3_REGISTER(gPTP, NET_ETH_PTYPE_PTP, net_gptp_recv);
 
 static void gptp_init_clock_ds(void)
 {
@@ -381,7 +440,15 @@ static void gptp_init_clock_ds(void)
 		GPTP_OFFSET_SCALED_LOG_VAR_UNKNOWN;
 
 	if (default_ds->gm_capable) {
-		default_ds->priority1 = GPTP_PRIORITY1_GM_CAPABLE;
+		/* The priority1 value cannot be 255 for GM capable
+		 * system.
+		 */
+		if (CONFIG_NET_GPTP_BMCA_PRIORITY1 ==
+		    GPTP_PRIORITY1_NON_GM_CAPABLE) {
+			default_ds->priority1 = GPTP_PRIORITY1_GM_CAPABLE;
+		} else {
+			default_ds->priority1 = CONFIG_NET_GPTP_BMCA_PRIORITY1;
+		}
 	} else {
 		default_ds->priority1 = GPTP_PRIORITY1_NON_GM_CAPABLE;
 	}
@@ -487,10 +554,10 @@ static void gptp_init_port_ds(int port)
 	port_ds->compute_neighbor_prop_delay = true;
 
 	/* Random Sequence Numbers. */
-	port_ds->sync_seq_id = (u16_t)sys_rand32_get();
-	port_ds->pdelay_req_seq_id = (u16_t)sys_rand32_get();
-	port_ds->announce_seq_id = (u16_t)sys_rand32_get();
-	port_ds->signaling_seq_id = (u16_t)sys_rand32_get();
+	port_ds->sync_seq_id = sys_rand16_get();
+	port_ds->pdelay_req_seq_id = sys_rand16_get();
+	port_ds->announce_seq_id = sys_rand16_get();
+	port_ds->signaling_seq_id = sys_rand16_get();
 
 #if defined(CONFIG_NET_GPTP_STATISTICS)
 	/* Initialize stats data set. */
@@ -509,21 +576,40 @@ static void gptp_state_machine(void)
 	int port;
 
 	/* Manage port states. */
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
-		struct gptp_port_ds *port_ds = GPTP_PORT_DS(port);
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
+		struct gptp_port_ds *port_ds;
 
-		switch (GPTP_GLOBAL_DS()->selected_role[port]) {
-		case GPTP_PORT_DISABLED:
-		case GPTP_PORT_MASTER:
-		case GPTP_PORT_PASSIVE:
-		case GPTP_PORT_SLAVE:
-			gptp_md_state_machines(port);
-			gptp_mi_port_sync_state_machines(port);
+		/* gptp_add_port() never registers more ports than the per-port
+		 * arrays can hold, so this only makes that bound explicit.
+		 */
+		NET_ASSERT(GPTP_PORT_INDEX(port) < CONFIG_NET_GPTP_NUM_PORTS);
+
+		port_ds = GPTP_PORT_DS(port);
+
+		/* If interface is down, don't move forward */
+		if (net_if_flag_is_set(GPTP_PORT_IFACE(port), NET_IF_UP)) {
+			switch (GPTP_GLOBAL_DS()->selected_role[port]) {
+			case GPTP_PORT_DISABLED:
+			case GPTP_PORT_MASTER:
+			case GPTP_PORT_PASSIVE:
+			case GPTP_PORT_SLAVE:
+				gptp_md_state_machines(port);
+				gptp_mi_port_sync_state_machines(port);
+				gptp_mi_port_bmca_state_machines(port);
+				break;
+			default:
+				NET_DBG("%s: Unknown port state", __func__);
+				break;
+			}
+		} else {
+			GPTP_GLOBAL_DS()->selected_role[port] = GPTP_PORT_DISABLED;
+
+			/* Let the announce state machines see the port as
+			 * disabled, so that they drop what they hold and the
+			 * port role is selected again when the interface
+			 * returns.
+			 */
 			gptp_mi_port_bmca_state_machines(port);
-			break;
-		default:
-			NET_DBG("%s: Unknown port state", __func__);
-			break;
 		}
 
 		port_ds->prev_ptt_port_enabled = port_ds->ptt_port_enabled;
@@ -532,15 +618,19 @@ static void gptp_state_machine(void)
 	gptp_mi_state_machines();
 }
 
-static void gptp_thread(void)
+static void gptp_thread(void *p1, void *p2, void *p3)
 {
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
 	int port;
 
 	NET_DBG("Starting PTP thread");
 
 	gptp_init_clock_ds();
 
-	for (port = GPTP_PORT_START; port < GPTP_PORT_END; port++) {
+	for (port = GPTP_PORT_START; port <= GPTP_PORT_END; port++) {
 		gptp_init_port_ds(port);
 		gptp_change_port_state(port, GPTP_PORT_DISABLED);
 	}
@@ -562,38 +652,34 @@ static void gptp_thread(void)
 
 static void gptp_add_port(struct net_if *iface, void *user_data)
 {
-	int *num_ports = user_data;
-	struct device *clk;
+	uint16_t *num_ports = user_data;
+	int ret;
 
 	if (*num_ports >= CONFIG_NET_GPTP_NUM_PORTS) {
 		return;
 	}
 
-#if defined(CONFIG_NET_GPTP_VLAN)
-	if (CONFIG_NET_GPTP_VLAN_TAG >= 0 &&
-	    CONFIG_NET_GPTP_VLAN_TAG < NET_VLAN_TAG_UNSPEC) {
-		struct net_if *vlan_iface;
-
-		vlan_iface = net_eth_get_vlan_iface(iface,
-						    CONFIG_NET_GPTP_VLAN_TAG);
-		if (vlan_iface != iface) {
-			return;
-		}
+	if (gptp_set_port_number(iface, GPTP_PORT_START + *num_ports) != 0) {
+		return;
 	}
-#endif /* CONFIG_NET_GPTP_VLAN */
 
-	/* Check if interface has a PTP clock. */
-	clk = net_eth_get_ptp_clock(iface);
-	if (clk) {
-		gptp_domain.iface[*num_ports] = iface;
-		net_eth_set_ptp_port(iface, *num_ports);
-		(*num_ports)++;
+	/* A device that filters multicast frames in hardware drops the
+	 * gPTP messages unless it is told to listen to the group address.
+	 * The port is never removed, so the group is never left either.
+	 */
+	ret = net_eth_mcast_addr_add(iface, &gptp_multicast_eth_addr);
+	if (ret < 0) {
+		NET_WARN("Cannot join gPTP multicast group on iface %d (%d)",
+			 net_if_get_by_iface(iface), ret);
 	}
+
+	gptp_domain.iface[*num_ports] = iface;
+	(*num_ports)++;
 }
 
 void gptp_set_time_itv(struct gptp_uscaled_ns *interval,
-		       u16_t seconds,
-		       s8_t log_msg_interval)
+		       uint16_t seconds,
+		       int8_t log_msg_interval)
 {
 	int i;
 
@@ -615,10 +701,10 @@ void gptp_set_time_itv(struct gptp_uscaled_ns *interval,
 	}
 
 
-	/* NSEC_PER_SEC is between 2^30 and 2^31, seconds is less thant 2^16,
+	/* NSEC_PER_SEC is between 2^30 and 2^31, seconds is less than 2^16,
 	 * thus the computation will be less than 2^63.
 	 */
-	interval->low =	(seconds * (u64_t)NSEC_PER_SEC) << 16;
+	interval->low =	(seconds * (uint64_t)NSEC_PER_SEC) << 16;
 
 	if (log_msg_interval <= 0) {
 		interval->low >>= -log_msg_interval;
@@ -651,9 +737,9 @@ void gptp_set_time_itv(struct gptp_uscaled_ns *interval,
 	}
 }
 
-s32_t gptp_uscaled_ns_to_timer_ms(struct gptp_uscaled_ns *usns)
+int32_t gptp_uscaled_ns_to_timer_ms(struct gptp_uscaled_ns *usns)
 {
-	u64_t tmp;
+	uint64_t tmp;
 
 	if (usns->high) {
 		/* Do not calculate, it reaches max value. */
@@ -674,10 +760,10 @@ s32_t gptp_uscaled_ns_to_timer_ms(struct gptp_uscaled_ns *usns)
 
 }
 
-static s32_t timer_get_remaining_and_stop(struct k_timer *timer)
+static int32_t timer_get_remaining_and_stop(struct k_timer *timer)
 {
 	unsigned int key;
-	s32_t timer_value;
+	int32_t timer_value;
 
 	key = irq_lock();
 	timer_value = k_timer_remaining_get(timer);
@@ -689,11 +775,11 @@ static s32_t timer_get_remaining_and_stop(struct k_timer *timer)
 	return timer_value;
 }
 
-static s32_t update_itv(struct gptp_uscaled_ns *itv,
-			 s8_t *cur_log_itv,
-			 s8_t *ini_log_itv,
-			 s8_t new_log_itv,
-			 s8_t correction_log_itv)
+static int32_t update_itv(struct gptp_uscaled_ns *itv,
+			 int8_t *cur_log_itv,
+			 int8_t *ini_log_itv,
+			 int8_t new_log_itv,
+			 int8_t correction_log_itv)
 {
 	switch (new_log_itv) {
 	case GPTP_ITV_KEEP:
@@ -712,10 +798,10 @@ static s32_t update_itv(struct gptp_uscaled_ns *itv,
 	return gptp_uscaled_ns_to_timer_ms(itv);
 }
 
-void gptp_update_pdelay_req_interval(int port, s8_t log_val)
+void gptp_update_pdelay_req_interval(int port, int8_t log_val)
 {
-	s32_t remaining;
-	s32_t new_itv, old_itv;
+	int32_t remaining;
+	int32_t new_itv, old_itv;
 	struct gptp_pdelay_req_state *state_pdelay;
 	struct gptp_port_ds *port_ds;
 
@@ -735,16 +821,16 @@ void gptp_update_pdelay_req_interval(int port, s8_t log_val)
 		new_itv = 1;
 	}
 
-	k_timer_start(&state_pdelay->pdelay_timer, new_itv, 0);
+	k_timer_start(&state_pdelay->pdelay_timer, K_MSEC(new_itv), K_NO_WAIT);
 }
 
-void gptp_update_sync_interval(int port, s8_t log_val)
+void gptp_update_sync_interval(int port, int8_t log_val)
 {
 	struct gptp_pss_send_state *state_pss_send;
 	struct gptp_port_ds *port_ds;
-	s32_t new_itv, old_itv, period;
-	s32_t remaining;
-	u32_t time_spent;
+	int32_t new_itv, old_itv, period;
+	int32_t remaining;
+	uint32_t time_spent;
 
 	port_ds = GPTP_PORT_DS(port);
 	state_pss_send = &GPTP_PORT_STATE(port)->pss_send;
@@ -785,13 +871,14 @@ void gptp_update_sync_interval(int port, s8_t log_val)
 		new_itv = 1;
 	}
 
-	k_timer_start(&state_pss_send->half_sync_itv_timer, new_itv, period);
+	k_timer_start(&state_pss_send->half_sync_itv_timer, K_MSEC(new_itv),
+		      K_MSEC(period));
 }
 
-void gptp_update_announce_interval(int port, s8_t log_val)
+void gptp_update_announce_interval(int port, int8_t log_val)
 {
-	s32_t remaining;
-	s32_t new_itv, old_itv;
+	int32_t remaining;
+	int32_t new_itv, old_itv;
 	struct gptp_port_announce_transmit_state *state_ann;
 	struct gptp_port_bmca_data *bmca_data;
 	struct gptp_port_ds *port_ds;
@@ -814,7 +901,8 @@ void gptp_update_announce_interval(int port, s8_t log_val)
 		new_itv = 1;
 	}
 
-	k_timer_start(&state_ann->ann_send_periodic_timer, new_itv, 0);
+	k_timer_start(&state_ann->ann_send_periodic_timer, K_MSEC(new_itv),
+		      K_NO_WAIT);
 }
 
 struct port_user_data {
@@ -825,7 +913,7 @@ struct port_user_data {
 static void gptp_get_port(struct net_if *iface, void *user_data)
 {
 	struct port_user_data *ud = user_data;
-	struct device *clk;
+	const struct device *clk;
 
 	/* Check if interface has a PTP clock. */
 	clk = net_eth_get_ptp_clock(iface);
@@ -867,7 +955,7 @@ int gptp_get_port_data(struct gptp_domain *domain,
 		return -ENOENT;
 	}
 
-	if (port < GPTP_PORT_START || port >= GPTP_PORT_END) {
+	if (port < GPTP_PORT_START || port > GPTP_PORT_END) {
 		return -EINVAL;
 	}
 
@@ -906,134 +994,24 @@ static void init_ports(void)
 	gptp_init_state_machine();
 
 	tid = k_thread_create(&gptp_thread_data, gptp_stack,
-			      K_THREAD_STACK_SIZEOF(gptp_stack),
-			      (k_thread_entry_t)gptp_thread,
-			      NULL, NULL, NULL, K_PRIO_COOP(5), 0, 0);
+			      K_KERNEL_STACK_SIZEOF(gptp_stack),
+			      gptp_thread,
+			      NULL, NULL, NULL, K_PRIO_COOP(5), 0, K_NO_WAIT);
 	k_thread_name_set(&gptp_thread_data, "gptp");
 }
-
-#if defined(CONFIG_NET_GPTP_VLAN)
-static struct net_mgmt_event_callback vlan_cb;
-
-struct vlan_work {
-	struct k_work work;
-	struct net_if *iface;
-} vlan;
-
-static void disable_port(int port)
-{
-	GPTP_GLOBAL_DS()->selected_role[port] = GPTP_PORT_DISABLED;
-
-	gptp_state_machine();
-}
-
-static void vlan_enabled(struct k_work *work)
-{
-	struct vlan_work *vlan = CONTAINER_OF(work,
-					      struct vlan_work,
-					      work);
-	if (tid) {
-		int port;
-
-		port = gptp_get_port_number(vlan->iface);
-		if (port < 0) {
-			NET_DBG("No port found for iface %p", vlan->iface);
-			return;
-		}
-
-		GPTP_GLOBAL_DS()->selected_role[port] = GPTP_PORT_SLAVE;
-
-		gptp_state_machine();
-	} else {
-		init_ports();
-	}
-}
-
-static void vlan_disabled(struct k_work *work)
-{
-	struct vlan_work *vlan = CONTAINER_OF(work,
-					      struct vlan_work,
-					      work);
-	int port;
-
-	port = gptp_get_port_number(vlan->iface);
-	if (port < 0) {
-		NET_DBG("No port found for iface %p", vlan->iface);
-		return;
-	}
-
-	disable_port(port);
-}
-
-static void vlan_event_handler(struct net_mgmt_event_callback *cb,
-			       u32_t mgmt_event,
-			       struct net_if *iface)
-{
-	u16_t tag;
-
-	if (mgmt_event != NET_EVENT_ETHERNET_VLAN_TAG_ENABLED &&
-	    mgmt_event != NET_EVENT_ETHERNET_VLAN_TAG_DISABLED) {
-		return;
-	}
-
-#if defined(CONFIG_NET_MGMT_EVENT_INFO)
-	if (!cb->info) {
-		return;
-	}
-
-	tag = *((u16_t *)cb->info);
-	if (tag != CONFIG_NET_GPTP_VLAN_TAG) {
-		return;
-	}
-
-	vlan.iface = iface;
-
-	if (mgmt_event == NET_EVENT_ETHERNET_VLAN_TAG_ENABLED) {
-		/* We found the right tag, now start gPTP for this interface */
-		k_work_init(&vlan.work, vlan_enabled);
-
-		NET_DBG("VLAN tag %d %s for iface %p", tag, "enabled", iface);
-	} else {
-		k_work_init(&vlan.work, vlan_disabled);
-
-		NET_DBG("VLAN tag %d %s for iface %p", tag, "disabled", iface);
-	}
-
-	k_work_submit(&vlan.work);
-#else
-	NET_WARN("VLAN event but tag info missing!");
-
-	ARG_UNUSED(tag);
-#endif
-}
-
-static void setup_vlan_events_listener(void)
-{
-	net_mgmt_init_event_callback(&vlan_cb, vlan_event_handler,
-				     NET_EVENT_ETHERNET_VLAN_TAG_ENABLED |
-				     NET_EVENT_ETHERNET_VLAN_TAG_DISABLED);
-	net_mgmt_add_event_callback(&vlan_cb);
-}
-#endif /* CONFIG_NET_GPTP_VLAN */
 
 void net_gptp_init(void)
 {
 	gptp_domain.default_ds.nb_ports = 0U;
 
-#if defined(CONFIG_NET_GPTP_VLAN)
-	/* If user has enabled gPTP over VLAN support, then we start gPTP
-	 * support after we have received correct "VLAN tag enabled" event.
-	 */
-	if (CONFIG_NET_GPTP_VLAN_TAG >= 0 &&
-	    CONFIG_NET_GPTP_VLAN_TAG < NET_VLAN_TAG_UNSPEC) {
-		setup_vlan_events_listener();
-	} else {
-		NET_WARN("VLAN tag %d set but the value is not valid.",
-			 CONFIG_NET_GPTP_VLAN_TAG);
-
-		init_ports();
-	}
-#else
-	init_ports();
+	gptp_clock.domain = &gptp_domain;
+#if defined(CONFIG_NET_GPTP_USE_DEFAULT_CLOCK_UPDATE)
+	precision_pi_init(&gptp_clock.pi, (double)CONFIG_PRECISION_TIMING_PI_KP / 1000.0,
+			  (double)CONFIG_PRECISION_TIMING_PI_KI / 1000.0);
+	precision_pi_set_limits(&gptp_clock.pi,
+				(double)CONFIG_PRECISION_TIMING_PI_INTEGRAL_LIMIT_PPM * 1000.0,
+				(double)CONFIG_PRECISION_TIMING_PI_OUTPUT_LIMIT_PPM * 1000.0);
 #endif
+
+	init_ports();
 }

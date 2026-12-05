@@ -4,439 +4,332 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <errno.h>
-#include <device.h>
-#include <gpio.h>
-#include <soc.h>
-#include <sys_io.h>
-#include "gpio_utils.h"
+#define DT_DRV_COMPAT ti_stellaris_gpio
 
-typedef void (*config_func_t)(struct device *dev);
+#include <errno.h>
+#include <zephyr/arch/cpu.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/irq.h>
+#include <zephyr/spinlock.h>
+#include <soc.h>
+#include <zephyr/sys/sys_io.h>
+#include <zephyr/drivers/gpio/gpio_utils.h>
+
+typedef void (*config_func_t)(const struct device *dev);
 
 struct gpio_stellaris_config {
-	u32_t base;
-	u32_t port_map;
+	/* gpio_driver_config needs to be first */
+	struct gpio_driver_config common;
+	uint32_t base;
+	uint32_t port_map;
 	config_func_t config_func;
 };
 
 struct gpio_stellaris_runtime {
+	/* gpio_driver_data needs to be first */
+	struct gpio_driver_data common;
 	sys_slist_t cb;
+	struct k_spinlock lock;
 };
 
-#define DEV_CFG(dev)                                     \
-	((const struct gpio_stellaris_config *const)     \
-	(dev)->config->config_info)
+#define GPIO_REG_ADDR(base, offset) ((base) + (offset))
 
-#define DEV_DATA(dev)					 \
-	((struct gpio_stellaris_runtime *const)          \
-	(dev)->driver_data)
+#define GPIO_DATA_OFFSET 0x000U
+#define GPIO_DIR_OFFSET  0x400U
+#define GPIO_DEN_OFFSET  0x51CU
+#define GPIO_IS_OFFSET   0x404U
+#define GPIO_IBE_OFFSET  0x408U
+#define GPIO_IEV_OFFSET  0x40CU
+#define GPIO_IM_OFFSET   0x410U
+#define GPIO_MIS_OFFSET  0x418U
+#define GPIO_ICR_OFFSET  0x41CU
 
-#define GPIO_REG_ADDR(base, offset) (base + offset)
+/* A port has at most eight pins, GPIODATA bits 7:0 */
+#define GPIO_PORT_PINS_MASK 0xFFU
 
-#define GPIO_RW_ADDR(base, offset, p)			 \
-	(GPIO_REG_ADDR(base, offset) | (1 << (p + 2)))
-
-enum gpio_regs {
-	GPIO_DATA_OFFSET = 0x000,
-	GPIO_DIR_OFFSET = 0x400,
-	GPIO_DEN_OFFSET = 0x51C,
-	GPIO_IS_OFFSET = 0x404,
-	GPIO_IBE_OFFSET = 0x408,
-	GPIO_IEV_OFFSET = 0x40C,
-	GPIO_IM_OFFSET = 0x410,
-	GPIO_MIS_OFFSET = 0x418,
-	GPIO_ICR_OFFSET = 0x41C,
-};
-
-enum gpio_port_map {
-	GPIO_PORT_A_MAP = 0xFF,
-	GPIO_PORT_B_MAP = 0xFF,
-	GPIO_PORT_C_MAP = 0xFF,
-	GPIO_PORT_D_MAP = 0xFF,
-	GPIO_PORT_E_MAP = 0x0F,
-	GPIO_PORT_F_MAP = 0x0F,
-	GPIO_PORT_G_MAP = 0x03,
-};
-
-static void gpio_stellaris_isr(void *arg)
+/*
+ * GPIODATA is address-masked: address bits [9:2] select the pins a read or write touches.
+ * Wider masks from the GPIO API are cut to bits 7:0 to stay inside GPIODATA.
+ */
+static inline mm_reg_t gpio_stellaris_data_addr(uint32_t base, uint32_t pins)
 {
-	struct device *dev = (struct device *)arg;
-	const struct gpio_stellaris_config * const cfg = DEV_CFG(dev);
-	struct gpio_stellaris_runtime *context = DEV_DATA(dev);
-	u32_t base = cfg->base;
-	u32_t int_stat = sys_read32(GPIO_REG_ADDR(base, GPIO_MIS_OFFSET));
-
-	gpio_fire_callbacks(&context->cb, dev, int_stat);
-
-	sys_write32(int_stat, GPIO_REG_ADDR(base, GPIO_ICR_OFFSET));
+	return (mm_reg_t)(base + GPIO_DATA_OFFSET + ((pins & GPIO_PORT_PINS_MASK) << 2));
 }
 
-static int gpio_stellaris_configure(struct device *dev, int access_op,
-				    u32_t pin, int flags)
+static void gpio_stellaris_isr(const struct device *dev)
 {
-	const struct gpio_stellaris_config *cfg = DEV_CFG(dev);
-	u32_t base = cfg->base;
-	u32_t port_map = cfg->port_map;
+	const struct gpio_stellaris_config * const cfg = dev->config;
+	struct gpio_stellaris_runtime *context = dev->data;
+	uint32_t base = cfg->base;
+	uint32_t int_stat = sys_read32(GPIO_REG_ADDR(base, GPIO_MIS_OFFSET));
 
-	/* Check for an invalid pin configuration */
-	if ((flags & GPIO_INT) && (flags & GPIO_DIR_OUT)) {
-		return -EINVAL;
+	/* Cleared first, so a new edge on a pin being handled raises another interrupt */
+	sys_write32(int_stat, GPIO_REG_ADDR(base, GPIO_ICR_OFFSET));
+
+	gpio_fire_callbacks(&context->cb, dev, int_stat);
+}
+
+static int gpio_stellaris_configure(const struct device *dev,
+				    gpio_pin_t pin, gpio_flags_t flags)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+	uint32_t port_map = cfg->port_map;
+
+	if ((flags & (GPIO_PULL_UP | GPIO_PULL_DOWN)) != 0) {
+		return -ENOTSUP;
 	}
 
-	/* Supports access by pin now,you can add access by port when needed */
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -EINVAL;
+	if ((flags & GPIO_SINGLE_ENDED) != 0) {
+		return -ENOTSUP;
 	}
 
 	/* Check for pin availability */
-	if (!sys_test_bit((u32_t)&port_map, pin)) {
+	if (!sys_test_bit((uint32_t)&port_map, pin)) {
 		return -EINVAL;
 	}
 
-	/* Pin digital enable */
-	sys_set_bit(GPIO_REG_ADDR(base, GPIO_DEN_OFFSET), pin);
-
-	/* Input-0,output-1 */
-	if ((flags & GPIO_DIR_MASK) == GPIO_DIR_IN) {
-		sys_clear_bit(GPIO_REG_ADDR(base, GPIO_DIR_OFFSET), pin);
-	} else {
-		sys_set_bit(GPIO_REG_ADDR(base, GPIO_DIR_OFFSET), pin);
-	}
-
-	/* Check if GPIO port needs interrupt support */
-	if (flags & GPIO_INT) {
-
-		/* GPIO interrupt edge trigger enable or level trigger enable */
-		if (flags & GPIO_INT_EDGE) {
-			sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IS_OFFSET), pin);
-		} else {
-			sys_set_bit(GPIO_REG_ADDR(base, GPIO_IS_OFFSET), pin);
-		}
-
-		/* GPIO interrupt both edge sense */
-		if (flags & GPIO_INT_DOUBLE_EDGE) {
-			sys_set_bit(GPIO_REG_ADDR(base, GPIO_IBE_OFFSET), pin);
-		}
+	if ((flags & GPIO_OUTPUT) != 0) {
+		mm_reg_t mask_addr;
 
 		/*
-		 * GPIO interrupt rising edge & high level enable or
-		 * falling edge & low level enable
+		 * A level written to GPIODATA while GPIODIR has the pin as an input does not take,
+		 * so GPIODIR is set first.
 		 */
-		if (flags & GPIO_INT_ACTIVE_HIGH) {
+		sys_set_bit(GPIO_REG_ADDR(base, GPIO_DIR_OFFSET), pin);
+		mask_addr = gpio_stellaris_data_addr(base, BIT(pin));
+		if ((flags & GPIO_OUTPUT_INIT_HIGH) != 0) {
+			sys_write32(BIT(pin), mask_addr);
+		} else if ((flags & GPIO_OUTPUT_INIT_LOW) != 0) {
+			sys_write32(0, mask_addr);
+		}
+		/* Pin digital enable */
+		sys_set_bit(GPIO_REG_ADDR(base, GPIO_DEN_OFFSET), pin);
+	} else if ((flags & GPIO_INPUT) != 0) {
+		sys_clear_bit(GPIO_REG_ADDR(base, GPIO_DIR_OFFSET), pin);
+		/* Pin digital enable */
+		sys_set_bit(GPIO_REG_ADDR(base, GPIO_DEN_OFFSET), pin);
+	} else {
+		/* Pin digital disable */
+		sys_clear_bit(GPIO_REG_ADDR(base, GPIO_DEN_OFFSET), pin);
+	}
+
+	return 0;
+}
+
+#ifdef CONFIG_GPIO_GET_CONFIG
+static int gpio_stellaris_get_config(const struct device *dev,
+				 gpio_pin_t pin,
+				 gpio_flags_t *out_flags)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+	gpio_flags_t flags = 0;
+	mm_reg_t mask_addr;
+
+	if (sys_test_bit(GPIO_REG_ADDR(base, GPIO_DEN_OFFSET), pin) == 0) {
+		flags = GPIO_DISCONNECTED;
+	} else if (sys_test_bit(GPIO_REG_ADDR(base, GPIO_DIR_OFFSET), pin)) {
+		mask_addr = gpio_stellaris_data_addr(base, BIT(pin));
+
+		if (sys_test_bit(mask_addr, pin)) {
+			flags |= GPIO_OUTPUT_HIGH;
+		} else {
+			flags |= GPIO_OUTPUT_LOW;
+		}
+	} else {
+		flags = GPIO_INPUT;
+	}
+	*out_flags = flags;
+	return 0;
+}
+#endif
+
+static int gpio_stellaris_port_get_raw(const struct device *dev,
+				       uint32_t *value)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+
+	*value = sys_read32(gpio_stellaris_data_addr(base, GPIO_PORT_PINS_MASK));
+
+	return 0;
+}
+
+static int gpio_stellaris_port_set_masked_raw(const struct device *dev,
+					      uint32_t mask,
+					      uint32_t value)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+
+	sys_write32(value, gpio_stellaris_data_addr(base, mask));
+
+	return 0;
+}
+
+static int gpio_stellaris_port_set_bits_raw(const struct device *dev,
+					    uint32_t mask)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+
+	sys_write32(mask, gpio_stellaris_data_addr(base, mask));
+
+	return 0;
+}
+
+static int gpio_stellaris_port_clear_bits_raw(const struct device *dev,
+					      uint32_t mask)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+
+	sys_write32(0, gpio_stellaris_data_addr(base, mask));
+
+	return 0;
+}
+
+static int gpio_stellaris_port_toggle_bits(const struct device *dev,
+					   uint32_t mask)
+{
+	const struct gpio_stellaris_config *cfg = dev->config;
+	struct gpio_stellaris_runtime *context = dev->data;
+	uint32_t base = cfg->base;
+	k_spinlock_key_t key;
+	uint32_t value;
+
+	/*
+	 * Through the masked address, so the other pins of the port are not written, and under
+	 * the lock, so a toggle of the same pins between the read and the write is not lost
+	 */
+	key = k_spin_lock(&context->lock);
+	value = sys_read32(gpio_stellaris_data_addr(base, mask));
+	sys_write32(value ^ mask, gpio_stellaris_data_addr(base, mask));
+	k_spin_unlock(&context->lock, key);
+
+	return 0;
+}
+
+/*
+ * Sets how the pin's interrupt is sensed, then unmasks it. Writing GPIOIS, GPIOIBE or GPIOIEV
+ * can latch a spurious interrupt, so the pin stays masked until its status is cleared.
+ */
+static void gpio_stellaris_int_setup(uint32_t base, gpio_pin_t pin, enum gpio_int_mode mode,
+				     uint32_t edges)
+{
+	sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IM_OFFSET), pin);
+
+	if (mode == GPIO_INT_MODE_EDGE) {
+		sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IS_OFFSET), pin);
+	} else {
+		sys_set_bit(GPIO_REG_ADDR(base, GPIO_IS_OFFSET), pin);
+	}
+
+	if (edges == (GPIO_INT_LOW_0 | GPIO_INT_HIGH_1)) {
+		sys_set_bit(GPIO_REG_ADDR(base, GPIO_IBE_OFFSET), pin);
+	} else {
+		sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IBE_OFFSET), pin);
+
+		if (edges == GPIO_INT_HIGH_1) {
 			sys_set_bit(GPIO_REG_ADDR(base, GPIO_IEV_OFFSET), pin);
 		} else {
-			sys_clear_bit(GPIO_REG_ADDR(base,
-						    GPIO_IEV_OFFSET), pin);
+			sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IEV_OFFSET), pin);
 		}
 	}
-	return 0;
+
+	sys_write32(BIT(pin), GPIO_REG_ADDR(base, GPIO_ICR_OFFSET));
+	sys_set_bit(GPIO_REG_ADDR(base, GPIO_IM_OFFSET), pin);
 }
 
-static int gpio_stellaris_write(struct device *dev,
-				int access_op, u32_t pin, u32_t value)
+static int gpio_stellaris_pin_interrupt_configure(const struct device *dev,
+						  gpio_pin_t pin,
+						  enum gpio_int_mode mode,
+						  enum gpio_int_trig trig)
 {
-	const struct gpio_stellaris_config *cfg = DEV_CFG(dev);
-	u32_t base = cfg->base;
+	const struct gpio_stellaris_config *cfg = dev->config;
+	uint32_t base = cfg->base;
+	/* GPIO_INT_WAKEUP does not change how the pin is sensed */
+	uint32_t edges = (uint32_t)trig & (GPIO_INT_LOW_0 | GPIO_INT_HIGH_1);
 
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -EINVAL;
+	/* GPIO_INT_MODE_ENABLE_ONLY and GPIO_INT_MODE_DISABLE_ONLY are not handled */
+	if ((mode != GPIO_INT_MODE_DISABLED) && (mode != GPIO_INT_MODE_EDGE) &&
+	    (mode != GPIO_INT_MODE_LEVEL)) {
+		return -ENOTSUP;
 	}
 
-	/* Set/Clear the data output for the respective pin */
-	if (value) {
-		sys_set_bit(GPIO_RW_ADDR(base, GPIO_DATA_OFFSET, pin),
-			    pin);
+	if (mode == GPIO_INT_MODE_DISABLED) {
+		/* A clear GPIOIM bit masks the pin's interrupt */
+		sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IM_OFFSET), pin);
 	} else {
-		sys_clear_bit(GPIO_RW_ADDR(base, GPIO_DATA_OFFSET, pin),
-			      pin);
+		gpio_stellaris_int_setup(base, pin, mode, edges);
 	}
 
 	return 0;
 }
 
-static int gpio_stellaris_read(struct device *dev,
-			       int access_op, u32_t pin, u32_t *value)
+static int gpio_stellaris_init(const struct device *dev)
 {
-	const struct gpio_stellaris_config *cfg = DEV_CFG(dev);
-	u32_t base = cfg->base;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -EINVAL;
-	}
-
-	*value = sys_test_bit(GPIO_RW_ADDR(base, GPIO_DATA_OFFSET, pin),
-			      pin);
-
-	return 0;
-}
-
-static int gpio_stellaris_init(struct device *dev)
-{
-	const struct gpio_stellaris_config *cfg = DEV_CFG(dev);
+	const struct gpio_stellaris_config *cfg = dev->config;
 
 	cfg->config_func(dev);
 	return 0;
 }
 
-static int gpio_stellaris_enable_callback(struct device *dev,
-					  int access_op, u32_t pin)
-{
-	const struct gpio_stellaris_config * const cfg = DEV_CFG(dev);
-	u32_t base = cfg->base;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -EINVAL;
-	}
-
-	sys_set_bit(GPIO_REG_ADDR(base, GPIO_IM_OFFSET), pin);
-
-	return 0;
-}
-
-static int gpio_stellaris_disable_callback(struct device *dev,
-					   int access_op, u32_t pin)
-{
-	const struct gpio_stellaris_config * const cfg = DEV_CFG(dev);
-	u32_t base = cfg->base;
-
-	if (access_op != GPIO_ACCESS_BY_PIN) {
-		return -EINVAL;
-	}
-
-	sys_clear_bit(GPIO_REG_ADDR(base, GPIO_IM_OFFSET), pin);
-
-	return 0;
-}
-
-static int gpio_stellaris_manage_callback(struct device *dev,
+static int gpio_stellaris_manage_callback(const struct device *dev,
 					  struct gpio_callback *callback,
 					  bool set)
 {
-	struct gpio_stellaris_runtime *context = DEV_DATA(dev);
+	struct gpio_stellaris_runtime *context = dev->data;
 
 	gpio_manage_callback(&context->cb, callback, set);
 
 	return 0;
 }
 
-static const struct gpio_driver_api gpio_stellaris_driver_api = {
-	.config = gpio_stellaris_configure,
-	.write = gpio_stellaris_write,
-	.read = gpio_stellaris_read,
+static DEVICE_API(gpio, gpio_stellaris_driver_api) = {
+	.pin_configure = gpio_stellaris_configure,
+#ifdef CONFIG_GPIO_GET_CONFIG
+	.pin_get_config = gpio_stellaris_get_config,
+#endif
+	.port_get_raw = gpio_stellaris_port_get_raw,
+	.port_set_masked_raw = gpio_stellaris_port_set_masked_raw,
+	.port_set_bits_raw = gpio_stellaris_port_set_bits_raw,
+	.port_clear_bits_raw = gpio_stellaris_port_clear_bits_raw,
+	.port_toggle_bits = gpio_stellaris_port_toggle_bits,
+	.pin_interrupt_configure = gpio_stellaris_pin_interrupt_configure,
 	.manage_callback = gpio_stellaris_manage_callback,
-	.enable_callback = gpio_stellaris_enable_callback,
-	.disable_callback = gpio_stellaris_disable_callback,
 };
 
-#ifdef CONFIG_GPIO_A_STELLARIS
+#define STELLARIS_GPIO_DEVICE(n)							\
+	static void port_## n ##_stellaris_config_func(const struct device *dev);		\
+											\
+	static struct gpio_stellaris_runtime port_## n ##_stellaris_runtime;		\
+											\
+	static const struct gpio_stellaris_config gpio_stellaris_port_## n ##_config = {\
+		.common = GPIO_COMMON_CONFIG_FROM_DT_INST(n),				\
+		.base = DT_INST_REG_ADDR(n),			\
+		.port_map = BIT_MASK(DT_INST_PROP(n, ngpios)),		\
+		.config_func = port_## n ##_stellaris_config_func,			\
+	};										\
+											\
+	DEVICE_DT_INST_DEFINE(n,							\
+			    gpio_stellaris_init,					\
+			    NULL,							\
+			    &port_## n ##_stellaris_runtime,				\
+			    &gpio_stellaris_port_## n ##_config,			\
+			    POST_KERNEL, CONFIG_GPIO_INIT_PRIORITY,			\
+			    &gpio_stellaris_driver_api);				\
+											\
+	static void port_## n ##_stellaris_config_func(const struct device *dev)		\
+	{										\
+		IRQ_CONNECT(DT_INST_IRQN(n),			\
+			    DT_INST_IRQ(n, priority),		\
+			    gpio_stellaris_isr,						\
+			    DEVICE_DT_INST_GET(n), 0);					\
+											\
+		irq_enable(DT_INST_IRQN(n));			\
+	}
 
-static void port_a_stellaris_config_func(struct device *dev);
-
-static struct gpio_stellaris_runtime port_a_stellaris_runtime;
-
-static const struct gpio_stellaris_config gpio_stellaris_port_a_config = {
-	.base = DT_GPIO_A_BASE_ADDRESS,
-	.port_map = GPIO_PORT_A_MAP,
-	.config_func = port_a_stellaris_config_func,
-};
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_a, DT_GPIO_A_LABEL,
-		    gpio_stellaris_init,
-		    &port_a_stellaris_runtime, &gpio_stellaris_port_a_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_a_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_A_IRQ,
-		    DT_GPIO_A_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_a),
-		    0);
-
-	irq_enable(DT_GPIO_A_IRQ);
-}
-#endif /* CONFIG_GPIO_A_STELLARIS */
-
-
-#ifdef CONFIG_GPIO_B_STELLARIS
-
-static void port_b_stellaris_config_func(struct device *dev);
-
-static struct gpio_stellaris_runtime port_b_stellaris_runtime;
-
-static const struct gpio_stellaris_config gpio_stellaris_port_b_config = {
-	.base = DT_GPIO_B_BASE_ADDRESS,
-	.port_map = GPIO_PORT_B_MAP,
-	.config_func = port_b_stellaris_config_func,
-};
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_b, DT_GPIO_B_LABEL,
-		    gpio_stellaris_init,
-		    &port_b_stellaris_runtime, &gpio_stellaris_port_b_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_b_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_B_IRQ,
-		    DT_GPIO_B_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_b),
-		    0);
-
-	irq_enable(DT_GPIO_B_IRQ);
-}
-#endif /* CONFIG_GPIO_B_STELLARIS */
-
-
-#ifdef CONFIG_GPIO_C_STELLARIS
-
-static void port_c_stellaris_config_func(struct device *dev);
-
-static struct gpio_stellaris_runtime port_c_stellaris_runtime;
-
-static const struct gpio_stellaris_config gpio_stellaris_port_c_config = {
-	.base = DT_GPIO_C_BASE_ADDRESS,
-	.port_map = GPIO_PORT_C_MAP,
-	.config_func = port_c_stellaris_config_func,
-};
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_c, DT_GPIO_C_LABEL,
-		    gpio_stellaris_init,
-		    &port_c_stellaris_runtime, &gpio_stellaris_port_c_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_c_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_C_IRQ,
-		    DT_GPIO_C_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_c),
-		    0);
-
-	irq_enable(DT_GPIO_C_IRQ);
-}
-#endif /* CONFIG_GPIO_C_STELLARIS */
-
-
-#ifdef CONFIG_GPIO_D_STELLARIS
-
-static void port_d_stellaris_config_func(struct device *dev);
-
-static struct gpio_stellaris_runtime port_d_stellaris_runtime;
-
-static const struct gpio_stellaris_config gpio_stellaris_port_d_config = {
-	.base = DT_GPIO_D_BASE_ADDRESS,
-	.port_map = GPIO_PORT_D_MAP,
-	.config_func = port_d_stellaris_config_func,
-};
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_d, DT_GPIO_D_LABEL,
-		    gpio_stellaris_init,
-		    &port_d_stellaris_runtime, &gpio_stellaris_port_d_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_d_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_D_IRQ,
-		    DT_GPIO_D_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_d), 0);
-
-	irq_enable(DT_GPIO_D_IRQ);
-}
-#endif /* CONFIG_GPIO_D_STELLARIS */
-
-
-#ifdef CONFIG_GPIO_E_STELLARIS
-
-static void port_e_stellaris_config_func(struct device *dev);
-
-static const struct gpio_stellaris_config gpio_stellaris_port_e_config = {
-	.base = DT_GPIO_E_BASE_ADDRESS,
-	.port_map = GPIO_PORT_E_MAP,
-	.config_func = port_e_stellaris_config_func,
-};
-
-static struct gpio_stellaris_runtime port_e_stellaris_runtime;
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_e, DT_GPIO_E_LABEL,
-		    gpio_stellaris_init,
-		    &port_e_stellaris_runtime, &gpio_stellaris_port_e_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_e_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_E_IRQ,
-		    DT_GPIO_E_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_e),
-		    0);
-
-	irq_enable(DT_GPIO_E_IRQ);
-}
-#endif /* CONFIG_GPIO_E_STELLARIS */
-
-
-#ifdef CONFIG_GPIO_F_STELLARIS
-
-static void port_f_stellaris_config_func(struct device *dev);
-
-static struct gpio_stellaris_runtime port_f_stellaris_runtime;
-
-static const struct gpio_stellaris_config gpio_stellaris_port_f_config = {
-	.base = DT_GPIO_F_BASE_ADDRESS,
-	.port_map = GPIO_PORT_F_MAP,
-	.config_func = port_f_stellaris_config_func,
-};
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_f, DT_GPIO_F_LABEL,
-		    gpio_stellaris_init,
-		    &port_f_stellaris_runtime, &gpio_stellaris_port_f_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_f_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_F_IRQ,
-		    DT_GPIO_F_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_f),
-		    0);
-	irq_enable(DT_GPIO_F_IRQ);
-}
-#endif /* CONFIG_GPIO_F_STELLARIS */
-
-
-#ifdef CONFIG_GPIO_G_STELLARIS
-
-static void port_g_stellaris_config_func(struct device *dev);
-
-static struct gpio_stellaris_runtime port_g_stellaris_runtime;
-
-static const struct gpio_stellaris_config gpio_stellaris_port_g_config = {
-	.base = DT_GPIO_G_BASE_ADDRESS,
-	.port_map = GPIO_PORT_G_MAP,
-	.config_func = port_g_stellaris_config_func,
-};
-
-DEVICE_AND_API_INIT(gpio_stellaris_port_g, DT_GPIO_G_LABEL,
-		    gpio_stellaris_init,
-		    &port_g_stellaris_runtime, &gpio_stellaris_port_g_config,
-		    POST_KERNEL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
-		    &gpio_stellaris_driver_api);
-
-static void port_g_stellaris_config_func(struct device *dev)
-{
-	IRQ_CONNECT(DT_GPIO_G_IRQ,
-		    DT_GPIO_G_IRQ_PRIO,
-		    gpio_stellaris_isr,
-		    DEVICE_GET(gpio_stellaris_port_g),
-		    0);
-	irq_enable(DT_GPIO_G_IRQ);
-}
-#endif /* CONFIG_GPIO_G_STELLARIS */
+DT_INST_FOREACH_STATUS_OKAY(STELLARIS_GPIO_DEVICE)

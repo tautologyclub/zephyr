@@ -8,17 +8,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+/* TODO: Make core part of networking subsystem less dependent on
+ * UDP, TCP, IPv4 or IPv6. So that we can add new features with
+ * less cross-module changes.
+ */
+
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_conn, CONFIG_NET_CONN_LOG_LEVEL);
 
 #include <errno.h>
-#include <misc/util.h>
+#include <zephyr/sys/util.h>
 
-#include <net/net_core.h>
-#include <net/net_pkt.h>
-#include <net/udp.h>
-#include <net/ethernet.h>
-#include <net/socket_can.h>
+#include <zephyr/net/net_core.h>
+#include <zephyr/net/net_log.h>
+#include <zephyr/net/net_pkt.h>
+#include <zephyr/net/udp.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/socketcan.h>
 
 #include "net_private.h"
 #include "icmpv6.h"
@@ -29,302 +35,418 @@ LOG_MODULE_REGISTER(net_conn, CONFIG_NET_CONN_LOG_LEVEL);
 #include "net_stats.h"
 
 /** Is this connection used or not */
-#define NET_CONN_IN_USE BIT(0)
+#define NET_CONN_IN_USE			BIT(0)
 
 /** Remote address set */
-#define NET_CONN_REMOTE_ADDR_SET BIT(1)
+#define NET_CONN_REMOTE_ADDR_SET	BIT(1)
 
 /** Local address set */
-#define NET_CONN_LOCAL_ADDR_SET BIT(2)
+#define NET_CONN_LOCAL_ADDR_SET		BIT(2)
 
-/** Rank bits */
-#define NET_RANK_LOCAL_PORT         BIT(0)
-#define NET_RANK_REMOTE_PORT        BIT(1)
-#define NET_RANK_LOCAL_UNSPEC_ADDR  BIT(2)
-#define NET_RANK_REMOTE_UNSPEC_ADDR BIT(3)
-#define NET_RANK_LOCAL_SPEC_ADDR    BIT(4)
-#define NET_RANK_REMOTE_SPEC_ADDR   BIT(5)
+/** Remote port set */
+#define NET_CONN_REMOTE_PORT_SPEC	BIT(3)
+
+/** Local port set */
+#define NET_CONN_LOCAL_PORT_SPEC	BIT(4)
+
+/** Remote address specified */
+#define NET_CONN_REMOTE_ADDR_SPEC	BIT(5)
+
+/** Local address specified */
+#define NET_CONN_LOCAL_ADDR_SPEC	BIT(6)
+
+#define NET_CONN_RANK(_flags)		(_flags & 0x78)
 
 static struct net_conn conns[CONFIG_NET_MAX_CONN];
 
-#if defined(CONFIG_NET_CONN_CACHE)
+static sys_slist_t conn_unused;
+static sys_slist_t conn_used;
 
-/* Cache the connection so that we do not have to go
- * through the full list of connections when receiving
- * a network packet. The cache contains an index to
- * corresponding entry in conns array.
- *
- * Hash value is constructed like this:
- *
- *   bit      description
- *   0  - 3   bits from remote port
- *   4  - 7   bits from local port
- *   8  - 18  bits from remote address
- *   19 - 29  bits from local address
- *   30       family
- *   31       protocol
- */
-struct conn_hash {
-	u32_t value;
-	s32_t idx;
-};
-
-struct conn_hash_neg {
-	u32_t value;
-};
-
-/** Connection cache */
-static struct conn_hash conn_cache[CONFIG_NET_MAX_CONN];
-
-/** Negative cache, we definitely do not have a connection
- * to these hosts.
- */
-static struct conn_hash_neg conn_cache_neg[CONFIG_NET_MAX_CONN];
-
-#define TAKE_BIT(val, bit, max, used)				\
-	(((val & BIT(bit)) >> bit) << (max - used))
-
-static inline u8_t ports_to_hash(u16_t remote_port,
-				    u16_t local_port)
+#if (CONFIG_NET_CONN_LOG_LEVEL >= LOG_LEVEL_DBG)
+static inline
+void conn_register_debug(struct net_conn *conn,
+			 uint16_t remote_port, uint16_t local_port)
 {
-	/* Note that we do not convert port value to network byte order */
-	return (remote_port & BIT(0)) |
-		((remote_port & BIT(4)) >> 3) |
-		((remote_port & BIT(8)) >> 6) |
-		((remote_port & BIT(15)) >> 12) |
-		(((local_port & BIT(0)) |
-		  ((local_port & BIT(4)) >> 3) |
-		  ((local_port & BIT(8)) >> 6) |
-		  ((local_port & BIT(15)) >> 12)) << 4);
-}
+	struct net_sockaddr *remote_addr = net_sad(&conn->remote_addr);
+	struct net_sockaddr *local_addr = net_sad(&conn->local_addr);
+	char dst[NET_IPV6_ADDR_LEN];
+	char src[NET_IPV6_ADDR_LEN];
 
-static inline u16_t ipv6_to_hash(struct in6_addr *addr)
-{
-	/* There is 11 bits available for IPv6 address */
-	/* Use more bits from the lower part of address space */
-	return
-		/* Take 3 bits from higher values */
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[0]), 31, 11, 1) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[0]), 15, 11, 2) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[0]), 7, 11, 3) |
-
-		/* Take 2 bits from higher middle values */
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[1]), 31, 11, 4) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[1]), 15, 11, 5) |
-
-		/* Take 2 bits from lower middle values */
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[2]), 31, 11, 6) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[2]), 15, 11, 7) |
-
-		/* Take 4 bits from lower values */
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[3]), 31, 11, 8) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[3]), 15, 11, 9) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[3]), 7, 11, 10) |
-		TAKE_BIT(UNALIGNED_GET(&addr->s6_addr32[3]), 0, 11, 11);
-}
-
-static inline u16_t ipv4_to_hash(struct in_addr *addr)
-{
-	/* There is 11 bits available for IPv4 address */
-	/* Use more bits from the lower part of address space */
-	return
-		TAKE_BIT(addr->s_addr, 31, 11, 1) |
-		TAKE_BIT(addr->s_addr, 27, 11, 2) |
-		TAKE_BIT(addr->s_addr, 21, 11, 3) |
-		TAKE_BIT(addr->s_addr, 17, 11, 4) |
-		TAKE_BIT(addr->s_addr, 14, 11, 5) |
-		TAKE_BIT(addr->s_addr, 11, 11, 6) |
-		TAKE_BIT(addr->s_addr, 8, 11, 7) |
-		TAKE_BIT(addr->s_addr, 5, 11, 8) |
-		TAKE_BIT(addr->s_addr, 3, 11, 9) |
-		TAKE_BIT(addr->s_addr, 2, 11, 10) |
-		TAKE_BIT(addr->s_addr, 0, 11, 11);
-}
-
-/* Return either the first free position in the cache (idx < 0) or
- * the existing cached position (idx >= 0)
- */
-static s32_t check_hash(enum net_ip_protocol proto,
-			  sa_family_t family,
-			  void *remote_addr,
-			  void *local_addr,
-			  u16_t remote_port,
-			  u16_t local_port,
-			  u32_t *cache_value)
-{
-	int i, free_pos = -1;
-	u32_t value = 0U;
-
-	value = ports_to_hash(remote_port, local_port);
-
-#if defined(CONFIG_NET_UDP)
-	if (proto == IPPROTO_UDP) {
-		value |= BIT(31);
-	}
-#endif
-
-#if defined(CONFIG_NET_TCP)
-	if (proto == IPPROTO_TCP) {
-		value &= ~BIT(31);
-	}
-#endif
-
-#if defined(CONFIG_NET_IPV6)
-	if (family == AF_INET6) {
-		value |= BIT(30);
-		value |= ipv6_to_hash((struct in6_addr *)remote_addr) << 8;
-		value |= ipv6_to_hash((struct in6_addr *)local_addr) << 19;
-	}
-#endif
-
-#if defined(CONFIG_NET_IPV4)
-	if (family == AF_INET) {
-		value &= ~BIT(30);
-		value |= ipv4_to_hash((struct in_addr *)remote_addr) << 8;
-		value |= ipv4_to_hash((struct in_addr *)local_addr) << 19;
-	}
-#endif
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		if (conn_cache[i].value == value) {
-			return i;
+	if (conn->flags & NET_CONN_REMOTE_ADDR_SET) {
+		if (IS_ENABLED(CONFIG_NET_IPV6) &&
+		    conn->family == NET_AF_INET6) {
+			snprintk(dst, sizeof(dst), "%s",
+				 net_sprint_ipv6_addr(&net_sin6(remote_addr)->sin6_addr));
+		} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+			   conn->family == NET_AF_INET) {
+			snprintk(dst, sizeof(dst), "%s",
+				 net_sprint_ipv4_addr(&net_sin(remote_addr)->sin_addr));
+		} else {
+			snprintk(dst, sizeof(dst), "%s", "?");
 		}
+	} else {
+		snprintk(dst, sizeof(dst), "%s", "-");
+	}
 
-		if (conn_cache[i].idx < 0 && free_pos < 0) {
-			free_pos = i;
+	if (conn->flags & NET_CONN_LOCAL_ADDR_SET) {
+		if (IS_ENABLED(CONFIG_NET_IPV6) &&
+		    conn->family == NET_AF_INET6) {
+			snprintk(src, sizeof(src), "%s",
+				 net_sprint_ipv6_addr(&net_sin6(local_addr)->sin6_addr));
+		} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+			   conn->family == NET_AF_INET) {
+			snprintk(src, sizeof(src), "%s",
+				 net_sprint_ipv4_addr(&net_sin(local_addr)->sin_addr));
+		} else {
+			snprintk(src, sizeof(src), "%s", "?");
 		}
+	} else {
+		snprintk(src, sizeof(src), "%s", "-");
 	}
 
-	if (free_pos >= 0) {
-		conn_cache[free_pos].value = value;
-		return free_pos;
-	}
-
-	*cache_value = value;
-
-	return -ENOENT;
-}
-
-static inline s32_t get_conn(struct net_pkt *pkt,
-			     union net_ip_header *ip_hdr,
-			     enum net_ip_protocol proto,
-			     u16_t src_port,
-			     u16_t dst_port,
-			     u32_t *cache_value)
-{
-	if (IS_ENABLED(CONFIG_NET_IPV4) && net_pkt_family(pkt) == AF_INET) {
-		return check_hash(proto, net_pkt_family(pkt),
-				  &ip_hdr->ipv4->src, &ip_hdr->ipv4->dst,
-				  src_port, dst_port, cache_value);
-	}
-
-	if (IS_ENABLED(CONFIG_NET_IPV6) && net_pkt_family(pkt) == AF_INET6) {
-		return check_hash(proto, net_pkt_family(pkt),
-				  &ip_hdr->ipv6->src, &ip_hdr->ipv6->dst,
-				  src_port, dst_port, cache_value);
-	}
-
-	return -1;
-}
-
-static inline void cache_add_neg(u32_t cache_value)
-{
-	int i;
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN && cache_value > 0; i++) {
-		if (conn_cache_neg[i].value) {
-			continue;
-		}
-
-		NET_DBG("Add to neg cache value 0x%x", cache_value);
-
-		conn_cache_neg[i].value = cache_value;
-		break;
-	}
-}
-
-static inline bool cache_check_neg(u32_t cache_value)
-{
-	int i;
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN && cache_value > 0; i++) {
-		if (conn_cache_neg[i].value == cache_value) {
-			NET_DBG("Cache neg [%d] value 0x%x found",
-				i, cache_value);
-			return true;
-		}
-	}
-
-	return false;
-}
-
-static void cache_clear(void)
-{
-	int i;
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		conn_cache[i].idx = -1;
-		conn_cache_neg[i].value = 0U;
-	}
-}
-
-static inline enum net_verdict cache_check(struct net_pkt *pkt,
-					   union net_ip_header *ip_hdr,
-					   union net_proto_header *proto_hdr,
-					   enum net_ip_protocol proto,
-					   u16_t src_port,
-					   u16_t dst_port,
-					   u32_t *cache_value,
-					   s32_t *pos)
-{
-	*pos = get_conn(pkt, ip_hdr, proto, src_port, dst_port, cache_value);
-	if (*pos >= 0) {
-		if (conn_cache[*pos].idx >= 0) {
-			/* Connection is in the cache */
-			struct net_conn *conn = &conns[conn_cache[*pos].idx];
-
-			NET_DBG("Cache %s listener for pkt %p src port %u "
-				"dst port %u family %d cache[%d] 0x%x",
-				net_proto2str(net_pkt_family(pkt), proto), pkt,
-				src_port, dst_port,
-				net_pkt_family(pkt), *pos,
-				conn_cache[*pos].value);
-
-			return conn->cb(conn, pkt,
-					ip_hdr, proto_hdr, conn->user_data);
-		}
-	} else if (*cache_value > 0) {
-		if (cache_check_neg(*cache_value)) {
-			NET_DBG("Drop by cache");
-			return NET_DROP;
-		}
-	}
-
-	return NET_CONTINUE;
-}
-
-static inline void cache_remove(struct net_conn *conn)
-{
-	int i;
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		if (conn_cache[i].idx < 0 ||
-		    conn_cache[i].idx >= CONFIG_NET_MAX_CONN) {
-			continue;
-		}
-
-		if (&conns[conn_cache[i].idx] == conn) {
-			conn_cache[i].idx = -1;
-			break;
-		}
-	}
+	NET_DBG("[%p/%d/%u/0x%02x] remote %s/%u ",
+		conn, conn->proto, conn->family, conn->flags,
+		dst, remote_port);
+	NET_DBG("  local %s/%u cb %p ud %p",
+		src, local_port, conn->cb, conn->user_data);
 }
 #else
-#define cache_clear(...)
-#define cache_add_neg(...)
-#define cache_check(...) NET_CONTINUE
-#define cache_remove(...)
-#endif /* CONFIG_NET_CONN_CACHE */
+#define conn_register_debug(...)
+#endif /* (CONFIG_NET_CONN_LOG_LEVEL >= LOG_LEVEL_DBG) */
+
+static K_MUTEX_DEFINE(conn_lock);
+
+static struct net_conn *conn_get_unused(void)
+{
+	sys_snode_t *node;
+
+	k_mutex_lock(&conn_lock, K_FOREVER);
+
+	node = sys_slist_peek_head(&conn_unused);
+	if (!node) {
+		k_mutex_unlock(&conn_lock);
+		return NULL;
+	}
+
+	sys_slist_remove(&conn_unused, NULL, node);
+
+	k_mutex_unlock(&conn_lock);
+
+	return CONTAINER_OF(node, struct net_conn, node);
+}
+
+/* Delivery walks conns[] under the lock and trusts the fields of any slot
+ * flagged in use, so the flag only changes under the lock.
+ */
+static void conn_set_used(struct net_conn *conn)
+{
+	k_mutex_lock(&conn_lock, K_FOREVER);
+	conn->flags |= NET_CONN_IN_USE;
+	sys_slist_prepend(&conn_used, &conn->node);
+	k_mutex_unlock(&conn_lock);
+}
+
+static void conn_set_unused(struct net_conn *conn)
+{
+	k_mutex_lock(&conn_lock, K_FOREVER);
+	(void)memset(conn, 0, sizeof(*conn));
+	sys_slist_prepend(&conn_unused, &conn->node);
+	k_mutex_unlock(&conn_lock);
+}
+
+/* Check if we already have identical connection handler installed. */
+static struct net_conn *conn_find_handler(struct net_if *iface,
+					  uint16_t proto, uint8_t family,
+					  const struct net_sockaddr *remote_addr,
+					  const struct net_sockaddr *local_addr,
+					  uint16_t remote_port,
+					  uint16_t local_port,
+					  bool reuseport_set)
+{
+	struct net_conn *conn;
+	struct net_conn *tmp;
+
+	k_mutex_lock(&conn_lock, K_FOREVER);
+
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&conn_used, conn, tmp, node) {
+		struct net_sockaddr *conn_local = net_sad(&conn->local_addr);
+		struct net_sockaddr *conn_remote = net_sad(&conn->remote_addr);
+
+		if (conn->proto != proto) {
+			continue;
+		}
+
+		if (conn->family != family) {
+			continue;
+		}
+
+		if (local_addr) {
+			if (!(conn->flags & NET_CONN_LOCAL_ADDR_SET)) {
+				continue;
+			}
+
+			if (IS_ENABLED(CONFIG_NET_IPV6) &&
+			    local_addr->sa_family == NET_AF_INET6 &&
+			    local_addr->sa_family ==
+			    conn->local_addr.ss_family) {
+				if (!net_ipv6_addr_cmp(
+					    &net_sin6(local_addr)->sin6_addr,
+					    &net_sin6(conn_local)->sin6_addr)) {
+					continue;
+				}
+			} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+				   local_addr->sa_family == NET_AF_INET &&
+				   local_addr->sa_family ==
+				   conn->local_addr.ss_family) {
+				if (!net_ipv4_addr_cmp(
+					    &net_sin(local_addr)->sin_addr,
+					    &net_sin(conn_local)->sin_addr)) {
+					continue;
+				}
+			} else {
+				continue;
+			}
+		} else if (conn->flags & NET_CONN_LOCAL_ADDR_SET) {
+			continue;
+		}
+
+		if (net_sin(conn_local)->sin_port != net_htons(local_port)) {
+			continue;
+		}
+
+		if (remote_addr) {
+			if (!(conn->flags & NET_CONN_REMOTE_ADDR_SET)) {
+				continue;
+			}
+
+			if (IS_ENABLED(CONFIG_NET_IPV6) &&
+			    remote_addr->sa_family == NET_AF_INET6 &&
+			    remote_addr->sa_family ==
+			    conn->remote_addr.ss_family) {
+				if (!net_ipv6_addr_cmp(
+					    &net_sin6(remote_addr)->sin6_addr,
+					    &net_sin6(conn_remote)->sin6_addr)) {
+					continue;
+				}
+			} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+				   remote_addr->sa_family == NET_AF_INET &&
+				   remote_addr->sa_family ==
+				   conn->remote_addr.ss_family) {
+				if (!net_ipv4_addr_cmp(
+					    &net_sin(remote_addr)->sin_addr,
+					    &net_sin(conn_remote)->sin_addr)) {
+					continue;
+				}
+			} else {
+				continue;
+			}
+		} else if (conn->flags & NET_CONN_REMOTE_ADDR_SET) {
+			continue;
+		} else if (reuseport_set && conn->context != NULL &&
+			   net_context_is_reuseport_set(conn->context)) {
+			continue;
+		}
+
+		if (net_sin(conn_remote)->sin_port != net_htons(remote_port)) {
+			continue;
+		}
+
+		if (conn->context != NULL && iface != NULL &&
+		    net_context_is_bound_to_iface(conn->context)) {
+			if (iface != net_context_get_iface(conn->context)) {
+				continue;
+			}
+		}
+
+		k_mutex_unlock(&conn_lock);
+		return conn;
+	}
+
+	k_mutex_unlock(&conn_lock);
+	return NULL;
+}
+
+static void net_conn_change_callback(struct net_conn *conn,
+				     net_conn_cb_t cb, void *user_data)
+{
+	NET_DBG("[%zu] connection handler %p changed callback",
+		conn - conns, conn);
+
+	conn->cb = cb;
+	conn->user_data = user_data;
+}
+
+static int net_conn_change_remote(struct net_conn *conn,
+				  const struct net_sockaddr *remote_addr,
+				  uint16_t remote_port)
+{
+	NET_DBG("[%zu] connection handler %p changed remote",
+		conn - conns, conn);
+
+	if (remote_addr) {
+		if (IS_ENABLED(CONFIG_NET_IPV6) &&
+		    remote_addr->sa_family == NET_AF_INET6) {
+			memcpy(&conn->remote_addr, remote_addr,
+			       sizeof(struct net_sockaddr_in6));
+
+			if (!net_ipv6_is_addr_unspecified(
+				    &net_sin6(remote_addr)->
+				    sin6_addr)) {
+				conn->flags |= NET_CONN_REMOTE_ADDR_SPEC;
+			}
+		} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+			   remote_addr->sa_family == NET_AF_INET) {
+			memcpy(&conn->remote_addr, remote_addr,
+			       sizeof(struct net_sockaddr_in));
+
+			if (net_sin(remote_addr)->sin_addr.s_addr) {
+				conn->flags |= NET_CONN_REMOTE_ADDR_SPEC;
+			}
+		} else {
+			NET_ERR("Remote address family not set");
+			return -EINVAL;
+		}
+
+		conn->flags |= NET_CONN_REMOTE_ADDR_SET;
+	} else {
+		conn->flags &= ~NET_CONN_REMOTE_ADDR_SPEC;
+		conn->flags &= ~NET_CONN_REMOTE_ADDR_SET;
+	}
+
+	if (remote_port) {
+		conn->flags |= NET_CONN_REMOTE_PORT_SPEC;
+		net_sin(net_sad(&conn->remote_addr))->sin_port = net_htons(remote_port);
+	} else {
+		conn->flags &= ~NET_CONN_REMOTE_PORT_SPEC;
+	}
+
+	return 0;
+}
+
+static int net_conn_change_local(struct net_conn *conn,
+				 const struct net_sockaddr *local_addr,
+				 uint16_t local_port)
+{
+	NET_DBG("[%zu] connection handler %p changed local",
+		conn - conns, conn);
+
+	if (local_addr != NULL) {
+		if (IS_ENABLED(CONFIG_NET_IPV6) &&
+		    local_addr->sa_family == NET_AF_INET6) {
+			memcpy(&conn->local_addr, local_addr,
+			       sizeof(struct net_sockaddr_in6));
+
+			if (!net_ipv6_is_addr_unspecified(
+					&net_sin6(local_addr)->sin6_addr)) {
+				conn->flags |= NET_CONN_LOCAL_ADDR_SPEC;
+			}
+		} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+			   local_addr->sa_family == NET_AF_INET) {
+			memcpy(&conn->local_addr, local_addr,
+			       sizeof(struct net_sockaddr_in));
+
+			if (net_sin(local_addr)->sin_addr.s_addr) {
+				conn->flags |= NET_CONN_LOCAL_ADDR_SPEC;
+			}
+		} else if (IS_ENABLED(CONFIG_NET_SOCKETS_CAN) &&
+			   local_addr->sa_family == NET_AF_CAN) {
+			memcpy(&conn->local_addr, local_addr,
+			       sizeof(struct net_sockaddr_can));
+		} else if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET) &&
+			   local_addr->sa_family == NET_AF_PACKET) {
+			memcpy(&conn->local_addr, local_addr,
+			       sizeof(struct net_sockaddr_ll));
+		} else {
+			NET_ERR("Local address family not set");
+			return -EINVAL;
+		}
+
+		conn->flags |= NET_CONN_LOCAL_ADDR_SET;
+	} else {
+		conn->flags &= ~NET_CONN_LOCAL_ADDR_SPEC;
+		conn->flags &= ~NET_CONN_LOCAL_ADDR_SET;
+	}
+
+	if (local_port > 0U) {
+		conn->flags |= NET_CONN_LOCAL_PORT_SPEC;
+		net_sin(net_sad(&conn->local_addr))->sin_port = net_htons(local_port);
+	} else {
+		conn->flags &= ~NET_CONN_LOCAL_PORT_SPEC;
+	}
+
+	return 0;
+}
+
+int net_conn_register(uint16_t proto, enum net_sock_type type, uint8_t family,
+		      const struct net_sockaddr *remote_addr,
+		      const struct net_sockaddr *local_addr,
+		      uint16_t remote_port,
+		      uint16_t local_port,
+		      struct net_context *context,
+		      net_conn_cb_t cb,
+		      void *user_data,
+		      struct net_conn_handle **handle)
+{
+	struct net_conn *conn;
+	int ret;
+
+	conn = conn_find_handler(context != NULL ? net_context_get_iface(context) : NULL,
+				 proto, family, remote_addr, local_addr,
+				 remote_port, local_port,
+				 context != NULL ?
+					net_context_is_reuseport_set(context) :
+					false);
+	if (conn != NULL) {
+		NET_ERR("Identical connection handler %p already found.", conn);
+		return -EADDRINUSE;
+	}
+
+	conn = conn_get_unused();
+	if (conn == NULL) {
+		NET_ERR("Not enough connection contexts. "
+			"Consider increasing CONFIG_NET_MAX_CONN.");
+		return -ENOENT;
+	}
+
+	if (remote_addr && local_addr) {
+		if (remote_addr->sa_family != local_addr->sa_family) {
+			NET_ERR("Address families different");
+			goto error;
+		}
+	}
+
+	net_conn_change_callback(conn, cb, user_data);
+
+	conn->proto = proto;
+	conn->type = type;
+	conn->family = family;
+	conn->context = context;
+
+	ret = net_conn_change_local(conn, local_addr, local_port);
+	if (ret < 0) {
+		goto error;
+	}
+
+	ret = net_conn_change_remote(conn, remote_addr, remote_port);
+	if (ret < 0) {
+		goto error;
+	}
+
+	if (handle) {
+		*handle = (struct net_conn_handle *)conn;
+	}
+
+	conn->v6only = net_context_is_v6only_set(context);
+
+	conn_set_used(conn);
+
+	conn_register_debug(conn, remote_port, local_port);
+
+	return 0;
+error:
+	conn_set_unused(conn);
+	return -EINVAL;
+}
 
 int net_conn_unregister(struct net_conn_handle *handle)
 {
@@ -338,20 +460,27 @@ int net_conn_unregister(struct net_conn_handle *handle)
 		return -ENOENT;
 	}
 
-	cache_remove(conn);
+	NET_DBG("Connection handler %p removed", conn);
 
-	NET_DBG("[%zu] connection handler %p removed",
-		conn - conns, conn);
+	k_mutex_lock(&conn_lock, K_FOREVER);
+	sys_slist_find_and_remove(&conn_used, &conn->node);
+	k_mutex_unlock(&conn_lock);
 
-	(void)memset(conn, 0, sizeof(*conn));
+	conn_set_unused(conn);
 
 	return 0;
 }
 
-int net_conn_change_callback(struct net_conn_handle *handle,
-			     net_conn_cb_t cb, void *user_data)
+int net_conn_update(struct net_conn_handle *handle,
+		    net_conn_cb_t cb,
+		    void *user_data,
+		    const struct net_sockaddr *remote_addr,
+		    uint16_t remote_port,
+		    const struct net_sockaddr *local_addr,
+		    uint16_t local_port)
 {
 	struct net_conn *conn = (struct net_conn *)handle;
+	int ret;
 
 	if (conn < &conns[0] || conn > &conns[CONFIG_NET_MAX_CONN]) {
 		return -EINVAL;
@@ -361,593 +490,642 @@ int net_conn_change_callback(struct net_conn_handle *handle,
 		return -ENOENT;
 	}
 
-	NET_DBG("[%zu] connection handler %p changed callback",
-		conn - conns, conn);
+	net_conn_change_callback(conn, cb, user_data);
 
-	conn->cb = cb;
-	conn->user_data = user_data;
+	ret = net_conn_change_local(conn, local_addr, local_port);
+	if (ret < 0) {
+		return ret;
+	}
 
-	return 0;
+	ret = net_conn_change_remote(conn, remote_addr, remote_port);
+
+	return ret;
 }
 
-static inline
-void prepare_register_debug_print(char *dst, int dst_len,
-				  char *src, int src_len,
-				  const struct sockaddr *remote_addr,
-				  const struct sockaddr *local_addr)
-{
-	if (remote_addr && remote_addr->sa_family == AF_INET6) {
-		if (IS_ENABLED(CONFIG_NET_IPV6)) {
-			snprintk(dst, dst_len, "%s",
-				 log_strdup(net_sprint_ipv6_addr(
-					  &net_sin6(remote_addr)->sin6_addr)));
-		} else {
-			snprintk(dst, dst_len, "%s", "?");
-		}
-
-	} else if (remote_addr && remote_addr->sa_family == AF_INET) {
-		if (IS_ENABLED(CONFIG_NET_IPV4)) {
-			snprintk(dst, dst_len, "%s",
-				 log_strdup(net_sprint_ipv4_addr(
-					  &net_sin(remote_addr)->sin_addr)));
-		} else {
-			snprintk(dst, dst_len, "%s", "?");
-		}
-
-	} else {
-		snprintk(dst, dst_len, "%s", "-");
-	}
-
-	if (local_addr && local_addr->sa_family == AF_INET6) {
-		if (IS_ENABLED(CONFIG_NET_IPV6)) {
-			snprintk(src, src_len, "%s",
-				 log_strdup(net_sprint_ipv6_addr(
-					  &net_sin6(local_addr)->sin6_addr)));
-		} else {
-			snprintk(src, src_len, "%s", "?");
-		}
-
-	} else if (local_addr && local_addr->sa_family == AF_INET) {
-		if (IS_ENABLED(CONFIG_NET_IPV4)) {
-			snprintk(src, src_len, "%s",
-				 log_strdup(net_sprint_ipv4_addr(
-					  &net_sin(local_addr)->sin_addr)));
-		} else {
-			snprintk(src, src_len, "%s", "?");
-		}
-
-	} else {
-		snprintk(src, src_len, "%s", "-");
-	}
-}
-
-/* Check if we already have identical connection handler installed. */
-static int find_conn_handler(u16_t proto, u8_t family,
-			     const struct sockaddr *remote_addr,
-			     const struct sockaddr *local_addr,
-			     u16_t remote_port,
-			     u16_t local_port)
-{
-	int i;
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		if (!(conns[i].flags & NET_CONN_IN_USE)) {
-			continue;
-		}
-
-		if (conns[i].proto != proto) {
-			continue;
-		}
-
-		if (conns[i].family != family) {
-			continue;
-		}
-
-		if (remote_addr) {
-			if (!(conns[i].flags & NET_CONN_REMOTE_ADDR_SET)) {
-				continue;
-			}
-
-#if defined(CONFIG_NET_IPV6)
-			if (remote_addr->sa_family == AF_INET6 &&
-			    remote_addr->sa_family ==
-			    conns[i].remote_addr.sa_family) {
-				if (!net_ipv6_addr_cmp(
-					    &net_sin6(remote_addr)->sin6_addr,
-					    &net_sin6(&conns[i].remote_addr)->
-								sin6_addr)) {
-					continue;
-				}
-			} else
-#endif
-#if defined(CONFIG_NET_IPV4)
-			if (remote_addr->sa_family == AF_INET &&
-			    remote_addr->sa_family ==
-			    conns[i].remote_addr.sa_family) {
-				if (!net_ipv4_addr_cmp(
-					    &net_sin(remote_addr)->sin_addr,
-					    &net_sin(&conns[i].remote_addr)->
-								sin_addr)) {
-					continue;
-				}
-			} else
-#endif
-			{
-				continue;
-			}
-		} else {
-			if (conns[i].flags & NET_CONN_REMOTE_ADDR_SET) {
-				continue;
-			}
-		}
-
-		if (local_addr) {
-			if (!(conns[i].flags & NET_CONN_LOCAL_ADDR_SET)) {
-				continue;
-			}
-
-#if defined(CONFIG_NET_IPV6)
-			if (local_addr->sa_family == AF_INET6 &&
-			    local_addr->sa_family ==
-			    conns[i].local_addr.sa_family) {
-				if (!net_ipv6_addr_cmp(
-					    &net_sin6(local_addr)->sin6_addr,
-					    &net_sin6(&conns[i].local_addr)->
-								sin6_addr)) {
-					continue;
-				}
-			} else
-#endif
-#if defined(CONFIG_NET_IPV4)
-			if (local_addr->sa_family == AF_INET &&
-			    local_addr->sa_family ==
-			    conns[i].local_addr.sa_family) {
-				if (!net_ipv4_addr_cmp(
-					    &net_sin(local_addr)->sin_addr,
-					    &net_sin(&conns[i].local_addr)->
-								sin_addr)) {
-					continue;
-				}
-			} else
-#endif
-			{
-				continue;
-			}
-		} else {
-			if (conns[i].flags & NET_CONN_LOCAL_ADDR_SET) {
-				continue;
-			}
-		}
-
-		if (net_sin(&conns[i].remote_addr)->sin_port !=
-		    htons(remote_port)) {
-			continue;
-		}
-
-		if (net_sin(&conns[i].local_addr)->sin_port !=
-		    htons(local_port)) {
-			continue;
-		}
-
-		return i;
-	}
-
-	return -ENOENT;
-}
-
-int net_conn_register(u16_t proto, u8_t family,
-		      const struct sockaddr *remote_addr,
-		      const struct sockaddr *local_addr,
-		      u16_t remote_port,
-		      u16_t local_port,
-		      net_conn_cb_t cb,
-		      void *user_data,
-		      struct net_conn_handle **handle)
-{
-	int i;
-	u8_t rank = 0U;
-
-	i = find_conn_handler(proto, family, remote_addr, local_addr,
-			      remote_port, local_port);
-	if (i != -ENOENT) {
-		NET_ERR("Identical connection handler %p already found.",
-			&conns[i]);
-		return -EALREADY;
-	}
-
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		if (conns[i].flags & NET_CONN_IN_USE) {
-			continue;
-		}
-
-		if (remote_addr) {
-#if defined(CONFIG_NET_IPV6)
-			if (remote_addr->sa_family == AF_INET6) {
-				memcpy(&conns[i].remote_addr, remote_addr,
-				       sizeof(struct sockaddr_in6));
-
-				if (net_ipv6_is_addr_unspecified(
-					    &net_sin6(remote_addr)->
-							sin6_addr)) {
-					rank |= NET_RANK_REMOTE_UNSPEC_ADDR;
-				} else {
-					rank |= NET_RANK_REMOTE_SPEC_ADDR;
-				}
-			} else
-#endif
-
-#if defined(CONFIG_NET_IPV4)
-			if (remote_addr->sa_family == AF_INET) {
-				memcpy(&conns[i].remote_addr, remote_addr,
-				       sizeof(struct sockaddr_in));
-
-				if (!net_sin(remote_addr)->
-							sin_addr.s_addr) {
-					rank |= NET_RANK_REMOTE_UNSPEC_ADDR;
-				} else {
-					rank |= NET_RANK_REMOTE_SPEC_ADDR;
-				}
-			} else
-#endif
-			{
-				NET_ERR("Remote address family not set");
-				return -EINVAL;
-			}
-
-			conns[i].flags |= NET_CONN_REMOTE_ADDR_SET;
-		}
-
-		if (local_addr) {
-#if defined(CONFIG_NET_IPV6)
-			if (local_addr->sa_family == AF_INET6) {
-				memcpy(&conns[i].local_addr, local_addr,
-				       sizeof(struct sockaddr_in6));
-
-				if (net_ipv6_is_addr_unspecified(
-					    &net_sin6(local_addr)->
-							sin6_addr)) {
-					rank |= NET_RANK_LOCAL_UNSPEC_ADDR;
-				} else {
-					rank |= NET_RANK_LOCAL_SPEC_ADDR;
-				}
-			} else
-#endif
-
-#if defined(CONFIG_NET_IPV4)
-			if (local_addr->sa_family == AF_INET) {
-				memcpy(&conns[i].local_addr, local_addr,
-				       sizeof(struct sockaddr_in));
-
-				if (!net_sin(local_addr)->sin_addr.s_addr) {
-					rank |= NET_RANK_LOCAL_UNSPEC_ADDR;
-				} else {
-					rank |= NET_RANK_LOCAL_SPEC_ADDR;
-				}
-			} else
-#endif
-			{
-				NET_ERR("Local address family not set");
-				return -EINVAL;
-			}
-
-			conns[i].flags |= NET_CONN_LOCAL_ADDR_SET;
-		}
-
-		if (remote_addr && local_addr) {
-			if (remote_addr->sa_family != local_addr->sa_family) {
-				NET_ERR("Address families different");
-				return -EINVAL;
-			}
-		}
-
-		if (remote_port) {
-			rank |= NET_RANK_REMOTE_PORT;
-			net_sin(&conns[i].remote_addr)->sin_port =
-				htons(remote_port);
-		}
-
-		if (local_port) {
-			rank |= NET_RANK_LOCAL_PORT;
-			net_sin(&conns[i].local_addr)->sin_port =
-				htons(local_port);
-		}
-
-		conns[i].flags |= NET_CONN_IN_USE;
-		conns[i].cb = cb;
-		conns[i].user_data = user_data;
-		conns[i].rank = rank;
-		conns[i].proto = proto;
-		conns[i].family = family;
-
-		/* Cache needs to be cleared if new entries are added. */
-		cache_clear();
-
-		if (CONFIG_NET_CONN_LOG_LEVEL >= LOG_LEVEL_DBG) {
-			char dst[NET_IPV6_ADDR_LEN];
-			char src[NET_IPV6_ADDR_LEN];
-
-			prepare_register_debug_print(dst, sizeof(dst),
-						     src, sizeof(src),
-						     remote_addr,
-						     local_addr);
-
-			NET_DBG("[%d/%d/%u/%u/0x%02x] remote %p/%s/%u ", i,
-				local_addr ? local_addr->sa_family : AF_UNSPEC,
-				proto, family, rank, remote_addr,
-				log_strdup(dst), remote_port);
-			NET_DBG("  local %p/%s/%u cb %p ud %p",
-				local_addr, log_strdup(src), local_port,
-				cb, user_data);
-		}
-
-		if (handle) {
-			*handle = (struct net_conn_handle *)&conns[i];
-		}
-
-		return 0;
-	}
-
-	return -ENOENT;
-}
-
-static bool check_addr(struct net_pkt *pkt,
-		       union net_ip_header *ip_hdr,
-		       struct sockaddr *addr,
-		       bool is_remote)
+static bool conn_addr_cmp(struct net_pkt *pkt,
+			  union net_ip_header *ip_hdr,
+			  struct net_sockaddr *addr,
+			  bool is_remote)
 {
 	if (addr->sa_family != net_pkt_family(pkt)) {
 		return false;
 	}
 
-#if defined(CONFIG_NET_IPV6)
-	if (net_pkt_family(pkt) == AF_INET6 && addr->sa_family == AF_INET6) {
-		struct in6_addr *addr6;
+	if (IS_ENABLED(CONFIG_NET_IPV6) &&
+	    net_pkt_family(pkt) == NET_AF_INET6 &&
+	    addr->sa_family == NET_AF_INET6) {
+		uint8_t *addr6;
 
 		if (is_remote) {
-			addr6 = &ip_hdr->ipv6->src;
+			addr6 = ip_hdr->ipv6->src;
 		} else {
-			addr6 = &ip_hdr->ipv6->dst;
+			addr6 = ip_hdr->ipv6->dst;
 		}
 
 		if (!net_ipv6_is_addr_unspecified(
 			    &net_sin6(addr)->sin6_addr)) {
-			if (!net_ipv6_addr_cmp(&net_sin6(addr)->sin6_addr,
-					       addr6)) {
+			if (!net_ipv6_addr_cmp_raw((uint8_t *)&net_sin6(addr)->sin6_addr,
+						   addr6)) {
 				return false;
 			}
 		}
 
 		return true;
-	}
-#endif /* CONFIG_NET_IPV6 */
-
-#if defined(CONFIG_NET_IPV4)
-	if (net_pkt_family(pkt) == AF_INET && addr->sa_family == AF_INET) {
-		struct in_addr *addr4;
+	} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
+		   net_pkt_family(pkt) == NET_AF_INET &&
+		   addr->sa_family == NET_AF_INET) {
+		uint8_t *addr4;
 
 		if (is_remote) {
-			addr4 = &ip_hdr->ipv4->src;
+			addr4 = ip_hdr->ipv4->src;
 		} else {
-			addr4 = &ip_hdr->ipv4->dst;
+			addr4 = ip_hdr->ipv4->dst;
 		}
 
 		if (net_sin(addr)->sin_addr.s_addr) {
-			if (!net_ipv4_addr_cmp(&net_sin(addr)->sin_addr,
-					       addr4)) {
+			if (!net_ipv4_addr_cmp_raw((uint8_t *)&net_sin(addr)->sin_addr,
+						   addr4)) {
 				return false;
 			}
 		}
 	}
-#endif /* CONFIG_NET_IPV4 */
 
 	return true;
 }
 
-static inline void send_icmp_error(struct net_pkt *pkt)
+static inline void conn_send_icmp_error(struct net_pkt *pkt)
 {
-	if (net_pkt_family(pkt) == AF_INET6) {
-#if defined(CONFIG_NET_IPV6)
+	if (IS_ENABLED(CONFIG_NET_DISABLE_ICMP_DESTINATION_UNREACHABLE)) {
+		return;
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV6) && net_pkt_family(pkt) == NET_AF_INET6) {
 		net_icmpv6_send_error(pkt, NET_ICMPV6_DST_UNREACH,
 				      NET_ICMPV6_DST_UNREACH_NO_PORT, 0);
-#endif /* CONFIG_NET_IPV6 */
 
-	} else {
-
-#if defined(CONFIG_NET_IPV4)
+	} else if (IS_ENABLED(CONFIG_NET_IPV4)) {
 		net_icmpv4_send_error(pkt, NET_ICMPV4_DST_UNREACH,
 				      NET_ICMPV4_DST_UNREACH_NO_PORT);
-#endif /* CONFIG_NET_IPV4 */
 	}
 }
 
-static bool is_valid_packet(struct net_pkt *pkt,
-			    union net_ip_header *ip_hdr,
-			    u16_t src_port,
-			    u16_t dst_port)
+static bool conn_are_endpoints_valid(struct net_pkt *pkt, uint8_t family,
+				     union net_ip_header *ip_hdr,
+				     uint16_t src_port, uint16_t dst_port)
 {
-	bool my_src_addr = false;
+	bool is_my_src_addr;
+	bool is_same_src_and_dst_addr;
 
-	/* For AF_PACKET family, we are not not parsing headers. */
-	if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET) &&
-	    net_pkt_family(pkt) == AF_PACKET) {
+	if (IS_ENABLED(CONFIG_NET_IPV4) && family == NET_AF_INET) {
+		is_my_src_addr = net_ipv4_is_my_addr_raw(ip_hdr->ipv4->src);
+		is_same_src_and_dst_addr = net_ipv4_addr_cmp_raw(
+			ip_hdr->ipv4->src, ip_hdr->ipv4->dst);
+	} else if (IS_ENABLED(CONFIG_NET_IPV6) && family == NET_AF_INET6) {
+		is_my_src_addr = net_ipv6_is_my_addr_raw(ip_hdr->ipv6->src);
+		is_same_src_and_dst_addr = net_ipv6_addr_cmp_raw(
+			ip_hdr->ipv6->src, ip_hdr->ipv6->dst);
+	} else {
 		return true;
 	}
 
-	if (IS_ENABLED(CONFIG_NET_SOCKETS_CAN) &&
-	    net_pkt_family(pkt) == AF_CAN) {
+	bool is_same_src_and_dst_port = src_port == dst_port;
+	bool are_invalid_endpoints =
+		(is_same_src_and_dst_addr || is_my_src_addr) && is_same_src_and_dst_port;
+
+	return !are_invalid_endpoints;
+}
+
+/* Is the candidate connection matching the packet's interface? */
+static bool is_iface_matching(struct net_conn *conn, struct net_pkt *pkt)
+{
+	if (conn->context == NULL) {
 		return true;
 	}
 
-	if (IS_ENABLED(CONFIG_NET_IPV4) && net_pkt_family(pkt) == AF_INET) {
-		if (net_ipv4_addr_cmp(&ip_hdr->ipv4->src,
-				      &ip_hdr->ipv4->dst) ||
-		    net_ipv4_is_my_addr(&ip_hdr->ipv4->src)) {
-			my_src_addr = true;
-		}
-	} else if (IS_ENABLED(CONFIG_NET_IPV6) &&
-		   net_pkt_family(pkt) == AF_INET6) {
-		if (net_ipv6_addr_cmp(&ip_hdr->ipv6->src,
-				      &ip_hdr->ipv6->dst) ||
-		    net_ipv6_is_my_addr(&ip_hdr->ipv6->src)) {
-			my_src_addr = true;
-		}
+	if (!net_context_is_bound_to_iface(conn->context)) {
+		return true;
 	}
 
-	return !(my_src_addr && (src_port == dst_port));
+	return (net_pkt_iface(pkt) == net_context_get_iface(conn->context));
+}
+
+#if defined(CONFIG_NET_SOCKETS_PACKET) || defined(CONFIG_NET_SOCKETS_INET_RAW)
+/* Called with the connection lock released: the socket layer takes its own
+ * locks in the callback, and a concurrent close() holds those while waiting
+ * for the connection lock.
+ */
+static void conn_raw_socket_deliver(struct net_pkt *pkt, struct net_conn *conn,
+				    net_conn_cb_t cb, void *user_data, bool is_ip)
+{
+	struct net_pkt *raw_pkt;
+	struct net_pkt_cursor cur;
+
+	net_pkt_cursor_backup(pkt, &cur);
+	net_pkt_cursor_init(pkt);
+
+	NET_DBG("[%p] raw%s match found cb %p ud %p", conn, is_ip ? " IP" : "",
+		cb, user_data);
+
+	raw_pkt = net_pkt_clone(pkt, K_MSEC(CONFIG_NET_CONN_PACKET_CLONE_TIMEOUT));
+	if (raw_pkt == NULL) {
+		if (!is_ip) {
+			net_stats_update_raw_drop(net_pkt_iface(pkt));
+		}
+		NET_WARN("pkt cloning failed, pkt %p not delivered", pkt);
+		goto out;
+	}
+
+	if (cb(conn, raw_pkt, NULL, NULL, user_data) == NET_DROP) {
+		if (!is_ip) {
+			net_stats_update_raw_drop(net_pkt_iface(pkt));
+		}
+		net_pkt_unref(raw_pkt);
+	} else if (!is_ip) {
+		net_stats_update_raw_recv(net_pkt_iface(pkt),
+					 net_pkt_get_len(raw_pkt));
+	}
+
+out:
+	net_pkt_cursor_restore(pkt, &cur);
+}
+#endif /* defined(CONFIG_NET_SOCKETS_PACKET) || defined(CONFIG_NET_SOCKETS_INET_RAW) */
+
+#if defined(CONFIG_NET_SOCKETS_PACKET)
+void net_conn_packet_input(struct net_pkt *pkt, uint16_t proto, enum net_sock_type type)
+{
+	struct net_sockaddr_ll *local;
+
+	/* Only accept input with NET_AF_PACKET family. */
+	if (net_pkt_family(pkt) != NET_AF_PACKET) {
+		return;
+	}
+
+	NET_DBG("Check proto 0x%04x listener for pkt %p family %d",
+		proto, pkt, net_pkt_family(pkt));
+
+	k_mutex_lock(&conn_lock, K_FOREVER);
+
+	/* Walk the array, not the used list: the lock is released around each
+	 * delivery and (un)registration in the meantime must not break the walk.
+	 */
+	ARRAY_FOR_EACH_PTR(conns, conn) {
+		net_conn_cb_t cb;
+		void *user_data;
+
+		if ((conn->flags & NET_CONN_IN_USE) == 0U) {
+			continue;
+		}
+
+		if (!is_iface_matching(conn, pkt)) {
+			continue; /* wrong interface */
+		}
+
+		/* If there are other listening connections than
+		 * NET_AF_PACKET, the packet shall be also passed back to
+		 * net_conn_input() in upper layer processing in order to
+		 * re-check if there is any listening socket interested
+		 * in this packet.
+		 */
+		if (conn->family != NET_AF_PACKET) {
+			continue; /* wrong family */
+		}
+
+		if (conn->type != type) {
+			continue;
+		}
+
+		if (conn->proto == 0) {
+			continue; /* Local proto 0 doesn't forward any packets */
+		}
+
+		/* Allow proto mismatch if socket was created with ETH_P_ALL, or it's raw
+		 * packet socket input.
+		 */
+		if (conn->proto != proto && conn->proto != ETH_P_ALL && type != NET_SOCK_RAW) {
+			continue; /* wrong protocol */
+		}
+
+		/* Apply protocol-specific matching criteria... */
+
+		/* Unbound sockets should collect packets from all interfaces. */
+		if ((conn->flags & NET_CONN_LOCAL_ADDR_SET) != 0U) {
+			local = (struct net_sockaddr_ll *)&conn->local_addr;
+			if (local->sll_ifindex != 0 &&
+			    local->sll_ifindex != net_if_get_by_iface(net_pkt_iface(pkt))) {
+				continue;
+			}
+		}
+
+		cb = conn->cb;
+		user_data = conn->user_data;
+
+		k_mutex_unlock(&conn_lock);
+		conn_raw_socket_deliver(pkt, conn, cb, user_data, false);
+		k_mutex_lock(&conn_lock, K_FOREVER);
+	}
+
+	k_mutex_unlock(&conn_lock);
+
+}
+#else
+void net_conn_packet_input(struct net_pkt *pkt, uint16_t proto, enum net_sock_type type)
+{
+	ARG_UNUSED(pkt);
+	ARG_UNUSED(proto);
+	ARG_UNUSED(type);
+}
+#endif /* defined(CONFIG_NET_SOCKETS_PACKET) */
+
+#if defined(CONFIG_NET_SOCKETS_INET_RAW)
+enum net_verdict net_conn_raw_ip_input(struct net_pkt *pkt,
+				       union net_ip_header *ip_hdr,
+				       uint8_t proto)
+{
+	uint8_t pkt_family = net_pkt_family(pkt);
+
+	if (pkt_family != NET_AF_INET && pkt_family != NET_AF_INET6) {
+		return NET_CONTINUE;
+	}
+
+	NET_DBG("Check %s listener for pkt %p family %d",
+		net_proto2str(net_pkt_family(pkt), proto), pkt,
+		net_pkt_family(pkt));
+
+	k_mutex_lock(&conn_lock, K_FOREVER);
+
+	/* Walk the array, not the used list: the lock is released around each
+	 * delivery and (un)registration in the meantime must not break the walk.
+	 */
+	ARRAY_FOR_EACH_PTR(conns, conn) {
+		net_conn_cb_t cb;
+		void *user_data;
+
+		if ((conn->flags & NET_CONN_IN_USE) == 0U) {
+			continue;
+		}
+
+		if (!is_iface_matching(conn, pkt)) {
+			continue; /* wrong interface */
+		}
+
+		if (conn->family != pkt_family) {
+			continue; /* wrong family */
+		}
+
+		if (conn->type != NET_SOCK_RAW) {
+			continue; /* wrong type */
+		}
+
+		if (conn->proto != proto && conn->proto != NET_IPPROTO_IP) {
+			continue; /* wrong protocol */
+		}
+
+		/* Apply protocol-specific matching criteria... */
+
+		if (((conn->flags & NET_CONN_LOCAL_ADDR_SET) != 0U) &&
+		    !conn_addr_cmp(pkt, ip_hdr, net_sad(&conn->local_addr), false)) {
+			continue; /* wrong local address */
+		}
+
+		cb = conn->cb;
+		user_data = conn->user_data;
+
+		k_mutex_unlock(&conn_lock);
+		conn_raw_socket_deliver(pkt, conn, cb, user_data, true);
+		k_mutex_lock(&conn_lock, K_FOREVER);
+	}
+
+	k_mutex_unlock(&conn_lock);
+
+	/* Raw IP packets are passed further in the stack regardless. */
+	return NET_CONTINUE;
+}
+#else
+enum net_verdict net_conn_raw_ip_input(struct net_pkt *pkt,
+				       union net_ip_header *ip_hdr,
+				       uint8_t proto)
+{
+	ARG_UNUSED(pkt);
+	ARG_UNUSED(ip_hdr);
+	ARG_UNUSED(proto);
+
+	return NET_CONTINUE;
+}
+#endif /* defined(CONFIG_NET_SOCKETS_INET_RAW) */
+
+#if defined(CONFIG_NET_SOCKETS_CAN)
+enum net_verdict net_conn_can_input(struct net_pkt *pkt, uint8_t proto)
+{
+	struct net_conn *best_match = NULL;
+	struct net_conn *conn;
+	net_conn_cb_t cb = NULL;
+	void *user_data = NULL;
+
+	/* Only accept input with NET_AF_CAN family and NET_CAN_RAW protocol. */
+	if (net_pkt_family(pkt) != NET_AF_CAN || proto != NET_CAN_RAW) {
+		return NET_DROP;
+	}
+
+	NET_DBG("Check %s listener for pkt %p family %d",
+		net_proto2str(net_pkt_family(pkt), proto), pkt,
+		net_pkt_family(pkt));
+
+	k_mutex_lock(&conn_lock, K_FOREVER);
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&conn_used, conn, node) {
+		if (!is_iface_matching(conn, pkt)) {
+			continue; /* wrong interface */
+		}
+
+		if (conn->family != NET_AF_CAN) {
+			continue; /* wrong family */
+		}
+
+		if (conn->proto != NET_CAN_RAW) {
+			continue; /* wrong protocol */
+		}
+
+		best_match = conn;
+	}
+
+	if (best_match != NULL) {
+		cb = best_match->cb;
+		user_data = best_match->user_data;
+	}
+
+	k_mutex_unlock(&conn_lock);
+
+	if (cb != NULL) {
+		NET_DBG("[%p] match found cb %p ud %p rank 0x%02x", best_match, cb,
+			user_data, NET_CONN_RANK(best_match->flags));
+
+		if (cb(best_match, pkt, NULL, NULL, user_data) == NET_DROP) {
+			goto drop;
+		}
+
+		net_stats_update_per_proto_recv(net_pkt_iface(pkt), proto);
+
+		return NET_OK;
+	}
+
+	NET_DBG("No match found.");
+
+drop:
+	net_stats_update_per_proto_drop(net_pkt_iface(pkt), proto);
+
+	return NET_DROP;
+}
+#else
+enum net_verdict net_conn_can_input(struct net_pkt *pkt, uint8_t proto)
+{
+	ARG_UNUSED(pkt);
+	ARG_UNUSED(proto);
+
+	return NET_DROP;
+}
+#endif /* defined(CONFIG_NET_SOCKETS_CAN) */
+
+/* Check whether a TCP or UDP connection matches the packet's protocol,
+ * interface, family, ports and addresses.
+ */
+static bool conn_input_match(struct net_conn *conn, struct net_pkt *pkt,
+			     union net_ip_header *ip_hdr, uint8_t proto,
+			     uint16_t src_port, uint16_t dst_port)
+{
+	uint8_t pkt_family = net_pkt_family(pkt);
+	struct net_sockaddr *conn_local = net_sad(&conn->local_addr);
+	struct net_sockaddr *conn_remote = net_sad(&conn->remote_addr);
+
+	/* Is the candidate connection matching the packet's protocol within the family? */
+	if (conn->proto != proto) {
+		return false; /* wrong protocol */
+	}
+
+	/* Is the candidate connection matching the packet's interface? */
+	if (!is_iface_matching(conn, pkt)) {
+		return false; /* wrong interface */
+	}
+
+	/* Is the candidate connection matching the packet's protocol family? */
+	if (conn->family != NET_AF_UNSPEC && conn->family != pkt_family) {
+		if (IS_ENABLED(CONFIG_NET_IPV4_MAPPING_TO_IPV6)) {
+			if (!(conn->family == NET_AF_INET6 && pkt_family == NET_AF_INET &&
+			      !conn->v6only && conn->type != NET_SOCK_RAW)) {
+				return false;
+			}
+		} else {
+			return false; /* wrong protocol family */
+		}
+
+		/* We might have a match for v4-to-v6 mapping, check more */
+	}
+
+	/* Apply protocol-specific matching criteria... */
+	uint8_t conn_family = conn->family;
+
+	if (!((IS_ENABLED(CONFIG_NET_UDP) || IS_ENABLED(CONFIG_NET_TCP)) &&
+	      (conn_family == NET_AF_INET || conn_family == NET_AF_INET6 ||
+	       conn_family == NET_AF_UNSPEC))) {
+		return false;
+	}
+
+	/* Is the candidate connection matching the packet's TCP/UDP
+	 * address and port?
+	 */
+	if ((conn->flags & NET_CONN_REMOTE_PORT_SPEC) != 0 &&
+	    net_sin(conn_remote)->sin_port != src_port) {
+		return false; /* wrong remote port */
+	}
+
+	if ((conn->flags & NET_CONN_LOCAL_PORT_SPEC) != 0 &&
+	    net_sin(conn_local)->sin_port != dst_port) {
+		return false; /* wrong local port */
+	}
+
+	if ((conn->flags & NET_CONN_REMOTE_ADDR_SET) != 0 &&
+	    !conn_addr_cmp(pkt, ip_hdr, conn_remote, true)) {
+		return false; /* wrong remote address */
+	}
+
+	if ((conn->flags & NET_CONN_LOCAL_ADDR_SET) != 0 &&
+	    !conn_addr_cmp(pkt, ip_hdr, conn_local, false)) {
+
+		/* Check if we could do a v4-mapping-to-v6 and the IPv6 socket
+		 * has no IPV6_V6ONLY option set and if the local IPV6 address
+		 * is unspecified, then we could accept a connection from IPv4
+		 * address by mapping it to IPv6 address.
+		 */
+		if (IS_ENABLED(CONFIG_NET_IPV4_MAPPING_TO_IPV6)) {
+			if (!(conn->family == NET_AF_INET6 &&
+			      pkt_family == NET_AF_INET &&
+			      !conn->v6only &&
+			      net_ipv6_is_addr_unspecified(
+				      &net_sin6(conn_local)->sin6_addr))) {
+				return false; /* wrong local address */
+			}
+		} else {
+			return false; /* wrong local address */
+		}
+
+		/* We might have a match for v4-to-v6 mapping */
+	}
+
+	return true;
 }
 
 enum net_verdict net_conn_input(struct net_pkt *pkt,
 				union net_ip_header *ip_hdr,
-				u8_t proto,
+				uint8_t proto,
 				union net_proto_header *proto_hdr)
 {
 	struct net_if *pkt_iface = net_pkt_iface(pkt);
-	int i, best_match = -1;
-	s16_t best_rank = -1;
-	u16_t src_port;
-	u16_t dst_port;
-#if defined(CONFIG_NET_CONN_CACHE)
-	enum net_verdict verdict;
-	u32_t cache_value = 0U;
-	s32_t pos;
-#endif
+	uint8_t pkt_family = net_pkt_family(pkt);
+	uint16_t src_port = 0U, dst_port = 0U;
 
-	if (IS_ENABLED(CONFIG_NET_UDP) && proto == IPPROTO_UDP) {
-		src_port = proto_hdr->udp->src_port;
-		dst_port = proto_hdr->udp->dst_port;
-	} else if (IS_ENABLED(CONFIG_NET_TCP) && proto == IPPROTO_TCP) {
-		src_port = proto_hdr->tcp->src_port;
-		dst_port = proto_hdr->tcp->dst_port;
-	} else if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET)) {
-		if (net_pkt_family(pkt) != AF_PACKET || proto != ETH_P_ALL) {
+	if (!net_pkt_filter_local_in_recv_ok(pkt)) {
+		/* drop the packet */
+		net_stats_update_filter_rx_local_drop(net_pkt_iface(pkt));
+		return NET_DROP;
+	}
+
+	if (pkt_family == NET_AF_INET || pkt_family == NET_AF_INET6) {
+		if (IS_ENABLED(CONFIG_NET_UDP) && proto == NET_IPPROTO_UDP) {
+			src_port = proto_hdr->udp->src_port;
+			dst_port = proto_hdr->udp->dst_port;
+		} else if (IS_ENABLED(CONFIG_NET_TCP) && proto == NET_IPPROTO_TCP) {
+			if (proto_hdr->tcp == NULL) {
+				return NET_DROP;
+			}
+			src_port = proto_hdr->tcp->src_port;
+			dst_port = proto_hdr->tcp->dst_port;
+		}
+		if (!conn_are_endpoints_valid(pkt, pkt_family, ip_hdr,
+					      src_port, dst_port)) {
+			NET_DBG("Dropping invalid src/dst end-points packet");
 			return NET_DROP;
 		}
-
-		src_port = dst_port = 0U;
-	} else if (IS_ENABLED(CONFIG_NET_SOCKETS_CAN) &&
-		   net_pkt_family(pkt) == AF_CAN) {
-		if (proto != CAN_RAW) {
-			return NET_DROP;
-		}
-
-		src_port = dst_port = 0U;
 	} else {
 		NET_DBG("No suitable protocol handler configured");
 		return NET_DROP;
 	}
 
-	if (!is_valid_packet(pkt, ip_hdr, src_port, dst_port)) {
-		NET_DBG("Dropping invalid packet");
-		return NET_DROP;
-	}
-
-	/* TODO: Make core part of networing subsystem less dependent on
-	 * UDP, TCP, IPv4 or IPv6. So that we can add new features with
-	 * less cross-module changes.
-	 */
-#if defined(CONFIG_NET_CONN_CACHE) && \
-	(defined(CONFIG_NET_UDP) || defined(CONFIG_NET_TCP))
-	verdict = cache_check(pkt, ip_hdr, proto_hdr, proto, src_port, dst_port,
-			      &cache_value, &pos);
-	if (verdict != NET_CONTINUE) {
-		return verdict;
-	}
-#endif
-
 	NET_DBG("Check %s listener for pkt %p src port %u dst port %u"
 		" family %d", net_proto2str(net_pkt_family(pkt), proto), pkt,
-		ntohs(src_port), ntohs(dst_port), net_pkt_family(pkt));
+		net_ntohs(src_port), net_ntohs(dst_port), net_pkt_family(pkt));
 
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		if (!(conns[i].flags & NET_CONN_IN_USE)) {
-			continue;
+	struct net_conn *best_match = NULL;
+	int16_t best_rank = -1;
+	bool is_mcast_pkt = false;
+	bool mcast_pkt_delivered = false;
+	bool is_bcast_pkt = false;
+	net_conn_cb_t cb = NULL;
+	void *user_data = NULL;
+
+	/* If we receive a packet with multicast destination address, we might
+	 * need to deliver the packet to multiple recipients.
+	 */
+	if (IS_ENABLED(CONFIG_NET_IPV4) && pkt_family == NET_AF_INET) {
+		if (net_ipv4_is_addr_mcast_raw(ip_hdr->ipv4->dst)) {
+			is_mcast_pkt = true;
+		} else if (net_if_ipv4_is_addr_bcast_raw(pkt_iface,
+							 ip_hdr->ipv4->dst)) {
+			is_bcast_pkt = true;
 		}
+	} else if (IS_ENABLED(CONFIG_NET_IPV6) && pkt_family == NET_AF_INET6) {
+		is_mcast_pkt = net_ipv6_is_addr_mcast_raw(ip_hdr->ipv6->dst);
+	}
 
-		if (conns[i].proto != proto) {
-			continue;
-		}
+	k_mutex_lock(&conn_lock, K_FOREVER);
 
-		if (conns[i].family != AF_UNSPEC &&
-		    conns[i].family != net_pkt_family(pkt)) {
-			continue;
-		}
+	if (is_mcast_pkt) {
+		/* Deliver a multicast packet to every matching connection, each
+		 * one getting its own clone. Walk the array, not the used list:
+		 * the lock is released around each delivery, as the callback
+		 * takes socket locks that a concurrent close() holds while
+		 * waiting for the connection lock.
+		 */
+		ARRAY_FOR_EACH_PTR(conns, conn) {
+			net_conn_cb_t mcast_cb;
+			void *mcast_user_data;
+			struct net_pkt *mcast_pkt;
 
-		if (IS_ENABLED(CONFIG_NET_UDP) ||
-		    IS_ENABLED(CONFIG_NET_TCP)) {
-			if (net_sin(&conns[i].remote_addr)->sin_port) {
-				if (net_sin(&conns[i].remote_addr)->sin_port !=
-				    src_port) {
-					continue;
-				}
-			}
-
-			if (net_sin(&conns[i].local_addr)->sin_port) {
-				if (net_sin(&conns[i].local_addr)->sin_port !=
-				    dst_port) {
-					continue;
-				}
-			}
-
-			if (conns[i].flags & NET_CONN_REMOTE_ADDR_SET) {
-				if (!check_addr(pkt, ip_hdr,
-						&conns[i].remote_addr,
-						true)) {
-					continue;
-				}
-			}
-
-			if (conns[i].flags & NET_CONN_LOCAL_ADDR_SET) {
-				if (!check_addr(pkt, ip_hdr,
-						&conns[i].local_addr,
-						false)) {
-					continue;
-				}
-			}
-
-			/* If we have an existing best_match, and that one
-			 * specifies a remote port, then we've matched to a
-			 * LISTENING connection that should not override.
-			 */
-			if (best_match >= 0 &&
-			    net_sin(&conns[best_match].remote_addr)->sin_port) {
+			if ((conn->flags & NET_CONN_IN_USE) == 0U ||
+			    !conn_input_match(conn, pkt, ip_hdr, proto, src_port, dst_port)) {
 				continue;
 			}
 
-			if (best_rank < conns[i].rank) {
-				best_rank = conns[i].rank;
-				best_match = i;
+			mcast_cb = conn->cb;
+			mcast_user_data = conn->user_data;
+
+			k_mutex_unlock(&conn_lock);
+
+			NET_DBG("[%p] mcast match found cb %p ud %p", conn, mcast_cb,
+				mcast_user_data);
+
+			mcast_pkt = net_pkt_clone(
+				pkt, K_MSEC(CONFIG_NET_CONN_PACKET_CLONE_TIMEOUT));
+			if (mcast_pkt == NULL) {
+				goto drop;
 			}
-		} else if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET)) {
-			best_rank = 0;
-			best_match = i;
-		} else if (IS_ENABLED(CONFIG_NET_SOCKETS_CAN)) {
-			best_rank = 0;
-			best_match = i;
+
+			/* The clone does not carry the UDP options surplus length,
+			 * as it shares storage with a TCP field, so copy it here.
+			 */
+			if (IS_ENABLED(CONFIG_NET_UDP_OPTIONS) && proto == NET_IPPROTO_UDP) {
+				net_pkt_set_udp_opt_surplus_len(mcast_pkt,
+								net_pkt_udp_opt_surplus_len(pkt));
+			}
+
+			if (mcast_cb(conn, mcast_pkt, ip_hdr, proto_hdr, mcast_user_data) ==
+			    NET_DROP) {
+				net_stats_update_per_proto_drop(pkt_iface, proto);
+				net_pkt_unref(mcast_pkt);
+			} else {
+				net_stats_update_per_proto_recv(pkt_iface, proto);
+			}
+
+			mcast_pkt_delivered = true;
+
+			k_mutex_lock(&conn_lock, K_FOREVER);
+		}
+	} else {
+		struct net_conn *conn;
+
+		SYS_SLIST_FOR_EACH_CONTAINER(&conn_used, conn, node) {
+			if (!conn_input_match(conn, pkt, ip_hdr, proto, src_port, dst_port)) {
+				continue;
+			}
+
+			/* Found a match, but maybe not yet the best */
+			if (best_rank < NET_CONN_RANK(conn->flags)) {
+				best_rank = NET_CONN_RANK(conn->flags);
+				best_match = conn;
+			}
+		}
+
+		if (best_match != NULL) {
+			cb = best_match->cb;
+			user_data = best_match->user_data;
 		}
 	}
 
-	if (best_match >= 0) {
-#if defined(CONFIG_NET_CONN_CACHE)
-		NET_DBG("[%d] match found cb %p ud %p rank 0x%02x cache 0x%x",
-			best_match,
-			conns[best_match].cb,
-			conns[best_match].user_data,
-			conns[best_match].rank,
-			pos < 0 ? 0 : conn_cache[pos].value);
+	k_mutex_unlock(&conn_lock);
 
-		if (pos >= 0) {
-			conn_cache[pos].idx = best_match;
-		}
-#else
-		NET_DBG("[%d] match found cb %p ud %p rank 0x%02x",
-			best_match,
-			conns[best_match].cb,
-			conns[best_match].user_data,
-			conns[best_match].rank);
-#endif /* CONFIG_NET_CONN_CACHE */
+	if (is_mcast_pkt && mcast_pkt_delivered) {
+		/* As one or more multicast packets
+		 * have already been delivered in the loop above,
+		 * we shall not call the callback again here.
+		 */
+		net_pkt_unref(pkt);
+		return NET_OK;
+	}
 
-		if (conns[best_match].cb(&conns[best_match], pkt, ip_hdr,
-			proto_hdr, conns[best_match].user_data) == NET_DROP) {
+	if (cb != NULL) {
+		NET_DBG("[%p] match found cb %p ud %p rank 0x%02x", best_match, cb,
+			user_data, NET_CONN_RANK(best_match->flags));
+
+		if (cb(best_match, pkt, ip_hdr, proto_hdr, user_data)
+				== NET_DROP) {
 			goto drop;
 		}
 
@@ -958,27 +1136,14 @@ enum net_verdict net_conn_input(struct net_pkt *pkt,
 
 	NET_DBG("No match found.");
 
-	cache_add_neg(cache_value);
-
-	/* If the destination address is multicast address,
-	 * we will not send an ICMP error as that makes no sense.
-	 */
-	if (IS_ENABLED(CONFIG_NET_IPV6) &&
-	    net_pkt_family(pkt) == AF_INET6 &&
-	    net_ipv6_is_addr_mcast(&ip_hdr->ipv6->dst)) {
-		;
-	} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
-		   net_pkt_family(pkt) == AF_INET &&
-		   net_ipv4_is_addr_mcast(&ip_hdr->ipv4->dst)) {
-		;
-	} else if (IS_ENABLED(CONFIG_NET_SOCKETS_PACKET) &&
-		    net_pkt_family(pkt) == AF_PACKET) {
-		;
-	} else {
-		send_icmp_error(pkt);
-
-		if (IS_ENABLED(CONFIG_NET_TCP) && proto == IPPROTO_TCP) {
-			net_stats_update_tcp_seg_connrst(net_pkt_iface(pkt));
+	if ((pkt_family == NET_AF_INET || pkt_family == NET_AF_INET6) &&
+	    !(is_mcast_pkt || is_bcast_pkt)) {
+		if (IS_ENABLED(CONFIG_NET_TCP) && proto == NET_IPPROTO_TCP &&
+		    IS_ENABLED(CONFIG_NET_TCP_REJECT_CONN_WITH_RST)) {
+			net_tcp_reply_rst(pkt);
+			net_stats_update_tcp_seg_connrst(pkt_iface);
+		} else {
+			conn_send_icmp_error(pkt);
 		}
 	}
 
@@ -990,26 +1155,25 @@ drop:
 
 void net_conn_foreach(net_conn_foreach_cb_t cb, void *user_data)
 {
-	int i;
+	struct net_conn *conn;
 
-	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-		if (!(conns[i].flags & NET_CONN_IN_USE)) {
-			continue;
-		}
+	k_mutex_lock(&conn_lock, K_FOREVER);
 
-		cb(&conns[i], user_data);
+	SYS_SLIST_FOR_EACH_CONTAINER(&conn_used, conn, node) {
+		cb(conn, user_data);
 	}
+
+	k_mutex_unlock(&conn_lock);
 }
 
 void net_conn_init(void)
 {
-#if defined(CONFIG_NET_CONN_CACHE)
-	do {
-		int i;
+	int i;
 
-		for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
-			conn_cache[i].idx = -1;
-		}
-	} while (0);
-#endif /* CONFIG_NET_CONN_CACHE */
+	sys_slist_init(&conn_unused);
+	sys_slist_init(&conn_used);
+
+	for (i = 0; i < CONFIG_NET_MAX_CONN; i++) {
+		sys_slist_prepend(&conn_unused, &conns[i].node);
+	}
 }

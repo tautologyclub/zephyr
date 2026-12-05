@@ -14,25 +14,23 @@
 #define LOG_MODULE_NAME slip
 #define LOG_LEVEL CONFIG_SLIP_LOG_LEVEL
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 
 #include <stdio.h>
 
-#include <kernel.h>
+#include <zephyr/kernel.h>
 
-#include <stdbool.h>
 #include <errno.h>
 #include <stddef.h>
-#include <misc/util.h>
-#include <net/ethernet.h>
-#include <net/buf.h>
-#include <net/net_pkt.h>
-#include <net/net_if.h>
-#include <net/net_core.h>
-#include <console/uart_pipe.h>
-#include <net/ethernet.h>
-#include <net/lldp.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/net/ethernet.h>
+#include <zephyr/net/net_core.h>
+#include <zephyr/net/dummy.h>
+#include <zephyr/drivers/uart_pipe.h>
+#include <zephyr/random/random.h>
+
+#include "slip.h"
 
 #define SLIP_END     0300
 #define SLIP_ESC     0333
@@ -45,32 +43,15 @@ enum slip_state {
 	STATE_ESC,
 };
 
-struct slip_context {
-	bool init_done;
-	bool first;		/* SLIP received it's byte or not after
-				 * driver initialization or SLIP_END byte.
-				 */
-	u8_t buf[1];		/* SLIP data is read into this buf */
-	struct net_pkt *rx;	/* and then placed into this net_pkt */
-	struct net_buf *last;	/* Pointer to last buffer in the list */
-	u8_t *ptr;		/* Where in net_pkt to add data */
-	struct net_if *iface;
-	u8_t state;
-
-	u8_t mac_addr[6];
-	struct net_linkaddr ll_addr;
-
-#if defined(CONFIG_SLIP_STATISTICS)
-#define SLIP_STATS(statement)
+#if defined(CONFIG_NET_BUF_FIXED_DATA_SIZE)
+#define SLIP_FRAG_LEN CONFIG_NET_BUF_DATA_SIZE
 #else
-	u16_t garbage;
-#define SLIP_STATS(statement) statement
-#endif
-};
+#define SLIP_FRAG_LEN _SLIP_MTU
+#endif /* CONFIG_NET_BUF_FIXED_DATA_SIZE */
 
 static inline void slip_writeb(unsigned char c)
 {
-	u8_t buf[1] = { c };
+	uint8_t buf[1] = { c };
 
 	uart_pipe_send(&buf[0], 1);
 }
@@ -106,12 +87,12 @@ static void slip_writeb_esc(unsigned char c)
 	}
 }
 
-static int slip_send(struct device *dev, struct net_pkt *pkt)
+int slip_send(const struct device *dev, struct net_pkt *pkt)
 {
 	struct net_buf *buf;
-	u8_t *ptr;
-	u16_t i;
-	u8_t c;
+	uint8_t *ptr;
+	uint16_t i;
+	uint8_t c;
 
 	ARG_UNUSED(dev);
 
@@ -153,28 +134,8 @@ static struct net_pkt *slip_poll_handler(struct slip_context *slip)
 	return NULL;
 }
 
-static inline struct net_if *get_iface(struct slip_context *context,
-				       u16_t vlan_tag)
-{
-#if defined(CONFIG_NET_VLAN)
-	struct net_if *iface;
-
-	iface = net_eth_get_vlan_iface(context->iface, vlan_tag);
-	if (!iface) {
-		return context->iface;
-	}
-
-	return iface;
-#else
-	ARG_UNUSED(vlan_tag);
-
-	return context->iface;
-#endif
-}
-
 static void process_msg(struct slip_context *slip)
 {
-	u16_t vlan_tag = NET_VLAN_TAG_UNSPEC;
 	struct net_pkt *pkt;
 
 	pkt = slip_poll_handler(slip);
@@ -182,21 +143,7 @@ static void process_msg(struct slip_context *slip)
 		return;
 	}
 
-#if defined(CONFIG_NET_VLAN)
-	{
-		struct net_eth_hdr *hdr = NET_ETH_HDR(pkt);
-
-		if (ntohs(hdr->type) == NET_ETH_PTYPE_VLAN) {
-			struct net_eth_vlan_hdr *hdr_vlan =
-				(struct net_eth_vlan_hdr *)NET_ETH_HDR(pkt);
-
-			net_pkt_set_vlan_tci(pkt, ntohs(hdr_vlan->vlan.tci));
-			vlan_tag = net_pkt_vlan_tag(pkt);
-		}
-	}
-#endif
-
-	if (net_recv_data(get_iface(slip, vlan_tag), pkt) < 0) {
+	if (net_recv_data(slip->iface, pkt) < 0) {
 		net_pkt_unref(pkt);
 	}
 
@@ -260,7 +207,8 @@ static inline int slip_input_byte(struct slip_context *slip,
 				return 0;
 			}
 
-			slip->last = net_pkt_get_frag(slip->rx, K_NO_WAIT);
+			slip->last = net_pkt_get_frag(slip->rx, SLIP_FRAG_LEN,
+						      K_NO_WAIT);
 			if (!slip->last) {
 				LOG_ERR("[%p] cannot allocate 1st data buffer",
 					slip);
@@ -288,7 +236,7 @@ static inline int slip_input_byte(struct slip_context *slip,
 		/* We need to allocate a new buffer */
 		struct net_buf *buf;
 
-		buf = net_pkt_get_reserve_rx_data(K_NO_WAIT);
+		buf = net_pkt_get_reserve_rx_data(SLIP_FRAG_LEN, K_NO_WAIT);
 		if (!buf) {
 			LOG_ERR("[%p] cannot allocate next data buf", slip);
 			net_pkt_unref(slip->rx);
@@ -317,35 +265,30 @@ static inline int slip_input_byte(struct slip_context *slip,
 	return 0;
 }
 
-static u8_t *recv_cb(u8_t *buf, size_t *off)
+static uint8_t *recv_cb(uint8_t *buf, size_t *off)
 {
 	struct slip_context *slip =
-		CONTAINER_OF(buf, struct slip_context, buf);
+		CONTAINER_OF(buf, struct slip_context, buf[0]);
 	size_t i;
-
-	if (!slip->init_done) {
-		*off = 0;
-		return buf;
-	}
 
 	for (i = 0; i < *off; i++) {
 		if (slip_input_byte(slip, buf[i])) {
 
 			if (LOG_LEVEL >= LOG_LEVEL_DBG) {
-				struct net_buf *buf = slip->rx->buffer;
-				int bytes = net_buf_frags_len(buf);
+				struct net_buf *rx_buf = slip->rx->buffer;
+				int bytes = net_buf_frags_len(rx_buf);
 				int count = 0;
 
-				while (bytes && buf) {
-					char msg[8 + 1];
+				while (bytes && rx_buf) {
+					char msg[6 + 10 + 1];
 
-					snprintf(msg, sizeof(msg),
+					snprintk(msg, sizeof(msg),
 						 ">slip %2d", count);
 
-					LOG_HEXDUMP_DBG(buf->data, buf->len,
+					LOG_HEXDUMP_DBG(rx_buf->data, rx_buf->len,
 							msg);
 
-					buf = buf->frags;
+					rx_buf = rx_buf->frags;
 					count++;
 				}
 
@@ -363,111 +306,58 @@ static u8_t *recv_cb(u8_t *buf, size_t *off)
 	return buf;
 }
 
-static int slip_init(struct device *dev)
+void slip_iface_init(struct net_if *iface)
 {
-	struct slip_context *slip = dev->driver_data;
+	struct slip_context *slip = net_if_get_device(iface)->data;
+	uint8_t mac_addr[6];
+	int err;
 
-	LOG_DBG("[%p] dev %p", slip, dev);
-
-	slip->state = STATE_OK;
-	slip->rx = NULL;
-	slip->first = false;
-
-#if defined(CONFIG_SLIP_TAP) && defined(CONFIG_NET_IPV4)
-	LOG_DBG("ARP enabled");
+#if defined(CONFIG_SLIP_TAP) && defined(CONFIG_NET_L2_ETHERNET)
+	ethernet_init(iface);
 #endif
 
-	uart_pipe_register(slip->buf, sizeof(slip->buf), recv_cb);
-
-	return 0;
-}
-
-static inline struct net_linkaddr *slip_get_mac(struct slip_context *slip)
-{
-	slip->ll_addr.addr = slip->mac_addr;
-	slip->ll_addr.len = sizeof(slip->mac_addr);
-
-	return &slip->ll_addr;
-}
-
-static void slip_iface_init(struct net_if *iface)
-{
-	struct slip_context *slip = net_if_get_device(iface)->driver_data;
-	struct net_linkaddr *ll_addr;
-
-	ethernet_init(iface);
-
-	net_lldp_set_lldpdu(iface);
-
-	if (slip->init_done) {
-		return;
-	}
-
-	ll_addr = slip_get_mac(slip);
-
-	slip->init_done = true;
 	slip->iface = iface;
+	slip->state = STATE_OK;
 
 	if (CONFIG_SLIP_MAC_ADDR[0] != 0) {
-		if (net_bytes_from_str(slip->mac_addr, sizeof(slip->mac_addr),
+		if (net_bytes_from_str(mac_addr, sizeof(mac_addr),
 				       CONFIG_SLIP_MAC_ADDR) < 0) {
 			goto use_random_mac;
 		}
 	} else {
 use_random_mac:
 		/* 00-00-5E-00-53-xx Documentation RFC 7042 */
-		slip->mac_addr[0] = 0x00;
-		slip->mac_addr[1] = 0x00;
-		slip->mac_addr[2] = 0x5E;
-		slip->mac_addr[3] = 0x00;
-		slip->mac_addr[4] = 0x53;
-		slip->mac_addr[5] = sys_rand32_get();
+		mac_addr[0] = 0x00;
+		mac_addr[1] = 0x00;
+		mac_addr[2] = 0x5E;
+		mac_addr[3] = 0x00;
+		mac_addr[4] = 0x53;
+		mac_addr[5] = sys_rand8_get();
 	}
-	net_if_set_link_addr(iface, ll_addr->addr, ll_addr->len,
-			     NET_LINK_ETHERNET);
+	net_if_set_link_addr(iface, mac_addr, sizeof(mac_addr), NET_LINK_ETHERNET);
+
+	err = net_if_set_name(iface, CONFIG_SLIP_DRV_NAME);
+	if (err < 0) {
+		LOG_ERR("Could not set the interface name: %d", err);
+	}
+
+	uart_pipe_register(slip->buf, sizeof(slip->buf), recv_cb);
 }
 
+
+#if !defined(CONFIG_SLIP_TAP)
 static struct slip_context slip_context_data;
 
-static enum ethernet_hw_caps eth_capabilities(struct device *dev)
-{
-	ARG_UNUSED(dev);
-
-	return ETHERNET_HW_VLAN
-#if defined(CONFIG_NET_LLDP)
-		| ETHERNET_LLDP
-#endif
-		;
-}
-
-#if defined(CONFIG_SLIP_TAP) && defined(CONFIG_NET_L2_ETHERNET)
-static const struct ethernet_api slip_if_api = {
+static DEVICE_API(dummy, slip_if_api) = {
 	.iface_api.init = slip_iface_init,
-
-	.get_capabilities = eth_capabilities,
-	.send = slip_send,
-};
-
-#define _SLIP_L2_LAYER ETHERNET_L2
-#define _SLIP_L2_CTX_TYPE NET_L2_GET_CTX_TYPE(ETHERNET_L2)
-#define _SLIP_MTU 1500
-
-ETH_NET_DEVICE_INIT(slip, CONFIG_SLIP_DRV_NAME, slip_init, &slip_context_data,
-		    NULL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &slip_if_api,
-		    _SLIP_MTU);
-#else
-
-static const struct dummy_api slip_if_api = {
-	.iface_init.init = slip_iface_init,
 
 	.send = slip_send,
 };
 
 #define _SLIP_L2_LAYER DUMMY_L2
 #define _SLIP_L2_CTX_TYPE NET_L2_GET_CTX_TYPE(DUMMY_L2)
-#define _SLIP_MTU 576
 
-NET_DEVICE_INIT(slip, CONFIG_SLIP_DRV_NAME, slip_init, &slip_context_data,
-		NULL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &slip_if_api,
-		_SLIP_L2_LAYER, _SLIP_L2_CTX_TYPE, _SLIP_MTU);
+NET_DEVICE_INIT(slip, CONFIG_SLIP_DRV_NAME, NULL, NULL,
+		&slip_context_data, NULL, CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
+		&slip_if_api, _SLIP_L2_LAYER, _SLIP_L2_CTX_TYPE, _SLIP_MTU);
 #endif

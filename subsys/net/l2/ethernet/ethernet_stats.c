@@ -4,25 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(net_ethernet_stats, CONFIG_NET_L2_ETHERNET_LOG_LEVEL);
 
-#include <kernel.h>
+#include <zephyr/kernel.h>
 #include <string.h>
 #include <errno.h>
-#include <net/net_core.h>
-#include <net/ethernet.h>
+#include <zephyr/net/net_core.h>
+#include <zephyr/net/ethernet.h>
 
 #include "net_stats.h"
 
 #if defined(CONFIG_NET_STATISTICS_USER_API)
 
-static int eth_stats_get(u32_t mgmt_request, struct net_if *iface,
+static int eth_stats_get(uint64_t mgmt_request, struct net_if *iface,
 			 void *data, size_t len)
 {
 	size_t len_chk = 0;
 	void *src = NULL;
-	const struct ethernet_api *eth;
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *eth;
 
 	switch (NET_MGMT_GET_COMMAND(mgmt_request)) {
 	case NET_REQUEST_STATS_CMD_GET_ETHERNET:
@@ -30,13 +31,17 @@ static int eth_stats_get(u32_t mgmt_request, struct net_if *iface,
 			return -ENOENT;
 		}
 
-		eth = net_if_get_device(iface)->driver_api;
-		if (eth->get_stats == NULL) {
+		eth = dev->api;
+		if (eth->get_stats == NULL && eth->get_stats_type == NULL) {
 			return -ENOENT;
 		}
 
 		len_chk = sizeof(struct net_stats_eth);
-		src = eth->get_stats(net_if_get_device(iface));
+		if (eth->get_stats_type != NULL) {
+			src = eth->get_stats_type(dev, iface, ETHERNET_STATS_TYPE_ALL);
+		} else {
+			src = eth->get_stats(dev, iface);
+		}
 		break;
 	}
 

@@ -1,26 +1,13 @@
-#
 # Copyright (c) 2018, Linaro Limited
-#
+# Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
 # SPDX-License-Identifier: Apache-2.0
-#
----
-title: ARM SBCon two-wire serial bus interface
-version: 0.1
 
-description: >
-    This is a representation of the ARM SBCon two-wire serial bus interface
+description: ARM SBCon two-wire serial bus interface
 
-inherits:
-    !include i2c.yaml
+compatible: "arm,versatile-i2c"
+
+include: [i2c-controller.yaml, pinctrl-device.yaml]
 
 properties:
-    compatible:
-      constraint: "arm,versatile-i2c"
-
-    reg:
-      type: array
-      description: mmio register space
-      generation: define
-      category: required
-
-...
+  reg:
+    required: true

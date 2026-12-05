@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <ztest.h>
 #include <zephyr/types.h>
+#include <zephyr/ztest.h>
+#include <zephyr/sys/bitmap.h>
+#include <zephyr/sys/util.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -16,7 +18,7 @@ struct parameter {
 	uintptr_t value;
 };
 
-#ifndef KERNEL
+#ifdef ZTEST_UNITTEST
 
 #include <stdlib.h>
 #include <stdarg.h>
@@ -32,7 +34,7 @@ static struct parameter *alloc_parameter(void)
 
 	param = calloc(1, sizeof(struct parameter));
 	if (!param) {
-		PRINT("Failed to allocate mock parameter\n");
+		PRINT_DATA("Failed to allocate mock parameter\n");
 		ztest_test_fail();
 	}
 
@@ -41,7 +43,6 @@ static struct parameter *alloc_parameter(void)
 
 void z_init_mock(void)
 {
-
 }
 
 void printk(const char *fmt, ...)
@@ -57,70 +58,49 @@ void vprintk(const char *fmt, va_list ap)
 {
 	vprintf(fmt, ap);
 }
-#else
 
-/*
- * FIXME: move to sys_io.h once the argument signature for bitmap has
- * been fixed to void* or similar GH-2825
- */
-#define BITS_PER_UL (8 * sizeof(unsigned long int))
-#define DEFINE_BITFIELD(name, bits)					\
-	unsigned long int (name)[((bits) + BITS_PER_UL - 1) / BITS_PER_UL]
-
-static inline
-int sys_bitfield_find_first_clear(const unsigned long *bitmap,
-				  unsigned int bits)
+int snprintk(char *str, size_t size, const char *fmt, ...)
 {
-	unsigned int words = (bits + BITS_PER_UL - 1) / BITS_PER_UL;
-	unsigned int cnt;
-	unsigned int long neg_bitmap;
+	va_list ap;
+	int ret;
 
-	/*
-	 * By bitwise negating the bitmap, we are actually implemeting
-	 * ffc (find first clear) using ffs (find first set).
-	 */
-	for (cnt = 0U; cnt < words; cnt++) {
-		neg_bitmap = ~bitmap[cnt];
-		if (neg_bitmap == 0)	/* all full */
-			continue;
-		else if (neg_bitmap == ~0UL)	/* first bit */
-			return cnt * BITS_PER_UL;
-		else
-			return cnt * BITS_PER_UL + __builtin_ffsl(neg_bitmap) - 1;
-	}
-	return -1;
+	va_start(ap, fmt);
+	ret = vsnprintf(str, size, fmt, ap);
+	va_end(ap);
+
+	return ret;
 }
 
-static DEFINE_BITFIELD(params_allocation, CONFIG_ZTEST_PARAMETER_COUNT);
+#else
+
+static SYS_BITMAP_DEFINE(params_allocation, CONFIG_ZTEST_PARAMETER_COUNT);
 static struct parameter params[CONFIG_ZTEST_PARAMETER_COUNT];
 
-static
-void free_parameter(struct parameter *param)
+static void free_parameter(struct parameter *param)
 {
 	unsigned int allocation_index = param - params;
 
-	if (param == NULL)
+	if (param == NULL) {
 		return;
+	}
 	__ASSERT(allocation_index < CONFIG_ZTEST_PARAMETER_COUNT,
-		 "param %p given to free is not in the static buffer %p:%u",
-		 param, params, CONFIG_ZTEST_PARAMETER_COUNT);
-	sys_bitfield_clear_bit((mem_addr_t) params_allocation,
-			       allocation_index);
+		 "param %p given to free is not in the static buffer %p:%u", param, params,
+		 CONFIG_ZTEST_PARAMETER_COUNT);
+	sys_bitmap_clear_bit(params_allocation, allocation_index);
 }
 
-static
-struct parameter *alloc_parameter(void)
+static struct parameter *alloc_parameter(void)
 {
-	int allocation_index;
+	size_t allocation_index;
 	struct parameter *param;
 
-	allocation_index = sys_bitfield_find_first_clear(
-		params_allocation, CONFIG_ZTEST_PARAMETER_COUNT);
-	if (allocation_index == -1) {
+	allocation_index =
+		sys_bitmap_find_next_clear(params_allocation, CONFIG_ZTEST_PARAMETER_COUNT, 0);
+	if (allocation_index == CONFIG_ZTEST_PARAMETER_COUNT) {
 		printk("No more mock parameters available for allocation\n");
 		ztest_test_fail();
 	}
-	sys_bitfield_set_bit((mem_addr_t) params_allocation, allocation_index);
+	sys_bitmap_set_bit(params_allocation, allocation_index);
 	param = params + allocation_index;
 	(void)memset(param, 0, sizeof(*param));
 	return param;
@@ -132,8 +112,7 @@ void z_init_mock(void)
 
 #endif
 
-static struct parameter *find_and_delete_value(struct parameter *param,
-					       const char *fn,
+static struct parameter *find_and_delete_value(struct parameter *param, const char *fn,
 					       const char *name)
 {
 	struct parameter *value;
@@ -153,8 +132,7 @@ static struct parameter *find_and_delete_value(struct parameter *param,
 	return value;
 }
 
-static void insert_value(struct parameter *param, const char *fn,
-			 const char *name, uintptr_t val)
+static void insert_value(struct parameter *param, const char *fn, const char *name, uintptr_t val)
 {
 	struct parameter *value;
 
@@ -173,24 +151,25 @@ static void insert_value(struct parameter *param, const char *fn,
 	param->next = value;
 }
 
-static struct parameter parameter_list = { NULL, "", "", 0 };
-static struct parameter return_value_list = { NULL, "", "", 0 };
+static struct parameter parameter_list = {NULL, "", "", 0};
+static struct parameter return_value_list = {NULL, "", "", 0};
 
 void z_ztest_expect_value(const char *fn, const char *name, uintptr_t val)
 {
 	insert_value(&parameter_list, fn, name, val);
 }
 
-void z_ztest_check_expected_value(const char *fn, const char *name,
-				 uintptr_t val)
+void z_ztest_check_expected_value(const char *fn, const char *name, uintptr_t val)
 {
 	struct parameter *param;
 	uintptr_t expected;
 
 	param = find_and_delete_value(&parameter_list, fn, name);
 	if (!param) {
-		PRINT("Failed to find parameter %s for %s\n", name, fn);
+		PRINT_DATA("Failed to find parameter %s for %s\n", name, fn);
 		ztest_test_fail();
+		/* ztest_test_fail() may return, depending on the test phase. */
+		return;
 	}
 
 	expected = param->value;
@@ -200,27 +179,93 @@ void z_ztest_check_expected_value(const char *fn, const char *name,
 		/* We need to cast these values since the toolchain doesn't
 		 * provide inttypes.h
 		 */
-		PRINT("%s received wrong value: Got %lu, expected %lu\n",
-		      fn, (unsigned long)val, (unsigned long)expected);
+		PRINT_DATA("%s:%s received wrong value: Got %lu, expected %lu\n", fn, name,
+			   (unsigned long)val, (unsigned long)expected);
 		ztest_test_fail();
 	}
 }
 
-void  z_ztest_returns_value(const char *fn, uintptr_t value)
+void z_ztest_expect_data(const char *fn, const char *name, void *val)
+{
+	insert_value(&parameter_list, fn, name, (uintptr_t)val);
+}
+
+void z_ztest_check_expected_data(const char *fn, const char *name, void *data, uint32_t length)
+{
+	struct parameter *param;
+	void *expected;
+
+	param = find_and_delete_value(&parameter_list, fn, name);
+	if (!param) {
+		PRINT_DATA("Failed to find parameter %s for %s\n", name, fn);
+		/* No return from this function but for coverity reasons
+		 * put a return after to avoid the warning of a null
+		 * dereference of param below.
+		 */
+		ztest_test_fail();
+		return;
+	}
+
+	expected = (void *)param->value;
+	free_parameter(param);
+
+	if (expected == NULL && data != NULL) {
+		PRINT_DATA("%s:%s received data while expected null pointer\n", fn, name);
+		ztest_test_fail();
+	} else if (data == NULL && expected != NULL) {
+		PRINT_DATA("%s:%s received null pointer while expected data\n", fn, name);
+		ztest_test_fail();
+	} else if (data != NULL) {
+		if (memcmp(data, expected, length) != 0) {
+			PRINT_DATA("%s:%s data provided doesn't match\n", fn, name);
+			ztest_test_fail();
+		}
+	}
+}
+
+void z_ztest_return_data(const char *fn, const char *name, void *val)
+{
+	insert_value(&parameter_list, fn, name, (uintptr_t)val);
+}
+
+void z_ztest_copy_return_data(const char *fn, const char *name, void *data, uint32_t length)
+{
+	struct parameter *param;
+	void *return_data;
+
+	if (data == NULL) {
+		PRINT_DATA("%s:%s received null pointer\n", fn, name);
+		ztest_test_fail();
+		return;
+	}
+
+	param = find_and_delete_value(&parameter_list, fn, name);
+	if (!param) {
+		PRINT_DATA("Failed to find parameter %s for %s\n", name, fn);
+		memset(data, 0, length);
+		ztest_test_fail();
+	} else {
+		return_data = (void *)param->value;
+		free_parameter(param);
+		memcpy(data, return_data, length);
+	}
+}
+
+void z_ztest_returns_value(const char *fn, uintptr_t value)
 {
 	insert_value(&return_value_list, fn, "", value);
 }
 
-
 uintptr_t z_ztest_get_return_value(const char *fn)
 {
 	uintptr_t value;
-	struct parameter *param = find_and_delete_value(&return_value_list,
-							fn, "");
+	struct parameter *param = find_and_delete_value(&return_value_list, fn, "");
 
 	if (!param) {
-		PRINT("Failed to find return value for function %s\n", fn);
+		PRINT_DATA("Failed to find return value for function %s\n", fn);
 		ztest_test_fail();
+		/* ztest_test_fail() may return, depending on the test phase. */
+		return 0;
 	}
 
 	value = param->value;
@@ -245,9 +290,12 @@ int z_cleanup_mock(void)
 	int fail = 0;
 
 	if (parameter_list.next) {
+		PRINT_DATA("Parameter not used by mock: %s:%s\n", parameter_list.next->fn,
+			   parameter_list.next->name);
 		fail = 1;
 	}
 	if (return_value_list.next) {
+		PRINT_DATA("Return value not used by mock: %s\n", return_value_list.next->fn);
 		fail = 2;
 	}
 
