@@ -1,50 +1,31 @@
-#
 # Copyright (c) 2018 Synopsys, Inc. All rights reserved.
-#
 # SPDX-License-Identifier: Apache-2.0
-#
----
-title: Synopsys Designware GPIO controller
-version: 0.1
 
-description: >
-    This is a representation of the Synopsys DesignWare gpio node
+description: Synopsys DesignWare GPIO
+
+compatible: "snps,designware-gpio"
+
+include: [gpio-controller.yaml, base.yaml, pinctrl-device.yaml, reset-device.yaml]
 
 properties:
-    compatible:
-      type: string
-      category: required
-      description: compatible strings
-      constraint: "snps,designware-gpio"
-      generation: define
+  reg:
+    required: true
 
-    reg:
-      type: int
-      description: mmio register space
-      generation: define
-      category: required
+  clocks:
+    description: |
+      Debounce clock (dbclk), with which the debounce logic samples the
+      interrupt inputs of port A. Only needed where the SoC gates it; the
+      driver enables it at initialization.
 
-    bits:
-      type: int
-      description: gpio bits
-      generation: define
-      category: required
+  clock-names:
+    description: |
+      Must be "db" for the debounce clock.
+    enum:
+      - "db"
 
-    interrupts:
-      type: array
-      category: required
-      description: required interrupts
-      generation: define
+  "#gpio-cells":
+    const: 2
 
-    label:
-      type: string
-      category: required
-      description: Human readable string describing the device (used by Zephyr for API name)
-      generation: define
-
-cell_string: GPIO
-
-"#cells":
+gpio-cells:
   - pin
   - flags
-...

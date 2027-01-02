@@ -1,0 +1,57 @@
+# Copyright 2026 NXP
+# SPDX-License-Identifier: Apache-2.0
+
+# Set default NXP BT module when shield is used with BT
+if SHIELD_NXP_ARDUINO_AW510_WIFI_BT && BT
+
+choice BT_NXP_MODULE
+	default BT_NXP_IW416
+endchoice
+
+endif # SHIELD_NXP_ARDUINO_AW510_WIFI_BT && BT
+
+# Set default NXP Wi-Fi module when shield is used with Wi-Fi
+if SHIELD_NXP_ARDUINO_AW510_WIFI_BT && WIFI
+
+config WIFI_NXP
+	default y
+
+config WIFI_NM_WPA_SUPPLICANT_11AX
+	default n
+
+config WIFI_NM_WPA_SUPPLICANT_11AC
+	default n
+
+choice NXP_WIFI_PART
+	default NXP_IW416
+endchoice
+
+choice NXP_IW416_MODULE
+	default NXP_IW416_AW_AM510_USD
+endchoice
+
+if WIFI_NM_HOSTAPD_AP
+
+config WIFI_NM_HOSTAPD_REGULATORY_REGION
+	default "WW"
+
+endif # WIFI_NM_HOSTAPD_AP
+
+endif # SHIELD_NXP_ARDUINO_AW510_WIFI_BT && WIFI
+
+# Configure stack sizes for IW416 module when BT is enabled
+if BT && (BT_NXP_IW416 || NXP_IW416)
+
+config SYSTEM_WORKQUEUE_STACK_SIZE
+	default 2048
+
+config BT_LONG_WQ_STACK_SIZE
+	default 2560
+
+config MAIN_STACK_SIZE
+	default 2560
+
+config SHELL_STACK_SIZE
+	default 4096 if SHELL
+
+endif # BT && (BT_NXP_IW416 || NXP_IW416)

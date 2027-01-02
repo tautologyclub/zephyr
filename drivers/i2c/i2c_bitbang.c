@@ -8,18 +8,19 @@
  * @file
  * @brief Software driven 'bit-banging' library for I2C
  *
- * This code implements the I2C single master protocol in software by directly
+ * This code implements the I2C single controller protocol in software by directly
  * manipulating the levels of the SCL and SDA lines of an I2C bus. It supports
  * the Standard-mode and Fast-mode speeds and doesn't support optional
  * protocol feature like 10-bit addresses or clock stretching.
  *
- * Timings and protocol are based Rev. 6 of the I2C specification:
- * http://www.nxp.com/documents/user_manual/UM10204.pdf
+ * Timings and protocol are based Rev. 7 of the I2C specification:
+ * https://www.nxp.com/docs/en/user-guide/UM10204.pdf
  */
 
 #include <errno.h>
-#include <kernel.h>
-#include <i2c.h>
+#include <zephyr/kernel.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/sys/util.h>
 #include "i2c_bitbang.h"
 
 /*
@@ -37,19 +38,9 @@
 #define T_BUF		T_LOW
 
 #define NS_TO_SYS_CLOCK_HW_CYCLES(ns) \
-	((u64_t)CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC * (ns) / NSEC_PER_SEC + 1)
+	((uint64_t)sys_clock_hw_cycles_per_sec() * (ns) / NSEC_PER_SEC + 1)
 
-static const u32_t delays_fast[] = {
-	[T_LOW] = NS_TO_SYS_CLOCK_HW_CYCLES(1300),
-	[T_HIGH] = NS_TO_SYS_CLOCK_HW_CYCLES(600),
-};
-
-static const u32_t delays_standard[] = {
-	[T_LOW] = NS_TO_SYS_CLOCK_HW_CYCLES(4700),
-	[T_HIGH] = NS_TO_SYS_CLOCK_HW_CYCLES(4000),
-};
-
-int i2c_bitbang_configure(struct i2c_bitbang *context, u32_t dev_config)
+int i2c_bitbang_configure(struct i2c_bitbang *context, uint32_t dev_config)
 {
 	/* Check for features we don't support */
 	if (I2C_ADDR_10_BITS & dev_config) {
@@ -59,14 +50,29 @@ int i2c_bitbang_configure(struct i2c_bitbang *context, u32_t dev_config)
 	/* Setup speed to use */
 	switch (I2C_SPEED_GET(dev_config)) {
 	case I2C_SPEED_STANDARD:
-		context->delays = delays_standard;
+		context->delays[T_LOW]  = NS_TO_SYS_CLOCK_HW_CYCLES(4700);
+		context->delays[T_HIGH] = NS_TO_SYS_CLOCK_HW_CYCLES(4000);
 		break;
 	case I2C_SPEED_FAST:
-		context->delays = delays_fast;
+		context->delays[T_LOW]  = NS_TO_SYS_CLOCK_HW_CYCLES(1300);
+		context->delays[T_HIGH] = NS_TO_SYS_CLOCK_HW_CYCLES(600);
 		break;
 	default:
 		return -ENOTSUP;
 	}
+
+	context->dev_config = dev_config;
+
+	return 0;
+}
+
+int i2c_bitbang_get_config(struct i2c_bitbang *context, uint32_t *config)
+{
+	if (context->dev_config == 0) {
+		return -EIO;
+	}
+
+	*config = context->dev_config;
 
 	return 0;
 }
@@ -74,6 +80,14 @@ int i2c_bitbang_configure(struct i2c_bitbang *context, u32_t dev_config)
 static void i2c_set_scl(struct i2c_bitbang *context, int state)
 {
 	context->io->set_scl(context->io_context, state);
+#ifdef CONFIG_I2C_GPIO_CLOCK_STRETCHING
+	if (state == 1) {
+		/* Wait for target to release the clock */
+		WAIT_FOR(context->io->get_scl(context->io_context) != 0,
+			 CONFIG_I2C_GPIO_CLOCK_STRETCHING_TIMEOUT_US,
+			 ;);
+	}
+#endif
 }
 
 static void i2c_set_sda(struct i2c_bitbang *context, int state)
@@ -88,7 +102,7 @@ static int i2c_get_sda(struct i2c_bitbang *context)
 
 static void i2c_delay(unsigned int cycles_to_wait)
 {
-	u32_t start = k_cycle_get_32();
+	uint32_t start = k_cycle_get_32();
 
 	/* Wait until the given number of cycles have passed */
 	while (k_cycle_get_32() - start < cycles_to_wait) {
@@ -100,7 +114,7 @@ static void i2c_start(struct i2c_bitbang *context)
 	if (!i2c_get_sda(context)) {
 		/*
 		 * SDA is already low, so we need to do something to make it
-		 * high. Try pulsing clock low to get slave to release SDA.
+		 * high. Try pulsing clock low to get target to release SDA.
 		 */
 		i2c_set_scl(context, 0);
 		i2c_delay(context->delays[T_LOW]);
@@ -109,26 +123,29 @@ static void i2c_start(struct i2c_bitbang *context)
 	}
 	i2c_set_sda(context, 0);
 	i2c_delay(context->delays[T_HD_STA]);
+
+	i2c_set_scl(context, 0);
+	i2c_delay(context->delays[T_LOW]);
 }
 
 static void i2c_repeated_start(struct i2c_bitbang *context)
 {
+	i2c_set_sda(context, 1);
+	i2c_set_scl(context, 1);
+	i2c_delay(context->delays[T_HIGH]);
+
 	i2c_delay(context->delays[T_SU_STA]);
 	i2c_start(context);
 }
 
 static void i2c_stop(struct i2c_bitbang *context)
 {
-	if (i2c_get_sda(context)) {
-		/*
-		 * SDA is already high, so we need to make it low so that
-		 * we can create a rising edge. This means we're effectively
-		 * doing a START.
-		 */
-		i2c_delay(context->delays[T_SU_STA]);
-		i2c_set_sda(context, 0);
-		i2c_delay(context->delays[T_HD_STA]);
-	}
+	i2c_set_sda(context, 0);
+	i2c_delay(context->delays[T_LOW]);
+
+	i2c_set_scl(context, 1);
+	i2c_delay(context->delays[T_HIGH]);
+
 	i2c_delay(context->delays[T_SU_STP]);
 	i2c_set_sda(context, 1);
 	i2c_delay(context->delays[T_BUF]); /* In case we start again too soon */
@@ -136,31 +153,34 @@ static void i2c_stop(struct i2c_bitbang *context)
 
 static void i2c_write_bit(struct i2c_bitbang *context, int bit)
 {
-	i2c_set_scl(context, 0);
 	/* SDA hold time is zero, so no need for a delay here */
 	i2c_set_sda(context, bit);
-	i2c_delay(context->delays[T_LOW]);
 	i2c_set_scl(context, 1);
 	i2c_delay(context->delays[T_HIGH]);
+	i2c_set_scl(context, 0);
+	i2c_delay(context->delays[T_LOW]);
 }
 
 static bool i2c_read_bit(struct i2c_bitbang *context)
 {
 	bool bit;
 
-	i2c_set_scl(context, 0);
 	/* SDA hold time is zero, so no need for a delay here */
-	i2c_set_sda(context, 1); /* Stop driving low, so slave has control */
-	i2c_delay(context->delays[T_LOW]);
-	bit = i2c_get_sda(context);
+	i2c_set_sda(context, 1); /* Stop driving low, so target has control */
+
 	i2c_set_scl(context, 1);
 	i2c_delay(context->delays[T_HIGH]);
+
+	bit = i2c_get_sda(context);
+
+	i2c_set_scl(context, 0);
+	i2c_delay(context->delays[T_LOW]);
 	return bit;
 }
 
-static bool i2c_write_byte(struct i2c_bitbang *context, u8_t byte)
+static bool i2c_write_byte(struct i2c_bitbang *context, uint8_t byte)
 {
-	u8_t mask = 1 << 7;
+	uint8_t mask = 1 << 7;
 
 	do {
 		i2c_write_bit(context, byte & mask);
@@ -170,7 +190,7 @@ static bool i2c_write_byte(struct i2c_bitbang *context, u8_t byte)
 	return !i2c_read_bit(context);
 }
 
-static u8_t i2c_read_byte(struct i2c_bitbang *context)
+static uint8_t i2c_read_byte(struct i2c_bitbang *context)
 {
 	unsigned int byte = 1U;
 
@@ -183,21 +203,17 @@ static u8_t i2c_read_byte(struct i2c_bitbang *context)
 }
 
 int i2c_bitbang_transfer(struct i2c_bitbang *context,
-			   struct i2c_msg *msgs, u8_t num_msgs,
-			   u16_t slave_address)
+			   struct i2c_msg *msgs, uint8_t num_msgs,
+			   uint16_t target_address)
 {
-	u8_t *buf, *buf_end;
+	uint8_t *buf, *buf_end;
 	unsigned int flags;
 	int result = -EIO;
-
-	if (!num_msgs) {
-		return 0;
-	}
 
 	/* We want an initial Start condition */
 	flags = I2C_MSG_RESTART;
 
-	/* Make sure we're in a good state so slave recognises the Start */
+	/* Make sure we're in a good state so target recognises the Start */
 	i2c_set_scl(context, 1);
 	flags |= I2C_MSG_STOP;
 
@@ -222,7 +238,7 @@ int i2c_bitbang_transfer(struct i2c_bitbang *context,
 
 		/* Send address after any Start condition */
 		if (flags & I2C_MSG_RESTART) {
-			unsigned int byte0 = slave_address << 1;
+			unsigned int byte0 = target_address << 1;
 
 			byte0 |= (flags & I2C_MSG_RW_MASK) == I2C_MSG_READ;
 			if (!i2c_write_byte(context, byte0)) {
@@ -261,6 +277,46 @@ finish:
 	i2c_stop(context);
 
 	return result;
+}
+
+int i2c_bitbang_recover_bus(struct i2c_bitbang *context)
+{
+	int i;
+
+	/*
+	 * The I2C-bus specification and user manual (NXP UM10204
+	 * rev. 6, section 3.1.16) suggests the controller emit 9 SCL
+	 * clock pulses to recover the bus.
+	 *
+	 * The Linux kernel I2C bitbang recovery functionality issues
+	 * a START condition followed by 9 STOP conditions.
+	 *
+	 * Other I2C target devices (e.g. Microchip ATSHA204a) suggest
+	 * issuing a START condition followed by 9 SCL clock pulses
+	 * with SDA held high/floating, a REPEATED START condition,
+	 * and a STOP condition.
+	 *
+	 * The latter is what is implemented here.
+	 */
+
+	/* Start condition */
+	i2c_start(context);
+
+	/* 9 cycles of SCL with SDA held high */
+	for (i = 0; i < 9; i++) {
+		i2c_write_bit(context, 1);
+	}
+
+	/* Another start condition followed by a stop condition */
+	i2c_repeated_start(context);
+	i2c_stop(context);
+
+	/* Check if bus is clear */
+	if (i2c_get_sda(context)) {
+		return 0;
+	} else {
+		return -EBUSY;
+	}
 }
 
 void i2c_bitbang_init(struct i2c_bitbang *context,

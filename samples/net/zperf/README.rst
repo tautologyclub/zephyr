@@ -1,24 +1,23 @@
-.. _zperf-sample:
+.. zephyr:code-sample:: zperf
+   :name: zperf: Network Traffic Generator
+   :relevant-api: net_config
 
-zperf: Network Traffic Generator
-################################
+   Use the zperf shell utility to evaluate network bandwidth.
 
 Description
 ***********
 
-zperf is a network traffic generator for Zephyr that may be used to
-evaluate network bandwidth.
+The zperf sample demonstrates the :ref:`zperf shell utility <zperf>`, which
+allows to evaluate network bandwidth.
 
 Features
 *********
 
-- Compatible with iPerf_2.0.9. Note that UDP uploader (client) testing did
-  not work properly in iPerf_2.0.13: an error message like this is printed
-  and the server reported statistics are missing.
+- Compatible with iPerf v2.0.10 and newer. For older versions, enable
+  :kconfig:option:`CONFIG_NET_ZPERF_LEGACY_HEADER_COMPAT`.
 
-.. code-block:: console
-
-   LAST PACKET NOT RECEIVED!!!
+- Compatible with iperf3 instead when built with ``iperf3.conf``, which
+  enables :kconfig:option:`CONFIG_NET_ZPERF_IPERF3`.
 
 - Client or server mode allowed without need to modify the source code.
 
@@ -31,13 +30,26 @@ the target platform must provide a network interface supported by Zephyr.
 This sample application has been tested on the following platforms:
 
 - Freedom Board (FRDM K64F)
-- Quark SE C1000 Development Board
 - QEMU x86
+- Arm FVP BaseR AEMv8-R
+- ARM BASE RevC AEMv8A Fixed Virtual Platforms
+
+For best performance, the sample configures a lot of network packets and buffers.
+Because of this, the sample's RAM requirements are quite large. In case the
+sample does not fit into target platform RAM, reduce the following configs:
+
+.. code-block:: cfg
+
+   CONFIG_NET_PKT_RX_COUNT=40
+   CONFIG_NET_PKT_TX_COUNT=40
+   CONFIG_NET_BUF_RX_COUNT=160
+   CONFIG_NET_BUF_TX_COUNT=160
 
 Requirements
 ************
 
-- iPerf 2.0.5 installed on the host machine
+- iPerf 2.0.10 or newer installed on the host machine, or iperf3 for a build
+  with ``iperf3.conf``
 - Supported board
 
 Depending on the network technology chosen, extra steps may be required
@@ -46,77 +58,57 @@ to setup the network environment.
 Usage
 *****
 
-If Zephyr acts as a client, iPerf must be executed in server mode.
-For example, the following command line must be used for UDP testing:
+See :ref:`zperf library documentation <zperf>` for more information about
+the library usage.
 
-.. code-block:: console
+iperf3
+======
 
-   $ iperf -s -l 1K -u -V -B 2001:db8::2
+To measure against iperf3 rather than iperf2, build with the iperf3 extra config file.
+The zperf commands are the same, and the default port becomes 5201:
 
-For TCP testing, the command line would look like this:
+.. zephyr-app-commands::
+   :zephyr-app: samples/net/zperf
+   :board: <board>
+   :gen-args: -DEXTRA_CONF_FILE=iperf3.conf
+   :goals: build flash
 
-.. code-block:: console
+Then ``zperf tcp download`` and ``zperf udp download`` answer ``iperf3 -c
+<device address>`` on the host, and ``zperf tcp upload <host address>`` runs a
+test against ``iperf3 -s``.
 
-   $ iperf -s -l 1K -V -B 2001:db8::2
+Deterministic throughput regression testing
+============================================
 
+For a hardware-agnostic, host-speed-independent way to detect network
+throughput regressions (using ``qemu_x86`` with QEMU icount mode over the
+in-guest loopback interface), see :ref:`zperf-loopback-icount`.
 
-In the Zephyr console, zperf can be executed as follows:
+Wi-Fi
+=====
 
-.. code-block:: console
+The IPv4 Wi-Fi support can be enabled in the sample with
+:ref:`Wi-Fi snippet <snippet-wifi-ipv4>`.
 
-   zperf udp upload 2001:db8::2 5001 10 1K 1M
+ESP32-S3-DevKitC-1 (N8R8)
+-------------------------
 
+``boards/esp32s3_devkitc_esp32s3_procpu_n8r8.conf`` and the matching
+devicetree overlay configure an :zephyr:board:`esp32s3_devkitc` with an N8R8
+module (8 MB quad-SPI flash, 8 MB octal PSRAM) for Wi-Fi TCP throughput:
+network buffers in PSRAM, QIO flash with a 32 KB instruction cache, 64 KB
+TCP windows and larger Wi-Fi aggregation windows. Select it with
+``FILE_SUFFIX``:
 
-For TCP the zperf command would look like this:
+.. zephyr-app-commands::
+   :zephyr-app: samples/net/zperf
+   :board: esp32s3_devkitc/esp32s3/procpu
+   :gen-args: -DFILE_SUFFIX=n8r8
+   :goals: build flash
 
-.. code-block:: console
+For other ESP32-S3 boards or modules, start from these files and check:
 
-   zperf tcp upload 2001:db8::2 5001 10 1K 1M
-
-
-If the IP addresses of Zephyr and the host machine are specified in the
-config file, zperf can be started as follows:
-
-.. code-block:: console
-
-   zperf udp upload2 v6 10 1K 1M
-
-
-or like this if you want to test TCP:
-
-.. code-block:: console
-
-   zperf tcp upload2 v6 10 1K 1M
-
-
-If Zephyr is acting as a server, set the download mode as follows for UDP:
-
-.. code-block:: console
-
-   zperf udp download 5001
-
-
-or like this for TCP:
-
-.. code-block:: console
-
-   zperf tcp download 5001
-
-
-and in the host side, iPerf must be executed with the following
-command line if you are testing UDP:
-
-.. code-block:: console
-
-   $ iperf -l 1K -u -V -c 2001:db8::1 -p 5001
-
-
-and this if you are testing TCP:
-
-.. code-block:: console
-
-   $ iperf -l 1K -V -c 2001:db8::1 -p 5001
-
-
-iPerf output can be limited by using the -b option if Zephyr is not
-able to receive all the packets in orderly manner.
+- the ``psram0`` size must match the PSRAM fitted on the module; a larger
+  value is only warned about at boot and then corrupts memory;
+- ``CONFIG_SOC_FAMILY_ESPRESSIF_FLASH_MODE_QIO`` must not be used with octal-flash
+  modules, for example ESP32-S3-WROOM-2.

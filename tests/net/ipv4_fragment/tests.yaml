@@ -1,0 +1,32 @@
+#
+# Copyright (c) 2022 Jamie McCrae
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+common:
+  depends_on: netif
+  tags:
+    - net
+    - ipv4
+    - fragment
+  platform_allow: native_sim
+tests:
+  net.ipv4.fragment:
+    extra_configs:
+      - CONFIG_NET_IPV4_PMTU=n
+  net.ipv4.fragment.with_pmtu:
+    extra_configs:
+      - CONFIG_NET_IPV4_PMTU=y
+  net.ipv4.fragment.udp_options:
+    extra_configs:
+      - CONFIG_NET_IPV4_PMTU=n
+      - CONFIG_NET_UDP_OPTIONS=y
+  net.ipv4.fragment.rx_payload_sum:
+    extra_configs:
+      - CONFIG_NET_IPV4_PMTU=n
+      - CONFIG_TEST_IPV4_FRAGMENT_RX_PAYLOAD_SUM=y
+  net.ipv4.fragment.rx_payload_sum.udp_options:
+    extra_configs:
+      - CONFIG_NET_IPV4_PMTU=n
+      - CONFIG_TEST_IPV4_FRAGMENT_RX_PAYLOAD_SUM=y
+      - CONFIG_NET_UDP_OPTIONS=y

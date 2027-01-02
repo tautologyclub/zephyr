@@ -1,0 +1,20 @@
+# Copyright (c) 2022-2024 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+if SOC_ACE15_MTPM
+
+config MP_MAX_NUM_CPUS
+	default 3
+
+# The clock frequencies come from the devicetree clock nodes: the system
+# clock is the XTAL oscillator that drives the wall clock timer, the
+# integrated PLL drives the cores.
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+	default $(dt_node_int_prop_int,/ipll-clock,clock-frequency) if XTENSA_TIMER
+	default 1000000 if INTEL_ADSP_SIM
+	default $(dt_node_int_prop_int,/system-clock,clock-frequency) if INTEL_ADSP_TIMER
+
+config XTENSA_CCOUNT_HZ
+	default $(dt_node_int_prop_int,/ipll-clock,clock-frequency)
+
+endif

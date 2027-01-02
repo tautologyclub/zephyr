@@ -1,141 +1,422 @@
 /* hci_core.c - HCI core Bluetooth handling */
 
 /*
- * Copyright (c) 2017 Nordic Semiconductor ASA
+ * Copyright (c) 2017-2025 Nordic Semiconductor ASA
  * Copyright (c) 2015-2016 Intel Corporation
+ * Copyright 2025 NXP
+ * Copyright (c) 2025 Xiaomi Corporation
  *
  * SPDX-License-Identifier: Apache-2.0
  */
-
-#include <zephyr.h>
-#include <string.h>
-#include <stdio.h>
 #include <errno.h>
-#include <atomic.h>
-#include <misc/util.h>
-#include <misc/slist.h>
-#include <misc/byteorder.h>
-#include <misc/stack.h>
-#include <misc/__assert.h>
-#include <soc.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
-#include <settings/settings.h>
+#include <zephyr/autoconf.h>
+#include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/buf.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/direction.h>
+#include <zephyr/bluetooth/gap.h>
+#include <zephyr/bluetooth/l2cap.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/hci_pkt.h>
+#include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/hci_vs.h>
+#include <zephyr/bluetooth/testing.h>
+#include <zephyr/debug/stack.h>
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/bluetooth.h>
+#include <zephyr/kernel.h>
+#include <zephyr/kernel/thread.h>
+#include <zephyr/kernel/thread_stack.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/net_buf.h>
+#include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/util_macro.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/sys/slist.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/sys/clock.h>
+#include <zephyr/toolchain.h>
 
-#include <bluetooth/bluetooth.h>
-#include <bluetooth/conn.h>
-#include <bluetooth/l2cap.h>
-#include <bluetooth/hci.h>
-#include <bluetooth/hci_vs.h>
-#include <bluetooth/hci_driver.h>
-
-#define BT_DBG_ENABLED IS_ENABLED(CONFIG_BT_DEBUG_HCI_CORE)
-#define LOG_MODULE_NAME bt_hci_core
-#include "common/log.h"
-
+#include "addr_internal.h"
+#include "adv.h"
+#include "classic/br.h"
+#include "common/hci_common_internal.h"
+#include "common/bt_str.h"
 #include "common/rpa.h"
-#include "keys.h"
-#include "monitor.h"
-#include "hci_core.h"
-#include "hci_ecc.h"
-#include "ecc.h"
-
+#include "common/assert.h"
 #include "conn_internal.h"
-#include "l2cap_internal.h"
-#include "gatt_internal.h"
-#include "smp.h"
 #include "crypto.h"
+#include "ecc.h"
+#include "future.h"
+#include "gatt_internal.h"
+#include "hci_cmd_op.h"
+#include "hci_core.h"
+#include "id.h"
+#include "iso_internal.h"
+#include "keys.h"
+#include "l2cap_internal.h"
+#include "monitor.h"
+#include "scan.h"
 #include "settings.h"
+#include "smp.h"
 
-/* Peripheral timeout to initialize Connection Parameter Update procedure */
-#define CONN_UPDATE_TIMEOUT  K_SECONDS(5)
-#define RPA_TIMEOUT          K_SECONDS(CONFIG_BT_RPA_TIMEOUT)
+#if defined(CONFIG_BT_CLASSIC)
+#include "classic/sco_internal.h"
+#endif
 
-#define HCI_CMD_TIMEOUT      K_SECONDS(10)
+#if defined(CONFIG_BT_DF)
+#include "direction_internal.h"
+#endif /* CONFIG_BT_DF */
+
+#define LOG_LEVEL CONFIG_BT_HCI_CORE_LOG_LEVEL
+LOG_MODULE_REGISTER(bt_hci_core);
+
+#if DT_HAS_CHOSEN(zephyr_bt_hci)
+#define BT_HCI_NODE   DT_CHOSEN(zephyr_bt_hci)
+#define BT_HCI_DEV    DEVICE_DT_GET(BT_HCI_NODE)
+#define BT_HCI_BUS    BT_DT_HCI_BUS_GET(BT_HCI_NODE)
+#define BT_HCI_NAME   BT_DT_HCI_NAME_GET(BT_HCI_NODE)
+#define BT_HCI_QUIRKS BT_DT_HCI_QUIRKS_GET(BT_HCI_NODE)
+#else
+/* The zephyr,bt-hci chosen property is mandatory, except for unit tests */
+BUILD_ASSERT(IS_ENABLED(CONFIG_ZTEST), "Missing DT chosen property for HCI");
+#define BT_HCI_DEV    NULL
+#define BT_HCI_BUS    0
+#define BT_HCI_NAME   ""
+#define BT_HCI_QUIRKS 0
+#endif
+
+/* These checks are added to warn if the number of ACL or ISO packets in Controller is not equal to
+ * the number of bt_conn_tx contexts allocated by Host. The inequality of these two values can lead
+ * to inefficient resources usage either on Host's or Controller's side.
+ */
+#define CHECK_NUM_OF_ACL_PKTS(_num) \
+	do { \
+		if (CONFIG_BT_BUF_ACL_TX_COUNT != (_num)) { \
+			LOG_WRN("Num of Controller's ACL packets != ACL bt_conn_tx contexts" \
+				" (%u != %u)", (_num), CONFIG_BT_BUF_ACL_TX_COUNT); \
+		} \
+	} while (0)
+
+#define CHECK_NUM_OF_ISO_PKTS(_num) \
+	do { \
+		if (CONFIG_BT_ISO_TX_BUF_COUNT != (_num)) { \
+			LOG_WRN("Num of Controller's ISO packets != ISO bt_conn_tx contexts" \
+				"(%u != %u)", (_num), CONFIG_BT_ISO_TX_BUF_COUNT); \
+		} \
+	} while (0)
+
+void bt_tx_irq_raise(void);
 
 /* Stacks for the threads */
-#if !defined(CONFIG_BT_RECV_IS_RX_THREAD)
-static struct k_thread rx_thread_data;
-static K_THREAD_STACK_DEFINE(rx_thread_stack, CONFIG_BT_RX_STACK_SIZE);
-#endif
-static struct k_thread tx_thread_data;
-static K_THREAD_STACK_DEFINE(tx_thread_stack, CONFIG_BT_HCI_TX_STACK_SIZE);
+static void rx_work_handler(struct k_work *work);
+static K_WORK_DEFINE(rx_work, rx_work_handler);
+/* General purpose Bluetooth workqueue. It processes incoming low priority HCI
+ * packets (high priority events are handled synchronously in the context of the
+ * bt_recv() caller) as well as the host's internal delayed and immediate work
+ * items, keeping them off the shared system workqueue.
+ */
+static struct k_work_q bt_workq;
+static K_KERNEL_STACK_DEFINE(rx_thread_stack, CONFIG_BT_RX_STACK_SIZE);
+
+/* The Host relies on the cooperative priority of its threads for mutual
+ * exclusion, which K_PRIO_COOP() gives only below CONFIG_NUM_COOP_PRIORITIES.
+ * This check and the one in conn.c go away once the Host no longer relies
+ * on cooperative scheduling, see
+ * https://github.com/zephyrproject-rtos/zephyr/issues/116316
+ */
+BUILD_ASSERT(CONFIG_BT_RX_PRIO < CONFIG_NUM_COOP_PRIORITIES,
+	     "The Bluetooth RX workqueue needs a cooperative priority");
+
+bool bt_is_work_thread(void)
+{
+	return k_current_get() == bt_workq.thread_id;
+}
+
+int bt_work_submit(struct k_work *work)
+{
+	return k_work_submit_to_queue(&bt_workq, work);
+}
+
+int bt_work_schedule(struct k_work_delayable *work, k_timeout_t delay)
+{
+	return k_work_schedule_for_queue(&bt_workq, work, delay);
+}
+
+int bt_work_reschedule(struct k_work_delayable *work, k_timeout_t delay)
+{
+	return k_work_reschedule_for_queue(&bt_workq, work, delay);
+}
+
+static void bt_workq_start(void)
+{
+	static bool bt_workq_started;
+
+	if (bt_workq_started) {
+		return;
+	}
+
+	k_work_queue_init(&bt_workq);
+	k_work_queue_start(&bt_workq, rx_thread_stack, CONFIG_BT_RX_STACK_SIZE,
+			   K_PRIO_COOP(CONFIG_BT_RX_PRIO), NULL);
+	k_thread_name_set(bt_workq.thread_id, "BT RX WQ");
+
+	bt_workq_started = true;
+}
 
 static void init_work(struct k_work *work);
 
 struct bt_dev bt_dev = {
 	.init          = Z_WORK_INITIALIZER(init_work),
-	/* Give cmd_sem allowing to send first HCI_Reset cmd, the only
-	 * exception is if the controller requests to wait for an
-	 * initial Command Complete for NOP.
-	 */
-#if !defined(CONFIG_BT_WAIT_NOP)
-	.ncmd_sem      = Z_SEM_INITIALIZER(bt_dev.ncmd_sem, 1, 1),
-#else
-	.ncmd_sem      = Z_SEM_INITIALIZER(bt_dev.ncmd_sem, 0, 1),
+#if defined(CONFIG_BT_PRIVACY)
+	.rpa_timeout   = CONFIG_BT_RPA_TIMEOUT,
+	.rpa_update_timeout = CONFIG_BT_RPA_TIMEOUT,
 #endif
-	.cmd_tx_queue  = Z_FIFO_INITIALIZER(bt_dev.cmd_tx_queue),
-#if !defined(CONFIG_BT_RECV_IS_RX_THREAD)
-	.rx_queue      = Z_FIFO_INITIALIZER(bt_dev.rx_queue),
+#if defined(CONFIG_BT_DEVICE_APPEARANCE_DYNAMIC)
+	.appearance = CONFIG_BT_DEVICE_APPEARANCE,
 #endif
+	.hci = BT_HCI_DEV,
+	.lock = Z_MUTEX_INITIALIZER(bt_dev.lock),
 };
+
+void bt_dev_lock(void)
+{
+	__maybe_unused int err = k_mutex_lock(&bt_dev.lock, K_FOREVER);
+
+	__ASSERT(err == 0, "failed to lock the host lock (err %d)", err);
+}
+
+void bt_dev_unlock(void)
+{
+	__maybe_unused int err;
+
+	/* k_mutex_unlock() skips its owner check with CONFIG_NO_RUNTIME_CHECKS */
+	BT_DEV_LOCK_ASSERT();
+
+	err = k_mutex_unlock(&bt_dev.lock);
+
+	__ASSERT(err == 0, "failed to unlock the host lock (err %d)", err);
+}
 
 static bt_ready_cb_t ready_cb;
 
-static bt_le_scan_cb_t *scan_dev_found_cb;
-
-#if defined(CONFIG_BT_ECC)
-static u8_t pub_key[64];
-static struct bt_pub_key_cb *pub_key_cb;
-static bt_dh_key_cb_t dh_key_cb;
-#endif /* CONFIG_BT_ECC */
-
-#if defined(CONFIG_BT_BREDR)
-static bt_br_discovery_cb_t *discovery_cb;
-struct bt_br_discovery_result *discovery_results;
-static size_t discovery_results_size;
-static size_t discovery_results_count;
-#endif /* CONFIG_BT_BREDR */
+#if defined(CONFIG_BT_HCI_VS_EVT_USER)
+static bt_hci_vnd_evt_cb_t *hci_vnd_evt_cb;
+#endif /* CONFIG_BT_HCI_VS_EVT_USER */
 
 struct cmd_data {
 	/** HCI status of the command completion */
-	u8_t  status;
+	uint8_t  status;
+
+	/** Errno of a command that completed without a response, otherwise 0 */
+	uint8_t  err;
 
 	/** The command OpCode that the buffer contains */
-	u16_t opcode;
+	uint16_t opcode;
+
+	/** The state to update when command completes with success. */
+	struct bt_hci_cmd_state_set *state;
 
 	/** Used by bt_hci_cmd_send_sync. */
 	struct k_sem *sync;
+
+#if defined(CONFIG_BT_CONN)
+	/** Asynchronous operation that the buffer was encoded for, if any */
+	struct bt_hci_cmd_op *op;
+#endif /* CONFIG_BT_CONN */
 };
 
-struct acl_data {
-	/** BT_BUF_ACL_IN */
-	u8_t  type;
-
-	/* Index into the bt_conn storage array */
-	u8_t  id;
-
-	/** ACL connection handle */
-	u16_t handle;
-};
-
-static struct cmd_data cmd_data[CONFIG_BT_HCI_CMD_COUNT];
+static struct cmd_data cmd_data[BT_BUF_CMD_TX_COUNT];
 
 #define cmd(buf) (&cmd_data[net_buf_id(buf)])
-#define acl(buf) ((struct acl_data *)net_buf_user_data(buf))
+#define acl(buf) ((struct bt_conn_rx *)net_buf_user_data(buf))
 
-/* HCI command buffers. Derive the needed size from BT_BUF_RX_SIZE since
- * the same buffer is also used for the response.
+#if defined(CONFIG_BT_CONN)
+/* Whether asynchronous commands wait for a command buffer */
+static bool cmd_ops_queued(void)
+{
+	return !sys_slist_is_empty(&bt_dev.cmd_op_queue);
+}
+
+/* Record that a command buffer carries no asynchronous operation */
+static void cmd_op_clear(struct net_buf *buf)
+{
+	cmd(buf)->op = NULL;
+}
+#else
+static bool cmd_ops_queued(void)
+{
+	return false;
+}
+
+static void cmd_op_clear(struct net_buf *buf)
+{
+	ARG_UNUSED(buf);
+}
+#endif /* CONFIG_BT_CONN */
+
+static bool drv_quirk_no_reset(void)
+{
+	return ((BT_HCI_QUIRKS & BT_HCI_QUIRK_NO_RESET) != 0);
+}
+
+bool bt_drv_quirk_no_auto_dle(void)
+{
+	return ((BT_HCI_QUIRKS & BT_HCI_QUIRK_NO_AUTO_DLE) != 0);
+}
+
+void bt_hci_cmd_state_set_init(struct net_buf *buf,
+			       struct bt_hci_cmd_state_set *state,
+			       atomic_t *target, int bit, bool val)
+{
+	state->target = target;
+	state->bit = bit;
+	state->val = val;
+	state->gen = NULL;
+	cmd(buf)->state = state;
+}
+
+/* The command deadline. HCI matches a response to its command by position, so
+ * a command that gets no response, or a command queue that the controller no
+ * longer lets advance, cannot be skipped. When the deadline expires,
+ * cmd_deadline_expired() fails the waiting commands and, unless no command
+ * was sent, gives up on the controller. The timer runs while
+ * the command path has work, is restarted whenever that work makes progress,
+ * and expires in interrupt context, as the threads that could otherwise
+ * handle the expiry may be the ones that wait for commands.
  */
-#define CMD_BUF_SIZE BT_BUF_RX_SIZE
-NET_BUF_POOL_DEFINE(hci_cmd_pool, CONFIG_BT_HCI_CMD_COUNT,
-		    CMD_BUF_SIZE, BT_BUF_USER_DATA_MIN, NULL);
+static void cmd_deadline_expired(struct k_timer *timer);
+static K_TIMER_DEFINE(cmd_deadline, cmd_deadline_expired, NULL);
 
-NET_BUF_POOL_DEFINE(hci_rx_pool, CONFIG_BT_RX_BUF_COUNT,
-		    BT_BUF_RX_SIZE, BT_BUF_USER_DATA_MIN, NULL);
+/* The deadline is running, or it has expired and its handler has not finished
+ * yet. The remaining time of the timer cannot tell the second case from a
+ * stopped timer, as both read zero, and new work must not restart the
+ * deadline in the second case. Protected by cmd_lock.
+ */
+static bool cmd_deadline_active;
+
+/* The controller accepts another command: the latest Num_HCI_Command_Packets
+ * that it sent, in any Command Complete or Command Status event, was not zero.
+ * Before the first such event this is assumed to be true, unless
+ * CONFIG_BT_WAIT_NOP makes the Host wait for that event, see bt_enable().
+ * Protected by cmd_lock.
+ */
+static bool cmd_allowed;
+
+/* Whether there is work for the command path. Called with cmd_lock held. */
+static bool cmd_work_pending(void)
+{
+	if (cmd_ops_queued()) {
+		return true;
+	}
+
+	return bt_dev.sent_cmd != NULL || !sys_slist_is_empty(&bt_dev.cmd_tx_queue);
+}
+
+/* Called with cmd_lock held, after the command path has made progress. An
+ * expiry that is already running is not waited for: cmd_deadline_expired()
+ * detects that the deadline has been restarted or stopped, and returns.
+ */
+static void cmd_deadline_restart(void)
+{
+	cmd_deadline_active = cmd_work_pending();
+
+	if (cmd_deadline_active) {
+		k_timer_start(&cmd_deadline, HCI_CMD_TIMEOUT, K_NO_WAIT);
+	} else {
+		k_timer_stop(&cmd_deadline);
+	}
+}
+
+/* Called with cmd_lock held, when work was added. Added work is not progress,
+ * so a deadline that is already running is not restarted.
+ */
+static void cmd_deadline_start(void)
+{
+	if (!cmd_deadline_active) {
+		cmd_deadline_active = true;
+		k_timer_start(&cmd_deadline, HCI_CMD_TIMEOUT, K_NO_WAIT);
+	}
+}
+
+/* HCI command buffers. Derive the needed size from both Command and Event
+ * buffer length since the buffer is also used for the response event i.e
+ * command complete or command status.
+ */
+#define CMD_BUF_SIZE MAX(BT_BUF_EVT_RX_SIZE, BT_BUF_CMD_TX_SIZE)
+#if defined(CONFIG_BT_CONN)
+/* A freed command buffer that is kept for the queued asynchronous commands
+ * instead of going back to the pool. Protected by cmd_lock.
+ */
+static struct net_buf *cmd_op_buf;
+
+static void hci_cmd_pool_destroy(struct net_buf *buf)
+{
+	/* The last buffer freed while operations were waiting was kept for
+	 * them, so the next one goes back to the pool. Protected by cmd_lock.
+	 */
+	static bool cmd_op_buf_was_kept;
+	k_spinlock_key_t key;
+	bool kept = false;
+
+	/* If an operation is waiting for a buffer, keep this one for it.
+	 * Otherwise the pool would give it directly to a thread blocked in
+	 * bt_hci_cmd_alloc(), and a steady stream of such threads would
+	 * starve the operations, which never block on the pool. Every other
+	 * buffer still goes back to the pool, or a steady stream of
+	 * operations would starve those threads. The buffer is reinitialized
+	 * before it is stored in cmd_op_buf, where others can find it.
+	 */
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	if (!sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
+		if (cmd_op_buf == NULL && !cmd_op_buf_was_kept) {
+			cmd_op_buf = net_buf_reuse(&buf);
+			kept = true;
+		}
+
+		cmd_op_buf_was_kept = kept;
+
+		/* Progress for the operations that wait for a buffer,
+		 * unless a command has been sent and everything waits for
+		 * the controller to respond.
+		 */
+		if (bt_dev.sent_cmd == NULL) {
+			cmd_deadline_restart();
+		}
+	} else {
+		cmd_op_buf_was_kept = false;
+	}
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (buf != NULL) {
+		net_buf_destroy(buf);
+	}
+
+	/* An asynchronous command that waits for a buffer can now proceed */
+	if (!sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
+		bt_tx_irq_raise();
+	}
+}
+
+#define HCI_CMD_POOL_DESTROY hci_cmd_pool_destroy
+#else
+#define HCI_CMD_POOL_DESTROY NULL
+#endif /* CONFIG_BT_CONN */
+
+NET_BUF_POOL_FIXED_DEFINE(hci_cmd_pool, BT_BUF_CMD_TX_COUNT, CMD_BUF_SIZE, 0, HCI_CMD_POOL_DESTROY);
 
 struct event_handler {
-	u8_t event;
-	u8_t min_len;
+	uint8_t event;
+	uint8_t min_len;
 	void (*handler)(struct net_buf *buf);
 };
 
@@ -146,9 +427,8 @@ struct event_handler {
 	.min_len = _min_len, \
 }
 
-static inline void handle_event(u8_t event, struct net_buf *buf,
-				const struct event_handler *handlers,
-				size_t num_handlers)
+static int handle_event_common(uint8_t event, struct net_buf *buf,
+			       const struct event_handler *handlers, size_t num_handlers)
 {
 	size_t i;
 
@@ -160,381 +440,1635 @@ static inline void handle_event(u8_t event, struct net_buf *buf,
 		}
 
 		if (buf->len < handler->min_len) {
-			BT_ERR("Too small (%u bytes) event 0x%02x",
-			       buf->len, event);
-			return;
+			LOG_ERR("Too small (%u bytes) event 0x%02x", buf->len, event);
+			return -EINVAL;
 		}
 
 		handler->handler(buf);
+		return 0;
+	}
+
+	return -EOPNOTSUPP;
+}
+
+static void handle_event(uint8_t event, struct net_buf *buf, const struct event_handler *handlers,
+			 size_t num_handlers)
+{
+	int err;
+
+	err = handle_event_common(event, buf, handlers, num_handlers);
+	if (err == -EOPNOTSUPP) {
+		LOG_WRN("Unhandled event 0x%02x len %u: %s", event, buf->len,
+			bt_hex(buf->data, buf->len));
+	}
+
+	/* Other possible errors are handled by handle_event_common function */
+}
+
+static void handle_vs_event(uint8_t event, struct net_buf *buf,
+			    const struct event_handler *handlers, size_t num_handlers)
+{
+	int err;
+
+	err = handle_event_common(event, buf, handlers, num_handlers);
+	if (err == -EOPNOTSUPP) {
+		LOG_WRN("Unhandled vendor-specific event 0x%02x len %u: %s", event, buf->len,
+			bt_hex(buf->data, buf->len));
+	}
+
+	/* Other possible errors are handled by handle_event_common function */
+}
+
+void bt_send_one_host_num_completed_packets(uint16_t handle)
+{
+	if (!IS_ENABLED(CONFIG_BT_HCI_ACL_FLOW_CONTROL)) {
+		ARG_UNUSED(handle);
 		return;
 	}
 
-	BT_WARN("Unhandled event 0x%02x len %u: %s", event,
-		buf->len, bt_hex(buf->data, buf->len));
+	struct bt_hci_cp_host_num_completed_packets *cp;
+	struct bt_hci_handle_count *hc;
+	struct net_buf *buf;
+	int err;
+
+	LOG_DBG("Reporting completed packet for handle %u", handle);
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	BT_ASSERT_MSG(buf, "Unable to alloc for Host NCP");
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->num_handles = 1;
+
+	hc = net_buf_add(buf, sizeof(*hc));
+	hc->handle = sys_cpu_to_le16(handle);
+	hc->count  = sys_cpu_to_le16(1);
+
+	err = bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, net_buf_take_plain(&buf));
+	BT_ASSERT_MSG(err == 0, "Unable to send Host NCP (err %d)", err);
 }
 
-#if defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL)
-static void report_completed_packet(struct net_buf *buf)
+#if defined(CONFIG_BT_TESTING)
+__weak void bt_testing_trace_event_acl_pool_destroy(struct net_buf *buf)
 {
+}
+#endif
 
+#if defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL)
+static bool drv_quirk_no_flow_control(void)
+{
+	return ((BT_HCI_QUIRKS & BT_HCI_QUIRK_NO_FLOW_CONTROL) != 0);
+}
+
+void bt_hci_host_num_completed_packets(struct net_buf *buf, enum bt_buf_type type)
+{
 	struct bt_hci_cp_host_num_completed_packets *cp;
-	u16_t handle = acl(buf)->handle;
 	struct bt_hci_handle_count *hc;
-	struct bt_conn *conn;
+	struct bt_conn *conn = NULL;
+	uint16_t handle = acl(buf)->handle;
+	uint8_t index = acl(buf)->index;
+
+	if (IS_ENABLED(CONFIG_BT_TESTING) && type == BT_BUF_ACL_IN) {
+		bt_testing_trace_event_acl_pool_destroy(buf);
+	}
 
 	net_buf_destroy(buf);
 
 	/* Do nothing if controller to host flow control is not supported */
-	if (!BT_CMD_TEST(bt_dev.supported_commands, 10, 5)) {
+	if (drv_quirk_no_flow_control() || !bt_dev_cmd_supported(BT_DEV_CMD_SET_CTL_TO_HOST_FLOW)) {
 		return;
 	}
 
-	conn = bt_conn_lookup_id(acl(buf)->id);
-	if (!conn) {
-		BT_WARN("Unable to look up conn with id 0x%02x", acl(buf)->id);
+	/* Dropped before its connection was looked up */
+	if (index == BT_CONN_INDEX_INVALID) {
+		return;
+	}
+
+	if (type == BT_BUF_ACL_IN) {
+		conn = bt_conn_lookup_index(index);
+	} else if (IS_ENABLED(CONFIG_BT_VOICE_OVER_HCI) && type == BT_BUF_SCO_IN) {
+		conn = bt_conn_lookup_index_sco(index);
+	} else {
+		/* Unknown type. Leave the value of `conn` as `NULL`. */
+	}
+
+	if (conn == NULL) {
+		LOG_WRN("Unable to look up conn with index 0x%02x type 0x%02x", index, type);
+		return;
+	}
+
+	if (conn->handle != handle) {
+		LOG_WRN("Conn handle mismatch 0x%04x != 0x%04x", conn->handle, handle);
+		bt_conn_unref(conn);
 		return;
 	}
 
 	if (conn->state != BT_CONN_CONNECTED &&
-	    conn->state != BT_CONN_DISCONNECT) {
-		BT_WARN("Not reporting packet for non-connected conn");
+	    conn->state != BT_CONN_DISCONNECTING) {
+		LOG_WRN("Not reporting packet for non-connected conn");
 		bt_conn_unref(conn);
 		return;
 	}
 
 	bt_conn_unref(conn);
 
-	BT_DBG("Reporting completed packet for handle %u", handle);
+	LOG_DBG("Reporting completed packet for handle %u", handle);
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS,
-				sizeof(*cp) + sizeof(*hc));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
-		BT_ERR("Unable to allocate new HCI command");
+		LOG_ERR("Unable to allocate new HCI command");
 		return;
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
-	cp->num_handles = sys_cpu_to_le16(1);
+	cp->num_handles = 1;
 
 	hc = net_buf_add(buf, sizeof(*hc));
 	hc->handle = sys_cpu_to_le16(handle);
 	hc->count  = sys_cpu_to_le16(1);
 
-	bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, buf);
+	bt_hci_cmd_send(BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS, net_buf_take_plain(&buf));
+}
+#endif /* defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL) */
+
+/* Set up an empty command buffer: reserve room for the packet indicator and
+ * the HCI command header, and clear the sender state.
+ */
+static void cmd_buf_prepare(struct net_buf *buf)
+{
+	net_buf_reserve(buf, BT_HCI_PKT_CMD_HDR_SIZE);
+
+	cmd(buf)->opcode = 0U;
+	cmd(buf)->err = 0U;
+	cmd(buf)->sync = NULL;
+	cmd(buf)->state = NULL;
+	cmd_op_clear(buf);
 }
 
-#define ACL_IN_SIZE BT_L2CAP_BUF_SIZE(CONFIG_BT_L2CAP_RX_MTU)
-NET_BUF_POOL_DEFINE(acl_in_pool, CONFIG_BT_ACL_RX_COUNT, ACL_IN_SIZE,
-		    BT_BUF_USER_DATA_MIN, report_completed_packet);
-#endif /* CONFIG_BT_HCI_ACL_FLOW_CONTROL */
-
-struct net_buf *bt_hci_cmd_create(u16_t opcode, u8_t param_len)
+struct net_buf *bt_hci_cmd_alloc(k_timeout_t timeout)
 {
-	struct bt_hci_cmd_hdr *hdr;
 	struct net_buf *buf;
 
-	BT_DBG("opcode 0x%04x param_len %u", opcode, param_len);
+	buf = net_buf_alloc(&hci_cmd_pool, timeout);
+	if (!buf) {
+		LOG_DBG("Unable to allocate a command buffer");
+		return NULL;
+	}
 
-	buf = net_buf_alloc(&hci_cmd_pool, K_FOREVER);
-	__ASSERT_NO_MSG(buf);
+	LOG_DBG("buf %p", buf);
 
-	BT_DBG("buf %p", buf);
-
-	net_buf_reserve(buf, CONFIG_BT_HCI_RESERVE);
-
-	bt_buf_set_type(buf, BT_BUF_CMD);
-
-	cmd(buf)->opcode = opcode;
-	cmd(buf)->sync = NULL;
-
-	hdr = net_buf_add(buf, sizeof(*hdr));
-	hdr->opcode = sys_cpu_to_le16(opcode);
-	hdr->param_len = param_len;
+	cmd_buf_prepare(buf);
 
 	return buf;
 }
 
-int bt_hci_cmd_send(u16_t opcode, struct net_buf *buf)
+#if defined(CONFIG_BT_CONN)
+/* Asynchronous HCI command operations. An operation is caller-owned storage
+ * for one command. It is queued without a command buffer, the TX processor
+ * gives it a buffer and encodes its parameters, and from then on it is sent
+ * like any other command. Its state only changes with cmd_lock held, so that
+ * a cancel and the command engine agree on which of them owns it.
+ */
+enum {
+	/* Owned by the caller */
+	CMD_OP_IDLE,
+	/* In cmd_op_queue, without a buffer */
+	CMD_OP_QUEUED,
+	/* Being encoded by the TX processor, which runs the encoder without
+	 * cmd_lock
+	 */
+	CMD_OP_ENCODING,
+	/* Being encoded, and cancel was called: the command is not sent */
+	CMD_OP_CANCELING,
+	/* Encoded into a buffer that is waiting in cmd_tx_queue */
+	CMD_OP_BUFFERED,
+	/* Sent to the controller, or being completed */
+	CMD_OP_SENT,
+	/* In cmd_done_list, waiting for its callback to run */
+	CMD_OP_DONE,
+};
+
+enum {
+	/* Completed through the callback of its description, if it has one */
+	CMD_OP_KIND_CB,
+	/* Completed through the future of its struct bt_hci_cmd_op_fut */
+	CMD_OP_KIND_FUTURE,
+};
+
+static struct bt_future *cmd_op_fut(struct bt_hci_cmd_op *op)
 {
-	if (!buf) {
-		buf = bt_hci_cmd_create(opcode, 0);
-		if (!buf) {
+	return &CONTAINER_OF(op, struct bt_hci_cmd_op_fut, op)->fut;
+}
+
+static void cmd_done_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	while (true) {
+		struct bt_hci_cmd_op *op;
+		k_spinlock_key_t key;
+		bt_hci_cmd_cb_t cb;
+		sys_snode_t *node;
+		int result;
+
+		key = k_spin_lock(&bt_dev.cmd_lock);
+
+		node = sys_slist_get(&bt_dev.cmd_done_list);
+		if (node == NULL) {
+			k_spin_unlock(&bt_dev.cmd_lock, key);
+			break;
+		}
+
+		op = CONTAINER_OF(node, struct bt_hci_cmd_op, node);
+		cb = op->desc->done;
+		result = (op->err != 0U) ? -(int)op->err : (int)op->status;
+		op->state = CMD_OP_IDLE;
+
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+
+		/* The operation belongs to the caller again and is not
+		 * accessed after this point: the callback may send it again,
+		 * or release the object that it is part of.
+		 */
+		cb(op, result);
+	}
+}
+
+/* The callbacks run from a single work item of the command engine rather
+ * than from a work item in each operation, because the kernel still accesses
+ * a work item after its handler has returned, and by then the operation may
+ * have been released.
+ */
+static K_WORK_DEFINE(cmd_done_work, cmd_done_handler);
+
+/* Hand an operation back to its caller with its result. This only resolves a
+ * future or submits work, because it runs wherever a command completes: in
+ * the context of the driver, of the command deadline or of bt_disable(). The
+ * command buffer has already been released.
+ */
+static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
+{
+	struct bt_future *fut = NULL;
+	k_spinlock_key_t key;
+	uint16_t opcode;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	if (op->kind == CMD_OP_KIND_CB && op->desc->done != NULL) {
+		__maybe_unused int err;
+
+		op->err = (result < 0) ? (uint8_t)-result : 0U;
+		op->state = CMD_OP_DONE;
+		sys_slist_append(&bt_dev.cmd_done_list, &op->node);
+
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+
+		/* The work item is never canceled, and the Bluetooth
+		 * workqueue is running and never drained.
+		 */
+		err = bt_work_submit(&cmd_done_work);
+		__ASSERT(err >= 0, "Completion work not submitted (err %d)", err);
+
+		return;
+	}
+
+	/* The operation belongs to the caller once the lock is released, so
+	 * read what is needed from it now.
+	 */
+	if (op->kind == CMD_OP_KIND_FUTURE) {
+		fut = cmd_op_fut(op);
+	}
+
+	opcode = op->desc->opcode;
+	op->state = CMD_OP_IDLE;
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (fut != NULL) {
+		bt_future_complete(fut, result);
+	} else if (result != 0) {
+		/* There is no callback or future to report the failure */
+		LOG_WRN("opcode 0x%04x failed (%d)", opcode, result);
+	} else {
+		/* There is no callback or future to report the success to */
+	}
+}
+
+/* Detach the operation from a command buffer that is leaving the queue.
+ * Called with cmd_lock held. From here on, the operation can no longer be
+ * cancelled, only waited for.
+ */
+static struct bt_hci_cmd_op *cmd_op_detach(struct net_buf *buf)
+{
+	struct bt_hci_cmd_op *op = cmd(buf)->op;
+
+	if (op != NULL) {
+		cmd(buf)->op = NULL;
+		op->state = CMD_OP_SENT;
+	}
+
+	return op;
+}
+
+/* Mark the operation of a command that is being passed to the driver as
+ * sent. Called with cmd_lock held.
+ */
+static void cmd_op_sent(struct net_buf *buf)
+{
+	if (cmd(buf)->op != NULL) {
+		cmd(buf)->op->state = CMD_OP_SENT;
+	}
+}
+
+/* Handle the controller's response to the command of an operation. The
+ * return parameter handler is called while the event is still available,
+ * before the command buffer is released and the operation is handed back, so
+ * that the data it stores is ready when the owner is notified.
+ */
+static int cmd_op_rsp(struct bt_hci_cmd_op *op, uint8_t status, struct net_buf *evt)
+{
+	int err;
+
+	op->status = status;
+
+	if (status != BT_HCI_ERR_SUCCESS || op->desc->rsp == NULL) {
+		return status;
+	}
+
+	err = op->desc->rsp(op, evt);
+	__ASSERT(err <= 0, "Handler of opcode 0x%04x returned %d", op->desc->opcode, err);
+
+	return err;
+}
+#else
+static struct bt_hci_cmd_op *cmd_op_detach(struct net_buf *buf)
+{
+	ARG_UNUSED(buf);
+
+	return NULL;
+}
+
+static void cmd_op_sent(struct net_buf *buf)
+{
+	ARG_UNUSED(buf);
+}
+
+static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
+{
+	ARGS_UNUSED(op, result);
+}
+
+static int cmd_op_rsp(struct bt_hci_cmd_op *op, uint8_t status, struct net_buf *evt)
+{
+	ARGS_UNUSED(op, evt);
+
+	return status;
+}
+#endif /* CONFIG_BT_CONN */
+
+/* Remove and return the outstanding command (bt_dev.sent_cmd). If buf is not
+ * NULL, the command is only removed if it is buf. Returns NULL if there is no
+ * outstanding command, or if it is not buf. A failed send and
+ * bt_disable() take the command here. They do so under bt_dev.cmd_lock, like
+ * a response (hci_cmd_done()) and the command deadline
+ * (cmd_deadline_expired()), so that exactly one of them completes it.
+ */
+static struct net_buf *cmd_sent_take(struct net_buf *buf)
+{
+	k_spinlock_key_t key;
+	struct net_buf *sent;
+	bool has_credit = false;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	sent = bt_dev.sent_cmd;
+	if (sent != NULL && (buf == NULL || buf == sent)) {
+		bt_dev.sent_cmd = NULL;
+		/* No response has arrived to update the credit, so the
+		 * controller still accepts commands if it did when the
+		 * command was sent.
+		 */
+		has_credit = cmd_allowed;
+		cmd_deadline_restart();
+	} else {
+		sent = NULL;
+	}
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (has_credit) {
+		k_sem_give(&bt_dev.ncmd_sem);
+	}
+
+	return sent;
+}
+
+/* Update the command credit from the Num_HCI_Command_Packets (ncmd) of a
+ * Command Complete or Command Status event. The controller may also send such
+ * an event with the opcode BT_OP_NOP, which is not a response to any command
+ * and only updates this count. The count of the latest event is the valid one.
+ *
+ * The Host sends only one command to the controller at a time, even when the
+ * controller would accept more: a response is matched to its command by
+ * position and opcode alone, so if two commands with the same opcode were
+ * sent, the response to the first one could complete the second one. The
+ * credit (bt_dev.ncmd_sem) is therefore given only while no command is
+ * outstanding (bt_dev.sent_cmd). While one is, the count is only recorded,
+ * and the response to that command gives the credit based on its own count.
+ */
+static void cmd_credit_update(uint8_t ncmd)
+{
+	k_spinlock_key_t key;
+	bool has_credit;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	cmd_allowed = (ncmd > 0U);
+	has_credit = cmd_allowed && bt_dev.sent_cmd == NULL;
+	if (has_credit) {
+		/* Progress for a queue that was waiting for the credit */
+		cmd_deadline_restart();
+	}
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (has_credit) {
+		k_sem_give(&bt_dev.ncmd_sem);
+		bt_tx_irq_raise();
+	}
+}
+
+/* Complete a command that will get no response, and release the reference
+ * that the queue or the sent command held.
+ */
+static void cmd_complete_local(struct net_buf *buf, int err)
+{
+	struct bt_hci_cmd_op *op;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	op = cmd_op_detach(buf);
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (cmd(buf)->sync != NULL) {
+		cmd(buf)->err = (uint8_t)-err;
+		k_sem_give(cmd(buf)->sync);
+	}
+
+	net_buf_unref(buf);
+
+	if (op != NULL) {
+		cmd_op_complete(op, err);
+	}
+}
+
+static bool cmd_admission_open(void)
+{
+	return atomic_test_bit(bt_dev.flags, BT_DEV_OPEN) &&
+	       !atomic_test_bit(bt_dev.flags, BT_DEV_CMD_FAILED);
+}
+
+/* The command queue is a plain list protected by a spinlock: nothing ever
+ * waits on it, and the lock lets a sender check that the transport is open and
+ * queue its command atomically.
+ */
+static struct net_buf *cmd_tx_queue_peek(void)
+{
+	k_spinlock_key_t key;
+	sys_snode_t *node;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	node = sys_slist_peek_head(&bt_dev.cmd_tx_queue);
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (node == NULL) {
+		return NULL;
+	}
+
+	return CONTAINER_OF(node, struct net_buf, node);
+}
+
+/* Queue a command, unless the transport has been closed. bt_disable()
+ * clears BT_DEV_OPEN before it purges the queue, and the purge takes the same
+ * lock, so a command is either refused here or found by the purge, which
+ * completes it like any other queued command. The same applies to the purge
+ * done by the command deadline.
+ *
+ * Return true if the command was queued.
+ */
+static bool cmd_tx_queue_put(struct net_buf *buf)
+{
+	k_spinlock_key_t key;
+	bool open;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	open = cmd_admission_open();
+	if (open) {
+		sys_slist_append(&bt_dev.cmd_tx_queue, &buf->node);
+		cmd_deadline_start();
+	}
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	return open;
+}
+
+#if defined(CONFIG_BT_CONN)
+/* Start with no asynchronous command waiting for a buffer */
+static void cmd_ops_init(void)
+{
+	sys_slist_init(&bt_dev.cmd_op_queue);
+}
+
+/* Remove the operations that have no buffer yet from their queue, to be
+ * completed with cmd_ops_complete() once cmd_lock has been released. Called
+ * with cmd_lock held. They are marked as being completed, so that a cancel
+ * does not touch them.
+ */
+static void cmd_ops_take(sys_slist_t *ops)
+{
+	sys_snode_t *node;
+
+	*ops = bt_dev.cmd_op_queue;
+	sys_slist_init(&bt_dev.cmd_op_queue);
+
+	SYS_SLIST_FOR_EACH_NODE(ops, node) {
+		CONTAINER_OF(node, struct bt_hci_cmd_op, node)->state = CMD_OP_SENT;
+	}
+}
+
+/* Detach the operations from the buffers in queue and put them in ops. The
+ * caller has removed queue from cmd_tx_queue and still holds cmd_lock. The
+ * operations are marked DONE, so that a cancel does not look for their
+ * buffers in cmd_tx_queue, and are completed after cmd_lock has been released.
+ */
+static void cmd_ops_take_buffered(sys_slist_t *queue, sys_slist_t *ops)
+{
+	struct net_buf *buf;
+
+	sys_slist_init(ops);
+
+	SYS_SLIST_FOR_EACH_CONTAINER(queue, buf, node) {
+		struct bt_hci_cmd_op *op = cmd(buf)->op;
+
+		if (op != NULL) {
+			cmd(buf)->op = NULL;
+			op->state = CMD_OP_DONE;
+			sys_slist_append(ops, &op->node);
+		}
+	}
+}
+
+static void cmd_ops_complete(sys_slist_t *ops, int err)
+{
+	while (true) {
+		struct bt_hci_cmd_op *op;
+		sys_snode_t *node;
+
+		node = sys_slist_get(ops);
+		if (node == NULL) {
+			break;
+		}
+
+		op = CONTAINER_OF(node, struct bt_hci_cmd_op, node);
+
+		LOG_WRN("Dropping queued command 0x%04x (%d)", op->desc->opcode, err);
+
+		cmd_op_complete(op, err);
+	}
+}
+
+/* Collect the operations of a purge. The caller has removed queue from
+ * cmd_tx_queue and still holds cmd_lock. The operations encoded into the
+ * buffers of queue go into buffered, and those still waiting for a buffer go
+ * into ops. Returns the freed command buffer that was kept for the
+ * operations, if any. After releasing cmd_lock, the caller completes both
+ * lists with cmd_ops_purge_complete().
+ */
+static struct net_buf *cmd_ops_purge_take(sys_slist_t *queue, sys_slist_t *buffered,
+					  sys_slist_t *ops)
+{
+	struct net_buf *kept;
+
+	cmd_ops_take_buffered(queue, buffered);
+	cmd_ops_take(ops);
+
+	kept = cmd_op_buf;
+	cmd_op_buf = NULL;
+
+	return kept;
+}
+
+/* Free a command buffer that was kept for the operations, once cmd_lock has
+ * been released.
+ */
+static void cmd_op_buf_free(struct net_buf *kept)
+{
+	if (kept != NULL) {
+		net_buf_unref(kept);
+	}
+}
+
+/* Complete the operations collected by cmd_ops_purge_take() with err */
+static void cmd_ops_purge_complete(sys_slist_t *buffered, sys_slist_t *ops, int err)
+{
+	/* Not logged here: the purge logs them with their buffers */
+	while (true) {
+		sys_snode_t *node;
+
+		node = sys_slist_get(buffered);
+		if (node == NULL) {
+			break;
+		}
+
+		cmd_op_complete(CONTAINER_OF(node, struct bt_hci_cmd_op, node), err);
+	}
+
+	cmd_ops_complete(ops, err);
+}
+#else
+static void cmd_ops_init(void)
+{
+}
+
+static struct net_buf *cmd_ops_purge_take(sys_slist_t *queue, sys_slist_t *buffered,
+					  sys_slist_t *ops)
+{
+	ARGS_UNUSED(queue, buffered, ops);
+
+	return NULL;
+}
+
+static void cmd_op_buf_free(struct net_buf *kept)
+{
+	ARG_UNUSED(kept);
+}
+
+static void cmd_ops_purge_complete(sys_slist_t *buffered, sys_slist_t *ops, int err)
+{
+	ARGS_UNUSED(buffered, ops, err);
+}
+#endif /* CONFIG_BT_CONN */
+
+/* Drop every queued command and complete each one with err. Used when the
+ * HCI transport has been closed, when the Host has given up on the
+ * controller, or when nothing could be sent before the command deadline.
+ */
+static void hci_cmd_queue_purge(int err)
+{
+	k_spinlock_key_t key;
+	sys_slist_t queue;
+	sys_snode_t *node;
+	/* Asynchronous operations, see cmd_ops_purge_take() */
+	struct net_buf *kept;
+	sys_slist_t buffered;
+	sys_slist_t ops;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	queue = bt_dev.cmd_tx_queue;
+	sys_slist_init(&bt_dev.cmd_tx_queue);
+	kept = cmd_ops_purge_take(&queue, &buffered, &ops);
+	cmd_deadline_restart();
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	cmd_op_buf_free(kept);
+
+	while (true) {
+		struct net_buf *buf;
+
+		node = sys_slist_get(&queue);
+		if (node == NULL) {
+			break;
+		}
+
+		buf = CONTAINER_OF(node, struct net_buf, node);
+
+		LOG_WRN("Dropping queued command 0x%04x", cmd(buf)->opcode);
+
+		cmd_complete_local(buf, err);
+	}
+
+	cmd_ops_purge_complete(&buffered, &ops, err);
+
+	/* A sender in the system workqueue may be waiting for the credit for a
+	 * command that has now been dropped.
+	 */
+	k_sem_give(&bt_dev.ncmd_sem);
+}
+
+/* Complete the command that was on its way to the controller when the HCI
+ * transport was closed. Its response cannot arrive any more, and its sender
+ * would otherwise wait for the command deadline.
+ */
+static void hci_cmd_sent_purge(void)
+{
+	struct net_buf *buf;
+
+	buf = cmd_sent_take(NULL);
+	if (buf == NULL) {
+		return;
+	}
+
+	LOG_WRN("Dropping sent command 0x%04x: HCI transport closed", cmd(buf)->opcode);
+
+	cmd_complete_local(buf, -EHOSTDOWN);
+}
+
+/* The deadline has passed without progress. Runs in interrupt context, where
+ * everything done here is allowed: taking the spinlock, giving semaphores,
+ * submitting work and releasing buffers of a fixed pool. It does not assert,
+ * because in interrupt context it is unknown who was waiting for the
+ * controller. The synchronous senders apply that policy instead, see
+ * bt_hci_cmd_send_sync().
+ */
+static void cmd_deadline_expired(struct k_timer *timer)
+{
+	k_spinlock_key_t key;
+	struct net_buf *sent;
+	uint16_t opcode = 0U;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	/* Restarted or stopped after this expiry was triggered */
+	if (k_timer_remaining_ticks(timer) != 0) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return;
+	}
+
+	if (!cmd_work_pending()) {
+		cmd_deadline_active = false;
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return;
+	}
+
+	if (bt_dev.sent_cmd == NULL && (sys_slist_is_empty(&bt_dev.cmd_tx_queue) || cmd_allowed)) {
+		/* The controller is not the cause: no command is
+		 * outstanding, and none is waiting for a credit. What remains
+		 * are operations that got no command buffer, because senders
+		 * that keep their responses hold the buffers, or queued
+		 * commands that the TX processor has not sent. Nothing was
+		 * sent, so no response can be matched to the wrong command:
+		 * the unsent commands are dropped, and the Host does not give
+		 * up on the controller.
+		 */
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+
+		hci_cmd_queue_purge(-ENOBUFS);
+
+		LOG_ERR("Commands could not be sent before the command timeout");
+
+		return;
+	}
+
+	/* No command is accepted from now on, so a late response has no
+	 * command that it could complete by mistake. Only bt_disable()
+	 * followed by bt_enable(), which resets the controller, leaves this
+	 * state.
+	 */
+	atomic_set_bit(bt_dev.flags, BT_DEV_CMD_FAILED);
+
+	sent = bt_dev.sent_cmd;
+	bt_dev.sent_cmd = NULL;
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (sent != NULL) {
+		opcode = cmd(sent)->opcode;
+		cmd_complete_local(sent, -ETIMEDOUT);
+	}
+
+	hci_cmd_queue_purge(-EHOSTDOWN);
+
+	/* The controller may fail to respond if:
+	 *  - It was never programmed or connected.
+	 *  - There was a fatal error.
+	 *
+	 * See the `BT_HCI_OP_` macros in hci_types.h or
+	 * Core_v7.0, Vol 4, Part E, Section 5.4.1 and Section 7
+	 * to map the opcode to the HCI command documentation.
+	 * Example: 0x0c03 represents HCI_Reset command.
+	 */
+	LOG_ERR("Controller unresponsive, command opcode 0x%04x timeout", opcode);
+}
+
+/* Queue a command, and if check is given, only if it returns 0 when called
+ * with the host lock held right before the command is queued.
+ */
+static int hci_cmd_queue(uint16_t opcode, struct net_buf *buf, int (*check)(const void *data),
+			 const void *data)
+{
+	bool queued;
+	int err;
+
+	/* Make sure that the HCI transport is open and the controller is
+	 * responding before attempting anything else.
+	 */
+	if (!cmd_admission_open()) {
+		if (buf != NULL) {
+			net_buf_unref(buf);
+		}
+
+		return -EHOSTDOWN;
+	}
+
+	/* With CONFIG_BT_CLASSIC the Controller may support only BR/EDR */
+	if (!bt_dev_le_supported() && BT_OGF(opcode) == BT_OGF_LE) {
+		LOG_DBG("opcode 0x%04x refused: no LE support", opcode);
+		net_buf_drop(&buf);
+		return -ENOTSUP;
+	}
+
+	if (buf == NULL) {
+		buf = bt_hci_cmd_alloc(K_FOREVER);
+		if (buf == NULL) {
 			return -ENOBUFS;
 		}
 	}
 
-	BT_DBG("opcode 0x%04x len %u", opcode, buf->len);
+	LOG_DBG("opcode 0x%04x param_len %u", opcode, buf->len);
+
+	/* Insufficient headroom or too many parameter bytes can only happen
+	 * with a buffer that was not allocated with bt_hci_cmd_alloc(). Like
+	 * the other failure paths, this one owns the buffer.
+	 */
+	err = bt_hci_pkt_push_cmd_hdr(&buf->b, opcode);
+	if (err != 0) {
+		net_buf_unref(buf);
+		return err;
+	}
+
+	cmd(buf)->opcode = opcode;
 
 	/* Host Number of Completed Packets can ignore the ncmd value
 	 * and does not generate any cmd complete/status events.
 	 */
 	if (opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
-		int err;
-
 		err = bt_send(buf);
-		if (err) {
-			BT_ERR("Unable to send to driver (err %d)", err);
+		if (err != 0) {
+			LOG_ERR("Unable to send to driver (err %d)", err);
 			net_buf_unref(buf);
 		}
 
 		return err;
 	}
 
-	net_buf_put(&bt_dev.cmd_tx_queue, buf);
+	/* The Host changes the objects that commands are about with the host
+	 * lock held, and so does bt_disable(): what check() finds still holds
+	 * when the command is queued.
+	 */
+	if (check != NULL) {
+		bt_dev_lock();
+
+		err = check(data);
+		if (err != 0) {
+			bt_dev_unlock();
+			net_buf_unref(buf);
+			return err;
+		}
+	}
+
+	queued = cmd_tx_queue_put(buf);
+
+	if (check != NULL) {
+		bt_dev_unlock();
+	}
+
+	if (!queued) {
+		net_buf_unref(buf);
+		return -EHOSTDOWN;
+	}
+
+	bt_tx_irq_raise();
 
 	return 0;
 }
 
-int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
-			 struct net_buf **rsp)
+#if defined(CONFIG_BT_CONN)
+/* Take the buffer that hci_cmd_pool_destroy() kept for the operations, if any */
+static struct net_buf *cmd_op_buf_take(void)
+{
+	k_spinlock_key_t key;
+	struct net_buf *buf;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	buf = cmd_op_buf;
+	cmd_op_buf = NULL;
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (buf != NULL) {
+		cmd_buf_prepare(buf);
+	}
+
+	return buf;
+}
+
+/* Give the queued operations their command buffers, in order, as long as the
+ * command pool has free buffers. An operation that gets no buffer stays
+ * queued: the pool's destroy callback keeps the next freed buffer for it and
+ * wakes up the TX processor.
+ */
+static void cmd_ops_dispatch(void)
+{
+	while (!sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
+		struct net_buf *spare = NULL;
+		struct bt_hci_cmd_op *op;
+		k_spinlock_key_t key;
+		struct net_buf *buf;
+		sys_snode_t *node;
+		int err;
+
+		buf = cmd_op_buf_take();
+		if (buf == NULL) {
+			buf = bt_hci_cmd_alloc(K_NO_WAIT);
+		}
+
+		if (buf == NULL) {
+			return;
+		}
+
+		key = k_spin_lock(&bt_dev.cmd_lock);
+
+		node = cmd_admission_open() ? sys_slist_get(&bt_dev.cmd_op_queue) : NULL;
+		if (node == NULL) {
+			/* Cancelled or purged in the meantime */
+			k_spin_unlock(&bt_dev.cmd_lock, key);
+			net_buf_unref(buf);
+			return;
+		}
+
+		op = CONTAINER_OF(node, struct bt_hci_cmd_op, node);
+
+		/* The encoder is the sender's code, which must not run with
+		 * interrupts locked, so it runs without cmd_lock. The
+		 * operation is in no queue while it runs, so nothing else can
+		 * take it: the purges rely on the check below, and a cancel
+		 * can only mark it as CMD_OP_CANCELING.
+		 */
+		op->state = CMD_OP_ENCODING;
+
+		/* A buffer freed since this one was taken may have been kept
+		 * for the operations. If this was the last waiting operation,
+		 * that buffer goes back to the pool.
+		 */
+		if (sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
+			spare = cmd_op_buf;
+			cmd_op_buf = NULL;
+		}
+
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+
+		if (spare != NULL) {
+			net_buf_unref(spare);
+		}
+
+		err = (op->desc->encode != NULL) ? op->desc->encode(buf, op) : 0;
+		if (err == 0) {
+			err = bt_hci_pkt_push_cmd_hdr(&buf->b, op->desc->opcode);
+		}
+
+		key = k_spin_lock(&bt_dev.cmd_lock);
+
+		if (err != 0 || op->state == CMD_OP_CANCELING) {
+			/* Refused by its encoder as no longer valid, or cancelled */
+			err = -ECANCELED;
+		} else if (!cmd_admission_open()) {
+			/* The transport was closed, or the Host gave up on
+			 * the controller, in the meantime.
+			 */
+			err = -EHOSTDOWN;
+		} else {
+			cmd(buf)->opcode = op->desc->opcode;
+			cmd(buf)->op = op;
+			op->state = CMD_OP_BUFFERED;
+			sys_slist_append(&bt_dev.cmd_tx_queue, &buf->node);
+
+			/* The deadline may have stopped, finding no work */
+			cmd_deadline_start();
+		}
+
+		if (err != 0) {
+			op->state = CMD_OP_SENT;
+			k_spin_unlock(&bt_dev.cmd_lock, key);
+
+			net_buf_unref(buf);
+			cmd_op_complete(op, err);
+			continue;
+		}
+
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+	}
+}
+
+bool bt_hci_cmd_op_is_pending(const struct bt_hci_cmd_op *op)
+{
+	k_spinlock_key_t key;
+	bool pending;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	pending = (op->state != CMD_OP_IDLE);
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	return pending;
+}
+
+static int cmd_op_submit(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *desc,
+			 uint8_t kind)
+{
+	k_spinlock_key_t key;
+
+	/* The checks and the append are done under the same lock as the
+	 * purge, so an operation is either refused here or found by the
+	 * purge. Nothing in the operation is written before it is known to
+	 * be idle, that is, owned by the caller.
+	 */
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	if (op->state != CMD_OP_IDLE) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return -EBUSY;
+	}
+
+	if (!cmd_admission_open()) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return -EHOSTDOWN;
+	}
+
+	/* As in bt_hci_cmd_send(): with CONFIG_BT_CLASSIC the Controller may
+	 * support only BR/EDR.
+	 */
+	if (!bt_dev_le_supported() && BT_OGF(desc->opcode) == BT_OGF_LE) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		LOG_DBG("opcode 0x%04x refused: no LE support", desc->opcode);
+		return -ENOTSUP;
+	}
+
+	op->desc = desc;
+	op->kind = kind;
+
+	if (kind == CMD_OP_KIND_FUTURE) {
+		bt_future_init(cmd_op_fut(op));
+	}
+
+	op->state = CMD_OP_QUEUED;
+	sys_slist_append(&bt_dev.cmd_op_queue, &op->node);
+	cmd_deadline_start();
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	bt_tx_irq_raise();
+
+	return 0;
+}
+
+int bt_hci_cmd_send_cb(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *desc)
+{
+	return cmd_op_submit(op, desc, CMD_OP_KIND_CB);
+}
+
+int bt_hci_cmd_send_async(struct bt_hci_cmd_op_fut *req, const struct bt_hci_cmd_desc *desc)
+{
+	return cmd_op_submit(&req->op, desc, CMD_OP_KIND_FUTURE);
+}
+
+int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
+{
+	struct net_buf *retired = NULL;
+	struct bt_future *fut = NULL;
+	struct net_buf *buf = NULL;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	switch (op->state) {
+	case CMD_OP_IDLE:
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return -EALREADY;
+	case CMD_OP_QUEUED:
+		(void)sys_slist_find_and_remove(&bt_dev.cmd_op_queue, &op->node);
+		break;
+	case CMD_OP_BUFFERED:
+		/* Remove the buffer from the queue right away: the TX
+		 * processor only reaches it after getting a command credit,
+		 * which may never come, and until then the deadline would
+		 * count it as pending work.
+		 */
+		SYS_SLIST_FOR_EACH_CONTAINER(&bt_dev.cmd_tx_queue, retired, node) {
+			if (cmd(retired)->op == op) {
+				break;
+			}
+		}
+
+		__ASSERT_NO_MSG(retired != NULL);
+		if (retired != NULL) {
+			cmd(retired)->op = NULL;
+			(void)sys_slist_find_and_remove(&bt_dev.cmd_tx_queue, &retired->node);
+		}
+		break;
+	case CMD_OP_ENCODING:
+		/* The encoder may be reading the operation and the object
+		 * that it is embedded in, so the operation cannot be handed
+		 * back yet. The command can still be kept from being sent.
+		 */
+		op->state = CMD_OP_CANCELING;
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return -EINPROGRESS;
+	default:
+		/* Sent to the controller, or being completed */
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return -EINPROGRESS;
+	}
+
+	if (op->kind == CMD_OP_KIND_FUTURE) {
+		fut = cmd_op_fut(op);
+	}
+
+	op->state = CMD_OP_IDLE;
+
+	/* The deadline may have no work left */
+	if (!cmd_work_pending()) {
+		cmd_deadline_restart();
+	}
+
+	/* If this was the last waiting operation, a buffer kept for the
+	 * operations goes back to the pool.
+	 */
+	if (sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
+		buf = cmd_op_buf;
+		cmd_op_buf = NULL;
+	}
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (retired != NULL) {
+		net_buf_unref(retired);
+	}
+
+	if (buf != NULL) {
+		net_buf_unref(buf);
+	}
+
+	/* Resolve the future so that no waiter is left blocked; a callback is
+	 * not invoked
+	 */
+	if (fut != NULL) {
+		bt_future_complete(fut, -ECANCELED);
+	}
+
+	return 0;
+}
+#else
+static void cmd_ops_dispatch(void)
+{
+}
+#endif /* CONFIG_BT_CONN */
+
+int bt_hci_cmd_send(uint16_t opcode, struct net_buf *buf)
+{
+	return hci_cmd_queue(opcode, buf, NULL, NULL);
+}
+
+static bool process_pending_cmd(k_timeout_t timeout);
+
+/* A command timed out while Bluetooth is being enabled, and the Controller
+ * has not sent anything since the transport was opened: it is missing,
+ * unpowered or does not run HCI. Nothing in the Host depends on the
+ * Controller yet, so close the transport, as bt_disable() does, which stops
+ * any late response from completing the command. The caller can then fail
+ * instead of asserting.
+ *
+ * Return true if the transport is closed.
+ */
+static bool close_silent_transport(void)
+{
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_ENABLING) ||
+	    !atomic_test_bit(bt_dev.flags, BT_DEV_OPEN) ||
+	    atomic_test_bit(bt_dev.flags, BT_DEV_CTLR_RX)) {
+		return false;
+	}
+
+	/* The TX processor holds the host lock while the driver is in send(),
+	 * which can outlast the command timeout, and the transport must not be
+	 * closed during a send. Holding the lock also keeps a new send from
+	 * starting before the close.
+	 */
+	if (k_mutex_lock(&bt_dev.lock, K_NO_WAIT) != 0) {
+		return false;
+	}
+
+	atomic_clear_bit(bt_dev.flags, BT_DEV_OPEN);
+	hci_cmd_queue_purge(-EHOSTDOWN);
+
+	if (bt_hci_close(bt_dev.hci) != 0) {
+		atomic_set_bit(bt_dev.flags, BT_DEV_OPEN);
+		bt_dev_unlock();
+		return false;
+	}
+
+	bt_dev_unlock();
+
+	/* A packet that came in before the close shows that the Controller
+	 * responds, so the timeout is not the case handled here. Otherwise
+	 * nothing has reached bt_recv(), so unlike in bt_disable() there is
+	 * nothing on the RX queue to drop.
+	 */
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_CTLR_RX)) {
+		return false;
+	}
+
+	hci_cmd_sent_purge();
+	bt_monitor_send(BT_MONITOR_CLOSE_INDEX, NULL, 0);
+
+	return true;
+}
+
+/* Check whether the command deadline gave up on the Controller while the
+ * command of a synchronous sender was outstanding or still queued. The policy
+ * is to assert, except for a Controller that has sent nothing during
+ * bt_enable(): it may be missing rather than broken, and bt_enable() fails
+ * instead.
+ *
+ * Return true if the sender is to fail with -ETIMEDOUT.
+ */
+static bool cmd_sync_gave_up(uint16_t opcode, int err)
+{
+	/* Check the flag and not only the error, because the return parameter
+	 * handler of an operation may fail the operation with any error.
+	 */
+	if ((err != -ETIMEDOUT && err != -EHOSTDOWN) ||
+	    !atomic_test_bit(bt_dev.flags, BT_DEV_CMD_FAILED)) {
+		return false;
+	}
+
+	if (close_silent_transport()) {
+		LOG_ERR("No response from the Controller, command opcode 0x%04x timeout", opcode);
+		return true;
+	}
+
+	BT_ASSERT_MSG(false, "Controller unresponsive, command opcode 0x%04x timeout", opcode);
+
+	return false;
+}
+
+/* Convert the HCI status of the controller's response to the error number
+ * that a synchronous sender returns.
+ */
+static int cmd_status_to_errno(uint8_t status)
+{
+	switch (status) {
+	case BT_HCI_ERR_SUCCESS:
+		return 0;
+	case BT_HCI_ERR_CONN_LIMIT_EXCEEDED:
+		return -ECONNREFUSED;
+	case BT_HCI_ERR_INSUFFICIENT_RESOURCES:
+		return -ENOMEM;
+	case BT_HCI_ERR_INVALID_PARAM:
+		return -EINVAL;
+	case BT_HCI_ERR_CMD_DISALLOWED:
+		return -EACCES;
+	case BT_HCI_ERR_LIMIT_REACHED:
+		return -ENOSPC;
+	default:
+		return -EIO;
+	}
+}
+
+static int hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf, struct net_buf **rsp,
+			     int (*check)(const void *data), const void *data)
 {
 	struct k_sem sync_sem;
+	uint8_t status;
 	int err;
 
 	if (!buf) {
-		buf = bt_hci_cmd_create(opcode, 0);
+		/* Do not wait for a buffer if the command would not be sent */
+		if (!cmd_admission_open()) {
+			return -EHOSTDOWN;
+		}
+
+		buf = bt_hci_cmd_alloc(K_FOREVER);
 		if (!buf) {
 			return -ENOBUFS;
 		}
+	} else {
+		/* `cmd(buf)` depends on this  */
+		if (net_buf_pool_get(buf->pool_id) != &hci_cmd_pool) {
+			__ASSERT_NO_MSG(false);
+			net_buf_unref(buf);
+			return -EINVAL;
+		}
 	}
 
-	BT_DBG("buf %p opcode 0x%04x len %u", buf, opcode, buf->len);
+	LOG_DBG("buf %p opcode 0x%04x len %u", buf, opcode, buf->len);
 
+	/* This local sem is just for suspending the current thread until the
+	 * command is processed by the LL. It is given (and we are awaken) by
+	 * the cmd_complete/status handlers.
+	 */
 	k_sem_init(&sync_sem, 0, 1);
 	cmd(buf)->sync = &sync_sem;
 
-	/* Make sure the buffer stays around until the command completes */
-	net_buf_ref(buf);
-
-	net_buf_put(&bt_dev.cmd_tx_queue, buf);
-
-	err = k_sem_take(&sync_sem, HCI_CMD_TIMEOUT);
-	__ASSERT(err == 0, "k_sem_take failed with err %d", err);
-
-	BT_DBG("opcode 0x%04x status 0x%02x", opcode, cmd(buf)->status);
-
-	if (cmd(buf)->status) {
-		switch (cmd(buf)->status) {
-		case BT_HCI_ERR_CONN_LIMIT_EXCEEDED:
-			err = -ECONNREFUSED;
-			break;
-		default:
-			err = -EIO;
-			break;
-		}
-
+	err = hci_cmd_queue(opcode, net_buf_ref(buf), check, data);
+	if (err) {
 		net_buf_unref(buf);
-	} else {
-		err = 0;
-		if (rsp) {
-			*rsp = buf;
-		} else {
-			net_buf_unref(buf);
-		}
-	}
-
-	return err;
-}
-
-#if defined(CONFIG_BT_OBSERVER) || defined(CONFIG_BT_CONN)
-static const bt_addr_le_t *find_id_addr(u8_t id, const bt_addr_le_t *addr)
-{
-	if (IS_ENABLED(CONFIG_BT_SMP)) {
-		struct bt_keys *keys;
-
-		keys = bt_keys_find_irk(id, addr);
-		if (keys) {
-			BT_DBG("Identity %s matched RPA %s",
-			       bt_addr_le_str(&keys->addr),
-			       bt_addr_le_str(addr));
-			return &keys->addr;
-		}
-	}
-
-	return addr;
-}
-#endif /* CONFIG_BT_OBSERVER || CONFIG_BT_CONN */
-
-static int set_advertise_enable(bool enable)
-{
-	struct net_buf *buf;
-	int err;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_ADV_ENABLE, 1);
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	if (enable) {
-		net_buf_add_u8(buf, BT_HCI_LE_ADV_ENABLE);
-	} else {
-		net_buf_add_u8(buf, BT_HCI_LE_ADV_DISABLE);
-	}
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_ENABLE, buf, NULL);
-	if (err) {
 		return err;
 	}
 
-	atomic_set_bit_to(bt_dev.flags, BT_DEV_ADVERTISING, enable);
+	/* TODO: disallow sending sync commands from syswq altogether */
+
+	/* If the commands are processed in the syswq and we are on the
+	 * syswq, then we cannot suspend and wait. We have to send the
+	 * command from the current context.
+	 */
+	if (!IS_ENABLED(CONFIG_BT_TX_PROCESSOR_THREAD) &&
+	    k_current_get() == k_sys_work_q.thread_id) {
+		/* drain the command queue until we get to send the command of interest,
+		 * or a purge completes it instead.
+		 */
+		struct net_buf *cmd = NULL;
+		bool sent;
+
+		do {
+			cmd = cmd_tx_queue_peek();
+			LOG_DBG("process cmd %p want %p", cmd, buf);
+
+			/* Wait for the controller to accept the next command.
+			 * If it never does, the command deadline ends the wait.
+			 * The credit only wakes this thread up: a response may
+			 * have set the allowed count to zero again while the
+			 * command is still queued.
+			 */
+			sent = process_pending_cmd(K_FOREVER);
+
+			if (!cmd_admission_open()) {
+				/* The transport was closed, or the Host gave up on
+				 * the controller, while draining. The purge of the
+				 * queue has completed this command with an error,
+				 * so there is nothing left to send.
+				 */
+				break;
+			}
+		} while (cmd != NULL && (buf != cmd || !sent) && k_sem_count_get(&sync_sem) == 0U);
+	}
+
+	/* Now that we have sent the command, suspend until the LL replies.
+	 * There is no timeout here: the command deadline completes a command
+	 * that gets no response. The wait cannot fail, because nothing resets
+	 * the semaphore.
+	 */
+	(void)k_sem_take(&sync_sem, K_FOREVER);
+
+	err = -(int)cmd(buf)->err;
+
+	if (cmd_sync_gave_up(opcode, err)) {
+		net_buf_unref(buf);
+		return -ETIMEDOUT;
+	}
+
+	if (err != 0) {
+		LOG_WRN("opcode 0x%04x not completed (err %d)", opcode, err);
+		net_buf_unref(buf);
+
+		return err;
+	}
+
+	status = cmd(buf)->status;
+	if (status) {
+		LOG_WRN("opcode 0x%04x status 0x%02x %s", opcode,
+			status, bt_hci_err_to_str(status));
+		net_buf_unref(buf);
+
+		return cmd_status_to_errno(status);
+	}
+
+	LOG_DBG("rsp %p opcode 0x%04x len %u", buf, opcode, buf->len);
+
+	if (rsp) {
+		*rsp = buf;
+	} else {
+		net_buf_unref(buf);
+	}
 
 	return 0;
 }
 
-static int set_random_address(const bt_addr_t *addr)
+int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf, struct net_buf **rsp)
 {
-	struct net_buf *buf;
+	return hci_cmd_send_sync(opcode, buf, rsp, NULL, NULL);
+}
+
+int bt_hci_cmd_send_sync_checked(uint16_t opcode, struct net_buf *buf, struct net_buf **rsp,
+				 int (*check)(const void *data), const void *data)
+{
+	return hci_cmd_send_sync(opcode, buf, rsp, check, data);
+}
+
+#if defined(CONFIG_BT_CONN)
+int bt_hci_cmd_op_result(const struct bt_hci_cmd_op *op, int result)
+{
+	uint16_t opcode = op->desc->opcode;
+
+	if (cmd_sync_gave_up(opcode, result)) {
+		return -ETIMEDOUT;
+	}
+
+	if (result < 0) {
+		LOG_WRN("opcode 0x%04x not completed (err %d)", opcode, result);
+		return result;
+	}
+
+	if (result > 0) {
+		LOG_WRN("opcode 0x%04x status 0x%02x %s", opcode, result,
+			bt_hci_err_to_str((uint8_t)result));
+	}
+
+	return cmd_status_to_errno((uint8_t)result);
+}
+
+int bt_hci_cmd_op_wait(struct bt_hci_cmd_op *op)
+{
+	struct bt_future *fut = cmd_op_fut(op);
+	__maybe_unused int err;
+
+	if (op->kind != CMD_OP_KIND_FUTURE) {
+		__ASSERT_NO_MSG(false);
+		return -EINVAL;
+	}
+
+	if (!IS_ENABLED(CONFIG_BT_TX_PROCESSOR_THREAD) &&
+	    k_current_get() == k_sys_work_q.thread_id) {
+		/* The TX processor runs in this thread, so its command
+		 * processing is done from here until the operation has been
+		 * handed back. Nothing wakes this thread up when a command
+		 * buffer is freed or a command credit is given, so it polls
+		 * with short waits of one millisecond. A wait that times out
+		 * is the normal case: the loop then checks the future again.
+		 */
+		while (bt_future_wait(fut, K_NO_WAIT) != 0) {
+			bool sent;
+
+			bt_dev_lock();
+			cmd_ops_dispatch();
+			sent = process_pending_cmd(K_NO_WAIT);
+			bt_dev_unlock();
+
+			if (!sent) {
+				(void)bt_future_wait(fut, K_MSEC(1));
+			}
+		}
+	}
+
+	/* Every operation is eventually handed back, and nothing resets its
+	 * future until it is sent again.
+	 */
+	err = bt_future_wait(fut, K_FOREVER);
+	__ASSERT(err == 0, "Operation not resolved (err %d)", err);
+
+	/* The operation belongs to the caller again */
+	return bt_hci_cmd_op_result(op, fut->result);
+}
+#endif /* CONFIG_BT_CONN */
+
+int bt_hci_le_rand(void *buffer, size_t len)
+{
+	struct bt_hci_rp_le_rand *rp;
+	struct net_buf *rsp;
+	size_t count;
 	int err;
 
-	BT_DBG("%s", bt_addr_str(addr));
+	/* Check first that HCI_LE_Rand is supported */
+	if (!bt_dev_cmd_supported(BT_DEV_CMD_LE_RAND)) {
+		return -ENOTSUP;
+	}
 
-	/* Do nothing if we already have the right address */
-	if (!bt_addr_cmp(addr, &bt_dev.random_addr.a)) {
+	while (len > 0) {
+		/* Number of bytes to fill on this iteration */
+		count = MIN(len, sizeof(rp->rand));
+		/* Request the next 8 bytes over HCI */
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_RAND, NULL, &rsp);
+		if (err) {
+			return err;
+		}
+		/* Copy random data into buffer */
+		rp = (void *)rsp->data;
+		memcpy(buffer, rp->rand, count);
+
+		net_buf_unref(rsp);
+		buffer = (uint8_t *)buffer + count;
+		len -= count;
+	}
+
+	return 0;
+}
+
+int bt_hci_le_read_max_data_len(uint16_t *tx_octets, uint16_t *tx_time)
+{
+	struct bt_hci_rp_le_read_max_data_len *rp;
+	struct net_buf *rsp;
+	int err;
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_MAX_DATA_LEN, NULL, &rsp);
+	if (err) {
+		LOG_ERR("Failed to read DLE max data len");
+		return err;
+	}
+
+	rp = (void *)rsp->data;
+	*tx_octets = sys_le16_to_cpu(rp->max_tx_octets);
+	*tx_time = sys_le16_to_cpu(rp->max_tx_time);
+	net_buf_unref(rsp);
+
+	if (!IN_RANGE(*tx_octets, BT_HCI_LE_MAX_TX_OCTETS_MIN, BT_HCI_LE_MAX_TX_OCTETS_MAX)) {
+		LOG_WRN("tx_octets exceeds the valid range %u", *tx_octets);
+	}
+	if (!IN_RANGE(*tx_time, BT_HCI_LE_MAX_TX_TIME_MIN, BT_HCI_LE_MAX_TX_TIME_MAX)) {
+		LOG_WRN("tx_time exceeds the valid range %u", *tx_time);
+	}
+
+	return 0;
+}
+
+uint8_t bt_get_phy(uint8_t hci_phy)
+{
+	switch (hci_phy) {
+	case BT_HCI_LE_PHY_1M:
+		return BT_GAP_LE_PHY_1M;
+	case BT_HCI_LE_PHY_2M:
+		return BT_GAP_LE_PHY_2M;
+	case BT_HCI_LE_PHY_CODED:
+		return BT_GAP_LE_PHY_CODED;
+	case BT_HCI_LE_PHY_HDT:
+		return BT_GAP_LE_PHY_HDT;
+	default:
 		return 0;
 	}
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_RANDOM_ADDRESS, sizeof(*addr));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	net_buf_add_mem(buf, addr, sizeof(*addr));
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RANDOM_ADDRESS, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	bt_addr_copy(&bt_dev.random_addr.a, addr);
-	bt_dev.random_addr.type = BT_ADDR_LE_RANDOM;
-	return 0;
 }
 
-#if defined(CONFIG_BT_PRIVACY)
-/* this function sets new RPA only if current one is no longer valid */
-static int le_set_private_addr(u8_t id)
+int bt_get_df_cte_type(uint8_t hci_cte_type)
 {
-	bt_addr_t rpa;
-	int err;
+	switch (hci_cte_type) {
+	case BT_HCI_LE_AOA_CTE:
+		return BT_DF_CTE_TYPE_AOA;
+	case BT_HCI_LE_AOD_CTE_1US:
+		return BT_DF_CTE_TYPE_AOD_1US;
+	case BT_HCI_LE_AOD_CTE_2US:
+		return BT_DF_CTE_TYPE_AOD_2US;
+	case BT_HCI_LE_NO_CTE:
+		return BT_DF_CTE_TYPE_NONE;
+	default:
+		return BT_DF_CTE_TYPE_NONE;
+	}
+}
 
-	/* check if RPA is valid */
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_RPA_VALID)) {
-		return 0;
+#if defined(CONFIG_BT_CONN_TX)
+static void hci_num_completed_packets(struct net_buf *buf)
+{
+	struct bt_hci_evt_num_completed_packets *evt = (void *)buf->data;
+	int i;
+
+	if (sizeof(*evt) + sizeof(evt->h[0]) * evt->num_handles > buf->len) {
+		LOG_ERR("evt num_handles (=%u) too large (%zu > %u)",
+			evt->num_handles,
+			sizeof(*evt) + sizeof(evt->h[0]) * evt->num_handles,
+			buf->len);
+		return;
 	}
 
-	err = bt_rpa_create(bt_dev.irk[id], &rpa);
-	if (!err) {
-		err = set_random_address(&rpa);
-		if (!err) {
-			atomic_set_bit(bt_dev.flags, BT_DEV_RPA_VALID);
+	LOG_DBG("num_handles %u", evt->num_handles);
+
+	for (i = 0; i < evt->num_handles; i++) {
+		uint16_t handle, count;
+		struct bt_conn *conn;
+
+		handle = sys_le16_to_cpu(evt->h[i].handle);
+		count = sys_le16_to_cpu(evt->h[i].count);
+
+		LOG_DBG("handle %u count %u", handle, count);
+
+		conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_ALL);
+		if (!conn) {
+			LOG_ERR("No connection for handle %u", handle);
+			continue;
 		}
-	}
 
-	/* restart timer even if failed to set new RPA */
-	k_delayed_work_submit(&bt_dev.rpa_update, RPA_TIMEOUT);
+		bt_conn_tx_complete(conn, count);
 
-	return err;
-}
-
-static void rpa_timeout(struct k_work *work)
-{
-	int err_adv = 0, err_scan = 0;
-
-	BT_DBG("");
-
-	/* Invalidate RPA */
-	atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
-
-	/*
-	 * we need to update rpa only if advertising is ongoing, with
-	 * BT_DEV_KEEP_ADVERTISING flag is handled in disconnected event
-	 */
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-		/* make sure new address is used */
-		set_advertise_enable(false);
-		err_adv = le_set_private_addr(bt_dev.adv_id);
-		set_advertise_enable(true);
-	}
-
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_ACTIVE_SCAN)) {
-		/* TODO do we need to toggle scan? */
-		err_scan = le_set_private_addr(BT_ID_DEFAULT);
-	}
-
-	/* If both advertising and scanning is active, le_set_private_addr
-	 * will fail. In this case, set back RPA_VALID so that if either of
-	 * advertising or scanning was restarted by application then
-	 * le_set_private_addr in the public API call path will not retry
-	 * set_random_address. This is needed so as to be able to stop and
-	 * restart either of the role by the application after rpa_timeout.
-	 */
-	if (err_adv || err_scan) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_RPA_VALID);
+		bt_conn_unref(conn);
 	}
 }
-#else
-static int le_set_private_addr(u8_t id)
-{
-	bt_addr_t nrpa;
-	int err;
-
-	err = bt_rand(nrpa.val, sizeof(nrpa.val));
-	if (err) {
-		return err;
-	}
-
-	nrpa.val[5] &= 0x3f;
-
-	return set_random_address(&nrpa);
-}
-#endif
-
-#if defined(CONFIG_BT_OBSERVER)
-static int set_le_scan_enable(u8_t enable)
-{
-	struct bt_hci_cp_le_set_scan_enable *cp;
-	struct net_buf *buf;
-	int err;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_SCAN_ENABLE, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-
-	if (enable == BT_HCI_LE_SCAN_ENABLE) {
-		cp->filter_dup = atomic_test_bit(bt_dev.flags,
-						 BT_DEV_SCAN_FILTER_DUP);
-	} else {
-		cp->filter_dup = BT_HCI_LE_SCAN_FILTER_DUP_DISABLE;
-	}
-
-	cp->enable = enable;
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_SCAN_ENABLE, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	atomic_set_bit_to(bt_dev.flags, BT_DEV_SCANNING,
-			  enable == BT_HCI_LE_SCAN_ENABLE);
-
-	return 0;
-}
-#endif /* CONFIG_BT_OBSERVER */
+#endif /* CONFIG_BT_CONN_TX */
 
 #if defined(CONFIG_BT_CONN)
 static void hci_acl(struct net_buf *buf)
 {
 	struct bt_hci_acl_hdr *hdr;
-	u16_t handle, len;
+	uint16_t handle, len;
 	struct bt_conn *conn;
-	u8_t flags;
+	uint8_t flags;
 
-	BT_DBG("buf %p", buf);
-
-	BT_ASSERT(buf->len >= sizeof(*hdr));
+	LOG_DBG("buf %p", buf);
+	if (buf->len < sizeof(*hdr)) {
+		LOG_ERR("Invalid HCI ACL packet size (%u)", buf->len);
+		net_buf_unref(buf);
+		return;
+	}
 
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
 	len = sys_le16_to_cpu(hdr->len);
@@ -542,84 +2076,95 @@ static void hci_acl(struct net_buf *buf)
 	flags = bt_acl_flags(handle);
 
 	acl(buf)->handle = bt_acl_handle(handle);
-	acl(buf)->id = BT_CONN_ID_INVALID;
+	acl(buf)->index = BT_CONN_INDEX_INVALID;
 
-	BT_DBG("handle %u len %u flags %u", acl(buf)->handle, len, flags);
+	LOG_DBG("handle %u len %u flags %u", acl(buf)->handle, len, flags);
+
+	conn = bt_conn_lookup_handle(acl(buf)->handle, BT_CONN_TYPE_ALL);
+	if (!conn) {
+		LOG_ERR("Unable to find conn for handle %u", acl(buf)->handle);
+		net_buf_unref(buf);
+		return;
+	}
+
+	/* Before the length check, so that a dropped packet is reported as
+	 * completed too.
+	 */
+	acl(buf)->index = bt_conn_index(conn);
 
 	if (buf->len != len) {
-		BT_ERR("ACL data length mismatch (%u != %u)", buf->len, len);
+		LOG_ERR("ACL data length mismatch (%u != %u)", buf->len, len);
 		net_buf_unref(buf);
+		bt_conn_unref(conn);
 		return;
 	}
-
-	conn = bt_conn_lookup_handle(acl(buf)->handle);
-	if (!conn) {
-		BT_ERR("Unable to find conn for handle %u", acl(buf)->handle);
-		net_buf_unref(buf);
-		return;
-	}
-
-	acl(buf)->id = bt_conn_index(conn);
 
 	bt_conn_recv(conn, buf, flags);
 	bt_conn_unref(conn);
 }
 
-static void hci_num_completed_packets(struct net_buf *buf)
+static void hci_data_buf_overflow(struct net_buf *buf)
 {
-	struct bt_hci_evt_num_completed_packets *evt = (void *)buf->data;
-	int i;
+	struct bt_hci_evt_data_buf_overflow *evt = (void *)buf->data;
 
-	BT_DBG("num_handles %u", evt->num_handles);
-
-	for (i = 0; i < evt->num_handles; i++) {
-		u16_t handle, count;
-		struct bt_conn *conn;
-		unsigned int key;
-
-		handle = sys_le16_to_cpu(evt->h[i].handle);
-		count = sys_le16_to_cpu(evt->h[i].count);
-
-		BT_DBG("handle %u count %u", handle, count);
-
-		key = irq_lock();
-
-		conn = bt_conn_lookup_handle(handle);
-		if (!conn) {
-			BT_ERR("No connection for handle %u", handle);
-			irq_unlock(key);
-			continue;
-		}
-
-		irq_unlock(key);
-
-		while (count--) {
-			sys_snode_t *node;
-
-			key = irq_lock();
-			node = sys_slist_get(&conn->tx_pending);
-			irq_unlock(key);
-
-			if (!node) {
-				BT_ERR("packets count mismatch");
-				break;
-			}
-
-			k_fifo_put(&conn->tx_notify, node);
-			k_sem_give(bt_conn_get_pkts(conn));
-		}
-
-		bt_conn_unref(conn);
-	}
+	LOG_WRN("Data buffer overflow (link type 0x%02x)", evt->link_type);
 }
 
 #if defined(CONFIG_BT_CENTRAL)
-static int hci_le_create_conn(const struct bt_conn *conn)
+static void set_phy_conn_param(const struct bt_conn *conn,
+			       struct bt_hci_ext_conn_phy *phy)
 {
-	struct net_buf *buf;
-	struct bt_hci_cp_le_create_conn *cp;
+	phy->conn_interval_min = sys_cpu_to_le16(conn->le.interval_min);
+	phy->conn_interval_max = sys_cpu_to_le16(conn->le.interval_max);
+	phy->conn_latency = sys_cpu_to_le16(conn->le.latency);
+	phy->supervision_timeout = sys_cpu_to_le16(conn->le.timeout);
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_CREATE_CONN, sizeof(*cp));
+	phy->min_ce_len = 0;
+	phy->max_ce_len = 0;
+}
+
+/* Select the initiator filter policy for connecting to devices in the Filter Accept List, or
+ * accepted by the decision instructions.
+ */
+static uint8_t get_create_conn_filter_policy(uint32_t options)
+{
+	if (IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING)) {
+		if ((options & BT_CONN_LE_OPT_DECISIONS) != 0U) {
+			return BT_HCI_LE_CREATE_CONN_FP_DECISION_OR_FILTER;
+		}
+
+		if ((options & BT_CONN_LE_OPT_DECISIONS_ONLY) != 0U) {
+			return BT_HCI_LE_CREATE_CONN_FP_DECISION_ONLY;
+		}
+
+		if ((options & BT_CONN_LE_OPT_DECISIONS_LIST_ONLY) != 0U) {
+			return BT_HCI_LE_CREATE_CONN_FP_FILTER_AND_DECISION;
+		}
+	}
+
+	return BT_HCI_LE_CREATE_CONN_FP_FILTER;
+}
+
+int bt_le_create_conn_ext(const struct bt_conn *conn)
+{
+	struct bt_hci_cp_le_ext_create_conn *cp;
+	struct bt_hci_ext_conn_phy *phy;
+	struct bt_hci_cmd_state_set state;
+	bool use_filter = false;
+	struct net_buf *buf;
+	uint8_t own_addr_type;
+	int err;
+
+	if (IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST)) {
+		use_filter = atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT);
+	}
+
+	err = bt_id_set_create_conn_own_addr(use_filter, &own_addr_type);
+	if (err) {
+		return err;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -627,433 +2172,1231 @@ static int hci_le_create_conn(const struct bt_conn *conn)
 	cp = net_buf_add(buf, sizeof(*cp));
 	(void)memset(cp, 0, sizeof(*cp));
 
-	/* Interval == window for continuous scanning */
-	cp->scan_interval = sys_cpu_to_le16(BT_GAP_SCAN_FAST_INTERVAL);
-	cp->scan_window = cp->scan_interval;
+	if (use_filter) {
+		/* User Initiated procedure use fast scan parameters. */
+		bt_addr_le_copy(&cp->peer_addr, BT_ADDR_LE_ANY);
+		cp->filter_policy = get_create_conn_filter_policy(bt_dev.create_param.options);
+	} else {
+		const bt_addr_le_t *peer_addr = &conn->le.dst;
 
+#if defined(CONFIG_BT_SMP)
+		if (bt_dev.le.rl_entries > bt_dev.le.rl_size) {
+			/* Host resolving is used, use the RPA directly. */
+			peer_addr = &conn->le.resp_addr;
+		}
+#endif
+		bt_addr_le_copy(&cp->peer_addr, peer_addr);
+		cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_NO_FILTER;
+	}
+
+	cp->own_addr_type = own_addr_type;
+	cp->phys = 0;
+
+	if (!(bt_dev.create_param.options & BT_CONN_LE_OPT_NO_1M)) {
+		cp->phys |= BT_HCI_LE_EXT_SCAN_PHY_1M;
+		phy = net_buf_add(buf, sizeof(*phy));
+		phy->scan_interval = sys_cpu_to_le16(
+			bt_dev.create_param.interval);
+		phy->scan_window = sys_cpu_to_le16(
+			bt_dev.create_param.window);
+		set_phy_conn_param(conn, phy);
+	}
+
+	if (bt_dev.create_param.options & BT_CONN_LE_OPT_CODED) {
+		cp->phys |= BT_HCI_LE_EXT_SCAN_PHY_CODED;
+		phy = net_buf_add(buf, sizeof(*phy));
+		phy->scan_interval = sys_cpu_to_le16(
+			bt_dev.create_param.interval_coded);
+		phy->scan_window = sys_cpu_to_le16(
+			bt_dev.create_param.window_coded);
+		set_phy_conn_param(conn, phy);
+	}
+
+	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
+				  BT_DEV_INITIATING, true);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_EXT_CREATE_CONN, net_buf_take_plain(&buf), NULL);
+}
+
+int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_adv *adv,
+			     uint8_t subevent)
+{
+	struct bt_hci_cp_le_ext_create_conn_v2 *cp;
+	struct bt_hci_ext_conn_phy *phy;
+	struct bt_hci_cmd_state_set state;
+	struct net_buf *buf;
+	uint8_t own_addr_type;
+	int err;
+
+	err = bt_id_set_create_conn_own_addr(false, &own_addr_type);
+	if (err) {
+		return err;
+	}
+
+	/* There shall only be one Initiating_PHYs */
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	(void)memset(cp, 0, sizeof(*cp));
+
+	cp->subevent = subevent;
+	cp->adv_handle = adv->handle;
 	bt_addr_le_copy(&cp->peer_addr, &conn->le.resp_addr);
-	cp->own_addr_type = conn->le.init_addr.type;
+	cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_NO_FILTER;
+	cp->own_addr_type = own_addr_type;
+
+	/* The Initiating_PHY is the secondary phy of the corresponding ext adv set */
+	if (adv->options & BT_LE_ADV_OPT_CODED) {
+		cp->phys = BT_HCI_LE_EXT_SCAN_PHY_CODED;
+	} else if (adv->options & BT_LE_ADV_OPT_NO_2M) {
+		cp->phys = BT_HCI_LE_EXT_SCAN_PHY_1M;
+	} else {
+		cp->phys = BT_HCI_LE_EXT_SCAN_PHY_2M;
+	}
+
+	phy = net_buf_add(buf, sizeof(*phy));
+	(void)memset(phy, 0, sizeof(*phy));
+	set_phy_conn_param(conn, phy);
+
+	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags, BT_DEV_INITIATING, true);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_EXT_CREATE_CONN_V2, net_buf_take_plain(&buf),
+				    NULL);
+}
+
+static int bt_le_create_conn_legacy(const struct bt_conn *conn)
+{
+	struct bt_hci_cp_le_create_conn *cp;
+	struct bt_hci_cmd_state_set state;
+	bool use_filter = false;
+	struct net_buf *buf;
+	uint8_t own_addr_type;
+	int err;
+
+	if (IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST)) {
+		use_filter = atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT);
+	}
+
+	err = bt_id_set_create_conn_own_addr(use_filter, &own_addr_type);
+	if (err) {
+		return err;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	memset(cp, 0, sizeof(*cp));
+	cp->own_addr_type = own_addr_type;
+
+	if (use_filter) {
+		/* User Initiated procedure use fast scan parameters. */
+		bt_addr_le_copy(&cp->peer_addr, BT_ADDR_LE_ANY);
+		cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_FILTER;
+	} else {
+		const bt_addr_le_t *peer_addr = &conn->le.dst;
+
+#if defined(CONFIG_BT_SMP)
+		if (bt_dev.le.rl_entries > bt_dev.le.rl_size) {
+			/* Host resolving is used, use the RPA directly. */
+			peer_addr = &conn->le.resp_addr;
+		}
+#endif
+		bt_addr_le_copy(&cp->peer_addr, peer_addr);
+		cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_NO_FILTER;
+	}
+
+	cp->scan_interval = sys_cpu_to_le16(bt_dev.create_param.interval);
+	cp->scan_window = sys_cpu_to_le16(bt_dev.create_param.window);
+
 	cp->conn_interval_min = sys_cpu_to_le16(conn->le.interval_min);
 	cp->conn_interval_max = sys_cpu_to_le16(conn->le.interval_max);
 	cp->conn_latency = sys_cpu_to_le16(conn->le.latency);
 	cp->supervision_timeout = sys_cpu_to_le16(conn->le.timeout);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN, buf, NULL);
+	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
+				  BT_DEV_INITIATING, true);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN, net_buf_take_plain(&buf), NULL);
+}
+
+int bt_le_create_conn(const struct bt_conn *conn)
+{
+	if (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+	    BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		return bt_le_create_conn_ext(conn);
+	}
+
+	return bt_le_create_conn_legacy(conn);
+}
+
+int bt_le_create_conn_cancel(void)
+{
+	struct net_buf *buf;
+	struct bt_hci_cmd_state_set state;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
+				  BT_DEV_INITIATING, false);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN_CANCEL, net_buf_take_plain(&buf),
+				    NULL);
 }
 #endif /* CONFIG_BT_CENTRAL */
 
-static void hci_stack_dump(const struct k_thread *thread, void *user_data)
+int bt_hci_disconnect(uint16_t handle, uint8_t reason)
 {
-#if defined(CONFIG_THREAD_STACK_INFO)
-	stack_analyze((char *)user_data, (char *)thread->stack_info.start,
-						thread->stack_info.size);
-#endif
+	struct net_buf *buf;
+	struct bt_hci_cp_disconnect *disconn;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	disconn = net_buf_add(buf, sizeof(*disconn));
+	disconn->handle = sys_cpu_to_le16(handle);
+	disconn->reason = reason;
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_DISCONNECT, net_buf_take_plain(&buf), NULL);
 }
 
-static void hci_disconn_complete(struct net_buf *buf)
+static struct {
+	uint16_t handle;
+	uint8_t reason;
+} disconnected_handles[CONFIG_BT_MAX_CONN];
+/* The priority handler adds records while the RX work takes them */
+static struct k_spinlock disconnected_handles_lock;
+
+static void disconnected_handles_reset(void)
+{
+	(void)memset(disconnected_handles, 0, sizeof(disconnected_handles));
+}
+
+static void conn_handle_disconnected(uint16_t handle, uint8_t disconnect_reason)
+{
+	k_spinlock_key_t key = k_spin_lock(&disconnected_handles_lock);
+
+	for (int i = 0; i < ARRAY_SIZE(disconnected_handles); i++) {
+		if (disconnected_handles[i].handle == 0U) {
+			/* Use invalid connection handle bits so that connection
+			 * handle 0 can be used as a valid non-zero handle.
+			 */
+			disconnected_handles[i].handle = (uint16_t)~BT_ACL_HANDLE_MASK | handle;
+			disconnected_handles[i].reason = disconnect_reason;
+			break;
+		}
+	}
+
+	k_spin_unlock(&disconnected_handles_lock, key);
+}
+
+/* Removes a record and moves the ones after it up. As a record goes into the
+ * first free entry, the records stay in the order in which they came, and the
+ * first record with a handle is the oldest one. Two records can have the same
+ * handle when the controller gives the handle to the next connection and
+ * reports these events before the Host has handled either connection complete
+ * event:
+ *
+ * 1. LE Enhanced Connection Complete, handle H, connection 1
+ * 2. Disconnection Complete, handle H, connection 1 (record 1)
+ * 3. LE Enhanced Connection Complete, handle H, connection 2
+ * 4. Disconnection Complete, handle H, connection 2 (record 2)
+ *
+ * Event 1 takes record 1, and event 3 takes record 2.
+ */
+static void disconnected_handle_remove(size_t index)
+{
+	const size_t last_index = ARRAY_SIZE(disconnected_handles) - 1U;
+
+	(void)memmove(&disconnected_handles[index], &disconnected_handles[index + 1U],
+		      (last_index - index) * sizeof(disconnected_handles[0]));
+	disconnected_handles[last_index].handle = 0U;
+}
+
+/** @returns the disconnect reason. */
+static uint8_t conn_handle_is_disconnected(uint16_t handle)
+{
+	k_spinlock_key_t key;
+	uint8_t reason = 0U;
+
+	handle |= ~BT_ACL_HANDLE_MASK;
+	key = k_spin_lock(&disconnected_handles_lock);
+
+	ARRAY_FOR_EACH(disconnected_handles, i) {
+		if (disconnected_handles[i].handle == handle) {
+			reason = disconnected_handles[i].reason;
+			disconnected_handle_remove(i);
+			break;
+		}
+	}
+
+	k_spin_unlock(&disconnected_handles_lock, key);
+
+	return reason;
+}
+
+static void conn_handle_disconnected_drop(uint16_t handle)
+{
+	k_spinlock_key_t key;
+
+	handle |= (uint16_t)~BT_ACL_HANDLE_MASK;
+	key = k_spin_lock(&disconnected_handles_lock);
+
+	ARRAY_FOR_EACH(disconnected_handles, i) {
+		if (disconnected_handles[i].handle == handle) {
+			disconnected_handle_remove(i);
+			break;
+		}
+	}
+
+	k_spin_unlock(&disconnected_handles_lock, key);
+}
+
+#if defined(CONFIG_BT_CONN) && (CONFIG_BT_EXT_ADV_MAX_ADV_SET > 1)
+/* Leave a disconnection with the connection complete event that waits for its
+ * advertising set terminated event, see bt_dev.cached_conn_complete.
+ */
+static bool conn_complete_cached_disconnected(uint16_t handle, uint8_t reason)
+{
+	ARRAY_FOR_EACH_PTR(bt_dev.cached_conn_complete, cached) {
+		if (cached->valid && cached->disconnect_reason == BT_HCI_ERR_SUCCESS &&
+		    sys_le16_to_cpu(cached->evt.handle) == handle) {
+			cached->disconnect_reason = reason;
+			return true;
+		}
+	}
+
+	return false;
+}
+#else
+static bool conn_complete_cached_disconnected(uint16_t handle, uint8_t reason)
+{
+	ARGS_UNUSED(handle, reason);
+
+	return false;
+}
+#endif
+
+static void hci_disconn_complete_prio(struct net_buf *buf)
 {
 	struct bt_hci_evt_disconn_complete *evt = (void *)buf->data;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
 	struct bt_conn *conn;
 
-	BT_DBG("status %u handle %u reason %u", evt->status, handle,
-	       evt->reason);
+	LOG_DBG("status 0x%02x %s handle %u reason 0x%02x",
+		evt->status, bt_hci_err_to_str(evt->status), handle, evt->reason);
 
 	if (evt->status) {
 		return;
 	}
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_ALL);
+	if (conn != NULL && conn->state == BT_CONN_DISCONNECT_COMPLETE) {
+		/* The connection has had its Disconnection Complete event, so this
+		 * event is for a later connection that the controller gave the
+		 * handle. If that connection is set up already, the rest of the
+		 * event drops the record.
+		 */
+		bt_conn_unref(conn);
+		conn = NULL;
+	}
+
 	if (!conn) {
-		BT_ERR("Unable to look up conn with handle %u", handle);
-		goto advertise;
+		/* Priority disconnect complete event received before normal
+		 * connection complete event.
+		 */
+		conn_handle_disconnected(handle, evt->reason);
+		return;
 	}
 
 	conn->err = evt->reason;
 
-	/* Check stacks usage (no-ops if not enabled) */
-	k_thread_foreach(hci_stack_dump, "HCI");
-#if !defined(CONFIG_BT_RECV_IS_RX_THREAD)
-	STACK_ANALYZE("rx stack", rx_thread_stack);
-#endif
-	STACK_ANALYZE("tx stack", tx_thread_stack);
+	bt_conn_set_state(conn, BT_CONN_DISCONNECT_COMPLETE);
+	bt_conn_unref(conn);
+}
 
+/* The second half of a disconnection, after BT_CONN_DISCONNECT_COMPLETE.
+ * Releases the caller's reference.
+ */
+static void hci_conn_disconnected(struct bt_conn *conn)
+{
 	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-	conn->handle = 0U;
 
-	if (conn->type != BT_CONN_TYPE_LE) {
-#if defined(CONFIG_BT_BREDR)
-		if (conn->type == BT_CONN_TYPE_SCO) {
-			bt_sco_cleanup(conn);
+	if (!bt_conn_is_le(conn)) {
+#if defined(CONFIG_BT_CLASSIC)
+		if (bt_conn_is_sco(conn)) {
+			bt_sco_cleanup(bt_conn_take(&conn));
 			return;
 		}
 		/*
 		 * If only for one connection session bond was set, clear keys
 		 * database row for this connection.
 		 */
-		if (conn->type == BT_CONN_TYPE_BR &&
-		    atomic_test_and_clear_bit(conn->flags, BT_CONN_BR_NOBOND)) {
-			bt_keys_link_key_clear(conn->br.link_key);
+		if (bt_conn_is_br(conn) && conn->br.link_key != NULL) {
+			/*
+			 * If the connection link is paired but not bond, remove
+			 * the link key upon disconnection.
+			 */
+			if (atomic_test_and_clear_bit(conn->flags, BT_CONN_BR_NOBOND)) {
+				bt_keys_link_key_clear(conn->br.link_key);
+			}
+
+			conn->br.link_key->enc_key_size = 0;
 		}
 #endif
 		bt_conn_unref(conn);
 		return;
 	}
 
-#if defined(CONFIG_BT_CENTRAL)
+#if defined(CONFIG_BT_CENTRAL) && !defined(CONFIG_BT_FILTER_ACCEPT_LIST)
 	if (atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT)) {
-		bt_conn_set_state(conn, BT_CONN_CONNECT_SCAN);
-		bt_le_scan_update(false);
+		bt_conn_set_state(conn, BT_CONN_SCAN_BEFORE_INITIATING);
+		/* Just a best-effort check if the scanner should be started. */
+		int err = bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+
+		if (err) {
+			LOG_WRN("Error while updating the scanner (%d)", err);
+		}
 	}
-#endif /* CONFIG_BT_CENTRAL */
+#endif /* defined(CONFIG_BT_CENTRAL) && !defined(CONFIG_BT_FILTER_ACCEPT_LIST) */
 
 	bt_conn_unref(conn);
-
-advertise:
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_KEEP_ADVERTISING) &&
-	    !atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-		if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
-		    !BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
-			le_set_private_addr(bt_dev.adv_id);
-		}
-
-		set_advertise_enable(true);
-	}
 }
 
-static int hci_le_read_remote_features(struct bt_conn *conn)
+void bt_hci_conn_disconnected(struct bt_conn *conn, uint8_t reason)
+{
+	if (conn->state == BT_CONN_DISCONNECTED) {
+		/* bt_disable() from a callback has torn the connection down */
+		bt_conn_unref(conn);
+		return;
+	}
+
+	if (conn->state != BT_CONN_DISCONNECT_COMPLETE) {
+		/* The priority handler ran before the connection was set up */
+		conn->err = reason;
+		bt_conn_set_state(conn, BT_CONN_DISCONNECT_COMPLETE);
+	}
+
+	hci_conn_disconnected(conn);
+}
+
+static void hci_disconn_complete(struct net_buf *buf)
+{
+	const struct bt_hci_evt_disconn_complete *evt = (void *)buf->data;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+	struct bt_conn *conn;
+
+	LOG_DBG("status 0x%02x %s handle %u reason 0x%02x", evt->status,
+		bt_hci_err_to_str(evt->status), handle, evt->reason);
+
+	if (evt->status != BT_HCI_ERR_SUCCESS) {
+		/* The link is still up */
+		LOG_ERR("Disconnecting handle %u failed, status 0x%02x", handle, evt->status);
+		return;
+	}
+
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_ALL);
+	if (conn == NULL) {
+		/* No connection complete event took what the priority handler
+		 * recorded for the handle, and none will.
+		 */
+		conn_handle_disconnected_drop(handle);
+
+		if (!conn_complete_cached_disconnected(handle, evt->reason)) {
+			LOG_WRN("Unable to look up conn with handle %u", handle);
+		}
+
+		return;
+	}
+
+	/* A connection in the disconnect-complete state has no record left: the
+	 * priority handler saw it, or its connection complete event took the
+	 * record. A record for the handle then belongs to a later connection.
+	 * For any other connection the connection complete event did not take
+	 * what the priority handler kept: the BR/EDR handler does not look for it,
+	 * and the priority handler can run between the record check of the LE
+	 * handler and the connected state, with several CPUs or a receive thread at
+	 * a meta-IRQ priority. The connection then goes down after its connected
+	 * callback, like a connection that is lost right after it is connected.
+	 */
+	if (conn->state != BT_CONN_DISCONNECT_COMPLETE) {
+		conn_handle_disconnected_drop(handle);
+	}
+
+	bt_hci_conn_disconnected(conn, evt->reason);
+}
+
+void bt_hci_conn_lost(struct bt_conn *conn)
+{
+	hci_conn_disconnected(bt_conn_ref(conn));
+}
+
+int bt_hci_le_read_remote_features(struct bt_conn *conn)
 {
 	struct bt_hci_cp_le_read_remote_features *cp;
 	struct net_buf *buf;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_READ_REMOTE_FEATURES,
-				sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
-	bt_hci_cmd_send(BT_HCI_OP_LE_READ_REMOTE_FEATURES, buf);
+	/* Results in BT_HCI_EVT_LE_REMOTE_FEAT_COMPLETE */
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_REMOTE_FEATURES, net_buf_take_plain(&buf),
+				    NULL);
+}
 
-	return 0;
+int bt_hci_read_remote_version(struct bt_conn *conn)
+{
+	struct bt_hci_cp_read_remote_version_info *cp;
+	struct net_buf *buf;
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		return -ENOTCONN;
+	}
+
+	/* Remote version cannot change. */
+	if (atomic_test_bit(conn->flags, BT_CONN_AUTO_VERSION_INFO)) {
+		return 0;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->handle = sys_cpu_to_le16(conn->handle);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_READ_REMOTE_VERSION_INFO, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 /* LE Data Length Change Event is optional so this function just ignore
  * error and stack will continue to use default values.
  */
-static void hci_le_set_data_len(struct bt_conn *conn)
+int bt_le_set_data_len(struct bt_conn *conn, uint16_t tx_octets, uint16_t tx_time)
 {
-	struct bt_hci_rp_le_read_max_data_len *rp;
 	struct bt_hci_cp_le_set_data_len *cp;
-	struct net_buf *buf, *rsp;
-	u16_t tx_octets, tx_time;
-	int err;
+	struct net_buf *buf;
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_MAX_DATA_LEN, NULL, &rsp);
-	if (err) {
-		BT_ERR("Failed to read DLE max data len");
-		return;
-	}
-
-	rp = (void *)rsp->data;
-	tx_octets = sys_le16_to_cpu(rp->max_tx_octets);
-	tx_time = sys_le16_to_cpu(rp->max_tx_time);
-	net_buf_unref(rsp);
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_DATA_LEN, sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
-		BT_ERR("Failed to create LE Set Data Length Command");
-		return;
+		return -ENOBUFS;
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
 	cp->tx_octets = sys_cpu_to_le16(tx_octets);
 	cp->tx_time = sys_cpu_to_le16(tx_time);
-	err = bt_hci_cmd_send(BT_HCI_OP_LE_SET_DATA_LEN, buf);
-	if (err) {
-		BT_ERR("Failed to send LE Set Data Length Command");
-	}
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DATA_LEN, net_buf_take_plain(&buf), NULL);
 }
 
-static int hci_le_set_phy(struct bt_conn *conn)
+#if defined(CONFIG_BT_USER_PHY_UPDATE)
+static int hci_le_read_phy(struct bt_conn *conn)
 {
-	struct bt_hci_cp_le_set_phy *cp;
-	struct net_buf *buf;
+	struct bt_hci_cp_le_read_phy *cp;
+	struct bt_hci_rp_le_read_phy *rp;
+	struct net_buf *buf, *rsp;
+	int err;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_PHY, sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
 	cp->handle = sys_cpu_to_le16(conn->handle);
-	cp->all_phys = 0U;
-	cp->tx_phys = BT_HCI_LE_PHY_PREFER_2M;
-	cp->rx_phys = BT_HCI_LE_PHY_PREFER_2M;
-	cp->phy_opts = BT_HCI_LE_PHY_CODED_ANY;
-	bt_hci_cmd_send(BT_HCI_OP_LE_SET_PHY, buf);
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_PHY, net_buf_take_plain(&buf), &rsp);
+	if (err) {
+		return err;
+	}
+
+	rp = (void *)rsp->data;
+	conn->le.phy.tx_phy = bt_get_phy(rp->tx_phy);
+	conn->le.phy.rx_phy = bt_get_phy(rp->rx_phy);
+	net_buf_unref(rsp);
 
 	return 0;
 }
+#endif /* defined(CONFIG_BT_USER_PHY_UPDATE) */
 
-static void slave_update_conn_param(struct bt_conn *conn)
+/* Prepare the PHY preferences for a LE Set (Default) PHY command.
+ *
+ * A v7.0 Controller that supports HDT may move the link to the HDT PHY when the Host has no
+ * preference in both directions. As the Host does not request HDT yet, replace "no preference"
+ * in both directions with an explicit set of the GFSK PHYs that the Controller supports.
+ *
+ * A preference in one direction only can be left as the application asked: a link uses the HDT
+ * PHY or a GFSK PHY in both directions, never one of each (Core 7.0, [Vol 6] Part B, Section
+ * 5.1.10), so an explicit GFSK preference in one direction keeps the whole link on a GFSK PHY.
+ *
+ * The HDT feature bit is on LE feature page 1, which is not always read, so this is done for
+ * every v7.0 or later Controller. It is not done for older Controllers, which can not support
+ * HDT. Before the first LE Set Default PHY the Controller default is already explicit (1M, plus
+ * 2M if supported). The caller rejects non-GFSK preference bits, so no masking is needed here.
+ */
+static void phy_prefs_prepare(uint8_t *all_phys, uint8_t *pref_tx_phy, uint8_t *pref_rx_phy)
 {
-	if (!IS_ENABLED(CONFIG_BT_PERIPHERAL)) {
+	uint8_t gfsk;
+
+	if (bt_dev.hci_version < BT_HCI_VERSION_7_0) {
 		return;
 	}
 
-	/* don't start timer again on PHY update etc */
-	if (atomic_test_bit(conn->flags, BT_CONN_SLAVE_PARAM_UPDATE)) {
+	if ((*all_phys & (BT_HCI_LE_PHY_TX_ANY | BT_HCI_LE_PHY_RX_ANY)) !=
+	    (BT_HCI_LE_PHY_TX_ANY | BT_HCI_LE_PHY_RX_ANY)) {
 		return;
 	}
 
-	/*
-	 * Core 4.2 Vol 3, Part C, 9.3.12.2
-	 * The Peripheral device should not perform a Connection Parameter
-	 * Update procedure within 5 s after establishing a connection.
-	 */
-	k_delayed_work_submit(&conn->le.update_work, CONN_UPDATE_TIMEOUT);
+	gfsk = BT_HCI_LE_PHY_PREFER_1M;
+
+	if (BT_FEAT_LE_PHY_2M(bt_dev.le.features)) {
+		gfsk |= BT_HCI_LE_PHY_PREFER_2M;
+	}
+
+	if (BT_FEAT_LE_PHY_CODED(bt_dev.le.features)) {
+		gfsk |= BT_HCI_LE_PHY_PREFER_CODED;
+	}
+
+	*all_phys &= ~(BT_HCI_LE_PHY_TX_ANY | BT_HCI_LE_PHY_RX_ANY);
+	*pref_tx_phy = gfsk;
+	*pref_rx_phy = gfsk;
 }
 
-#if defined(CONFIG_BT_SMP)
-static void update_pending_id(struct bt_keys *keys, void *data)
+int bt_le_set_default_phy(uint8_t all_phys, uint8_t pref_tx_phy, uint8_t pref_rx_phy)
 {
-	if (keys->flags & BT_KEYS_ID_PENDING_ADD) {
-		keys->flags &= ~BT_KEYS_ID_PENDING_ADD;
-		bt_id_add(keys);
-		return;
+	struct bt_hci_cp_le_set_default_phy *cp;
+	struct net_buf *buf;
+
+	phy_prefs_prepare(&all_phys, &pref_tx_phy, &pref_rx_phy);
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
 	}
 
-	if (keys->flags & BT_KEYS_ID_PENDING_DEL) {
-		keys->flags &= ~BT_KEYS_ID_PENDING_DEL;
-		bt_id_del(keys);
-		return;
-	}
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->all_phys = all_phys;
+	cp->tx_phys = pref_tx_phy;
+	cp->rx_phys = pref_rx_phy;
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_DEFAULT_PHY, net_buf_take_plain(&buf), NULL);
 }
-#endif
 
-static struct bt_conn *find_pending_connect(bt_addr_le_t *peer_addr)
+int bt_le_set_phy(struct bt_conn *conn, uint8_t all_phys,
+		  uint8_t pref_tx_phy, uint8_t pref_rx_phy, uint8_t phy_opts)
+{
+	struct bt_hci_cp_le_set_phy *cp;
+	struct net_buf *buf;
+
+	phy_prefs_prepare(&all_phys, &pref_tx_phy, &pref_rx_phy);
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->handle = sys_cpu_to_le16(conn->handle);
+	cp->all_phys = all_phys;
+	cp->tx_phys = pref_tx_phy;
+	cp->rx_phys = pref_rx_phy;
+	cp->phy_opts = phy_opts;
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PHY, net_buf_take_plain(&buf), NULL);
+}
+
+static struct bt_conn *find_pending_connect(uint8_t role, const bt_addr_le_t *peer_addr,
+					    const struct bt_le_ext_adv *ext_adv)
 {
 	struct bt_conn *conn;
 
 	/*
 	 * Make lookup to check if there's a connection object in
-	 * CONNECT or DIR_ADV state associated with passed peer LE address.
+	 * CONNECT or CONNECT_AUTO state associated with passed peer LE address.
 	 */
-	conn = bt_conn_lookup_state_le(peer_addr, BT_CONN_CONNECT);
-	if (conn) {
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && role == BT_HCI_ROLE_CENTRAL) {
+		conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, peer_addr,
+					       BT_CONN_INITIATING);
+		if (IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST) && !conn) {
+			conn = bt_conn_lookup_state_le(BT_ID_DEFAULT,
+						       BT_ADDR_LE_NONE,
+						       BT_CONN_INITIATING_FILTER_LIST);
+		}
+
 		return conn;
 	}
 
-	return bt_conn_lookup_state_le(peer_addr, BT_CONN_CONNECT_DIR_ADV);
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && role == BT_HCI_ROLE_PERIPHERAL) {
+		/* Do not fall back between directed and undirected pending connections
+		 * when the terminating advertising set is known. Such a fallback can
+		 * consume a reservation belonging to another active set.
+		 */
+		if (ext_adv != NULL) {
+			if (bt_addr_le_eq(&ext_adv->target_addr, BT_ADDR_LE_ANY)) {
+				/* Having multiple same-identity undirected reservations and
+				 * finding the first one that might not have been the one that
+				 * was used to initiate the connection is not a problem.
+				 * Undirected reservations have no advertising-set association
+				 * or per-set state, so any matching reservation can
+				 * be consumed; one remains for each other enabled set.
+				 */
+				return bt_conn_lookup_state_le(ext_adv->id, BT_ADDR_LE_NONE,
+							       BT_CONN_ADV_CONNECTABLE);
+			}
+
+			return bt_conn_lookup_state_le(ext_adv->id, &ext_adv->target_addr,
+						       BT_CONN_ADV_DIR_CONNECTABLE);
+		}
+
+		/* In case there is no advertising handle, there can be at most one
+		 * relevant peripheral advertiser. This is the case for legacy
+		 * advertising, or when the controller does not support extended
+		 * advertising. In this case, we can fall back to the legacy lookup
+		 * behaviour.
+		 */
+		conn = bt_conn_lookup_state_le(bt_dev.adv_conn_id, peer_addr,
+					       BT_CONN_ADV_DIR_CONNECTABLE);
+		if (!conn) {
+			conn = bt_conn_lookup_state_le(bt_dev.adv_conn_id,
+						       BT_ADDR_LE_NONE,
+						       BT_CONN_ADV_CONNECTABLE);
+		}
+
+		return conn;
+	}
+
+	return NULL;
+}
+
+static void le_conn_complete_cancel(uint8_t err)
+{
+	int ret;
+	struct bt_conn *conn;
+
+	/* Handle create connection cancel.
+	 *
+	 * There is no need to check ID address as only one
+	 * connection in central role can be in pending state.
+	 */
+	conn = find_pending_connect(BT_HCI_ROLE_CENTRAL, NULL, NULL);
+	if (!conn) {
+		LOG_ERR("No pending central connection");
+		return;
+	}
+
+	if (atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT)) {
+		if (!IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST)) {
+			/* Restart passive scanner for device */
+			bt_conn_set_state(conn, BT_CONN_SCAN_BEFORE_INITIATING);
+		} else {
+			/* Restart FAL initiator after RPA timeout. */
+			ret = bt_le_create_conn(conn);
+			if (ret) {
+				LOG_ERR("Failed to restart initiator");
+			}
+		}
+	} else {
+		int busy_status = k_work_delayable_busy_get(&conn->deferred_work);
+
+		if (!(busy_status & (K_WORK_QUEUED | K_WORK_DELAYED))) {
+			LOG_WRN("Connection creation timeout triggered");
+			conn->err = err;
+			bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+		} else {
+			/* Restart initiator after RPA timeout. */
+			ret = bt_le_create_conn(conn);
+			if (ret) {
+				LOG_ERR("Failed to restart initiator");
+			}
+		}
+	}
+
+	bt_conn_unref(conn);
+}
+
+static void le_conn_complete_adv_timeout(void)
+{
+	if (!(IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+	      BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+		struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
+		struct bt_conn *conn;
+
+		/* Handle advertising timeout after high duty cycle directed
+		 * advertising.
+		 */
+
+		atomic_clear_bit(adv->flags, BT_ADV_ENABLED);
+
+		if (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+		    !BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+			/* No advertising set terminated event, must be a
+			 * legacy advertiser set.
+			 */
+			bt_le_adv_delete_legacy();
+		}
+
+		/* There is no need to check ID address as only one
+		 * connection in peripheral role can be in pending state.
+		 */
+		conn = find_pending_connect(BT_HCI_ROLE_PERIPHERAL, NULL, NULL);
+		if (!conn) {
+			LOG_ERR("No pending peripheral connection");
+			return;
+		}
+
+		conn->err = BT_HCI_ERR_ADV_TIMEOUT;
+		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+
+		bt_conn_unref(conn);
+	} else if (bt_drv_quirk_no_adv_term_on_dir_timeout()) {
+		/* No LE Advertising Set Terminated event follows to end the advertising set */
+		bt_le_adv_high_duty_timeout();
+	}
 }
 
 static void enh_conn_complete(struct bt_hci_evt_le_enh_conn_complete *evt)
 {
-	u16_t handle = sys_le16_to_cpu(evt->handle);
-	bt_addr_le_t peer_addr, id_addr;
 	struct bt_conn *conn;
-	int err;
 
-	BT_DBG("status %u handle %u role %u %s", evt->status, handle,
-	       evt->role, bt_addr_le_str(&evt->peer_addr));
+#if defined(CONFIG_BT_CONN) && (CONFIG_BT_EXT_ADV_MAX_ADV_SET > 1)
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) &&
+		evt->role == BT_HCI_ROLE_PERIPHERAL &&
+		evt->status == BT_HCI_ERR_SUCCESS &&
+		(IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+				BT_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
 
-#if defined(CONFIG_BT_SMP)
-	if (atomic_test_and_clear_bit(bt_dev.flags, BT_DEV_ID_PENDING)) {
-		bt_keys_foreach(BT_KEYS_IRK, update_pending_id, NULL);
+		/* Cache the connection complete event. Process it later.
+		 * See bt_dev.cached_conn_complete.
+		 */
+		for (int i = 0; i < ARRAY_SIZE(bt_dev.cached_conn_complete); i++) {
+			if (!bt_dev.cached_conn_complete[i].valid) {
+				(void)memcpy(&bt_dev.cached_conn_complete[i].evt,
+					evt,
+					sizeof(struct bt_hci_evt_le_enh_conn_complete));
+				bt_dev.cached_conn_complete[i].disconnect_reason =
+					BT_HCI_ERR_SUCCESS;
+				bt_dev.cached_conn_complete[i].valid = true;
+				return;
+			}
+		}
+
+		__ASSERT(false, "No more cache entries available."
+				"This should not happen by design");
+
+		return;
 	}
 #endif
-
-	if (evt->status) {
-		/*
-		 * If there was an error we are only interested in pending
-		 * connection. There is no need to check ID address as
-		 * only one connection can be in that state.
-		 *
-		 * Depending on error code address might not be valid anyway.
-		 */
-		conn = find_pending_connect(NULL);
-		if (!conn) {
-			return;
-		}
-
-		conn->err = evt->status;
-
-		if (IS_ENABLED(CONFIG_BT_PERIPHERAL)) {
-			/*
-			 * Handle advertising timeout after high duty directed
-			 * advertising.
-			 */
-			if (conn->err == BT_HCI_ERR_ADV_TIMEOUT) {
-				atomic_clear_bit(bt_dev.flags,
-						 BT_DEV_ADVERTISING);
-				bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-
-				goto done;
-			}
-		}
-
-		if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
-			/*
-			 * Handle cancellation of outgoing connection attempt.
-			 */
-			if (conn->err == BT_HCI_ERR_UNKNOWN_CONN_ID) {
-				/* We notify before checking autoconnect flag
-				 * as application may choose to change it from
-				 * callback.
-				 */
-				bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-
-				/* Check if device is marked for autoconnect. */
-				if (atomic_test_bit(conn->flags,
-						    BT_CONN_AUTO_CONNECT)) {
-					bt_conn_set_state(conn,
-							  BT_CONN_CONNECT_SCAN);
-				}
-
-				goto done;
-			}
-		}
-
-		BT_WARN("Unexpected status 0x%02x", evt->status);
-
+	conn = bt_hci_le_enh_conn_complete(evt, NULL, BT_HCI_ERR_SUCCESS);
+	if (conn != NULL) {
 		bt_conn_unref(conn);
-
-		return;
 	}
+}
 
-	bt_addr_le_copy(&id_addr, &evt->peer_addr);
-
-	/* Translate "enhanced" identity address type to normal one */
-	if (id_addr.type == BT_ADDR_LE_PUBLIC_ID ||
-	    id_addr.type == BT_ADDR_LE_RANDOM_ID) {
-		id_addr.type -= BT_ADDR_LE_PUBLIC_ID;
-		bt_addr_copy(&peer_addr.a, &evt->peer_rpa);
-		peer_addr.type = BT_ADDR_LE_RANDOM;
+static void translate_addrs(bt_addr_le_t *peer_addr, bt_addr_le_t *id_addr,
+			    const struct bt_hci_evt_le_enh_conn_complete *evt, uint8_t id)
+{
+	if (bt_addr_le_is_resolved(&evt->peer_addr)) {
+		bt_addr_le_copy_resolved(id_addr, &evt->peer_addr);
+		bt_addr_le_copy_addr(peer_addr, &evt->peer_rpa, BT_ADDR_LE_RANDOM);
 	} else {
-		bt_addr_le_copy(&peer_addr, &evt->peer_addr);
+		bt_addr_le_copy(id_addr, bt_lookup_id_addr(id, &evt->peer_addr));
+		bt_addr_le_copy(peer_addr, &evt->peer_addr);
 	}
+}
 
-	conn = find_pending_connect(&id_addr);
-
-	if (evt->role == BT_CONN_ROLE_SLAVE) {
-		/*
-		 * clear advertising even if we are not able to add connection
-		 * object to keep host in sync with controller state
-		 */
-		atomic_clear_bit(bt_dev.flags, BT_DEV_ADVERTISING);
-
-		/* only for slave we may need to add new connection */
-		if (!conn) {
-			conn = bt_conn_add_le(&id_addr);
-		}
-	}
-
-	if (!conn) {
-		BT_ERR("Unable to add new conn for handle %u", handle);
-		return;
-	}
-
-	conn->handle = handle;
-	bt_addr_le_copy(&conn->le.dst, &id_addr);
-	conn->le.interval = sys_le16_to_cpu(evt->interval);
+static void update_conn(struct bt_conn *conn, const bt_addr_le_t *id_addr,
+			const struct bt_hci_evt_le_enh_conn_complete *evt)
+{
+	conn->handle = sys_le16_to_cpu(evt->handle);
+	bt_addr_le_copy(&conn->le.dst, id_addr);
+	conn->le.interval_us = sys_le16_to_cpu(evt->interval) * BT_HCI_LE_INTERVAL_UNIT_US;
 	conn->le.latency = sys_le16_to_cpu(evt->latency);
 	conn->le.timeout = sys_le16_to_cpu(evt->supv_timeout);
 	conn->role = evt->role;
 	conn->err = 0U;
 
+#if defined(CONFIG_BT_USER_DATA_LEN_UPDATE)
+	conn->le.data_len.tx_max_len = BT_GAP_DATA_LEN_DEFAULT;
+	conn->le.data_len.tx_max_time = BT_GAP_DATA_TIME_DEFAULT;
+	conn->le.data_len.rx_max_len = BT_GAP_DATA_LEN_DEFAULT;
+	conn->le.data_len.rx_max_time = BT_GAP_DATA_TIME_DEFAULT;
+#endif
+#if defined(CONFIG_BT_SUBRATING)
+	conn->le.subrate.factor = 1; /* No subrating. */
+	conn->le.subrate.continuation_number = 0;
+#endif
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+	conn->le.mic_length = BT_HCI_ENC_MIC_LENGTH_32BIT;
+	conn->le.key_schedule = BT_HCI_KEY_SCHEDULE_NONE;
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+}
+
+struct bt_conn *bt_hci_le_enh_conn_complete(struct bt_hci_evt_le_enh_conn_complete *evt,
+					    const struct bt_le_ext_adv *ext_adv,
+					    uint8_t cached_disconnect_reason)
+{
+	__ASSERT_NO_MSG(evt->status == BT_HCI_ERR_SUCCESS);
+
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+	bt_addr_le_t peer_addr, id_addr;
+	struct bt_conn *conn;
+	uint8_t id;
+
+	LOG_DBG("status 0x%02x %s handle %u role %u peer %s%s peer RPA %s",
+		evt->status, bt_hci_err_to_str(evt->status), handle,
+		evt->role, bt_addr_le_str(&evt->peer_addr),
+		bt_addr_le_is_resolved(&evt->peer_addr) ? " (resolved)" : "",
+		bt_addr_str(&evt->peer_rpa));
+	LOG_DBG("local RPA %s", bt_addr_str(&evt->local_rpa));
+
+#if defined(CONFIG_BT_SMP)
+	bt_id_pending_keys_update();
+#endif
+
+	id = BT_ID_DEFAULT;
+	if (evt->role == BT_HCI_ROLE_PERIPHERAL) {
+		id = ext_adv != NULL ? ext_adv->id : bt_dev.adv_conn_id;
+	}
+	translate_addrs(&peer_addr, &id_addr, evt, id);
+
+	conn = find_pending_connect(evt->role, &id_addr, ext_adv);
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) &&
+	    evt->role == BT_HCI_ROLE_CENTRAL) {
+		/* Clear initiating even if we are not able to add connection
+		 * object to keep the host in sync with controller state.
+		 */
+		atomic_clear_bit(bt_dev.flags, BT_DEV_INITIATING);
+	}
+
+	if (!conn) {
+		LOG_ERR("No pending conn for peer %s%s", bt_addr_le_str(&evt->peer_addr),
+			bt_addr_le_is_resolved(&evt->peer_addr) ? " (resolved)" : "");
+		bt_hci_disconnect(handle, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		return NULL;
+	}
+
+	update_conn(conn, &id_addr, evt);
+
+#if defined(CONFIG_BT_USER_PHY_UPDATE)
+	conn->le.phy.tx_phy = BT_GAP_LE_PHY_1M;
+	conn->le.phy.rx_phy = BT_GAP_LE_PHY_1M;
+#endif
 	/*
 	 * Use connection address (instead of identity address) as initiator
-	 * or responder address. Only slave needs to be updated. For master all
+	 * or responder address. Only peripheral needs to be updated. For central all
 	 * was set during outgoing connection creation.
 	 */
-	if (conn->role == BT_HCI_ROLE_SLAVE) {
-		conn->id = bt_dev.adv_id;
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) &&
+	    conn->role == BT_HCI_ROLE_PERIPHERAL) {
 		bt_addr_le_copy(&conn->le.init_addr, &peer_addr);
 
-		if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-			bt_addr_copy(&conn->le.resp_addr.a, &evt->local_rpa);
-			conn->le.resp_addr.type = BT_ADDR_LE_RANDOM;
+		if (!(IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+		      BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+			struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
+
+			if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
+			    !atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY)) {
+				if (!bt_addr_eq(&evt->local_rpa, BT_ADDR_ANY)) {
+					bt_addr_le_copy_addr(&conn->le.resp_addr,
+							     &evt->local_rpa,
+							     BT_ADDR_LE_RANDOM);
+				} else {
+					bt_addr_le_copy_addr(&conn->le.resp_addr,
+							     &bt_dev.random_addr,
+							     BT_ADDR_LE_RANDOM);
+				}
+			} else {
+				bt_addr_le_copy(&conn->le.resp_addr,
+						&bt_dev.id_addr[conn->id]);
+			}
 		} else {
-			bt_addr_le_copy(&conn->le.resp_addr,
-					&bt_dev.id_addr[conn->id]);
+			/* Copy the local RPA and handle this in advertising set
+			 * terminated event.
+			 */
+			bt_addr_le_copy_addr(&conn->le.resp_addr, &evt->local_rpa,
+					     BT_ADDR_LE_RANDOM);
 		}
 
-		/* if the controller supports, lets advertise for another
-		 * slave connection.
-		 * check for connectable advertising state is sufficient as
-		 * this is how this le connection complete for slave occurred.
-		 */
-		if (atomic_test_bit(bt_dev.flags, BT_DEV_KEEP_ADVERTISING) &&
-		    BT_LE_STATES_SLAVE_CONN_ADV(bt_dev.le.states)) {
-			if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-				le_set_private_addr(bt_dev.adv_id);
-			}
-
-			set_advertise_enable(true);
+		if (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+		    !BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+			/* No advertising set terminated event, must be a
+			 * legacy advertiser set.
+			 */
+			bt_le_adv_delete_legacy();
 		}
 	}
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) &&
+	    conn->role == BT_HCI_ROLE_CENTRAL) {
+		bt_addr_le_copy(&conn->le.resp_addr, &peer_addr);
+
+		if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+			if (!bt_addr_eq(&evt->local_rpa, BT_ADDR_ANY)) {
+				bt_addr_le_copy_addr(&conn->le.init_addr,
+						     &evt->local_rpa, BT_ADDR_LE_RANDOM);
+			} else {
+				bt_addr_le_copy_addr(&conn->le.init_addr,
+						     &bt_dev.random_addr, BT_ADDR_LE_RANDOM);
+			}
+		} else {
+			bt_addr_le_copy(&conn->le.init_addr,
+					&bt_dev.id_addr[conn->id]);
+		}
+	}
+
+#if defined(CONFIG_BT_USER_PHY_UPDATE)
+	if (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+	    BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		int err;
+
+		err = hci_le_read_phy(conn);
+		if (err) {
+			LOG_WRN("Failed to read PHY (%d)", err);
+		}
+	}
+#endif /* defined(CONFIG_BT_USER_PHY_UPDATE) */
+
+	/* Checked after the commands above, during which the controller may
+	 * have reported a disconnection.
+	 */
+	const uint8_t disconnect_reason = cached_disconnect_reason != BT_HCI_ERR_SUCCESS
+						  ? cached_disconnect_reason
+						  : conn_handle_is_disconnected(handle);
 
 	bt_conn_set_state(conn, BT_CONN_CONNECTED);
 
-	/*
-	 * it is possible that connection was disconnected directly from
-	 * connected callback so we must check state before doing connection
-	 * parameters update
+	if (disconnect_reason) {
+		/* Mark the connection as already disconnected before calling
+		 * the connected callback, so that the application cannot
+		 * start sending packets
+		 */
+		conn->err = disconnect_reason;
+		bt_conn_set_state(conn, BT_CONN_DISCONNECT_COMPLETE);
+	}
+
+	bt_conn_connected(conn);
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && conn->role == BT_HCI_ROLE_CENTRAL) {
+		int err;
+
+		/* Just a best-effort check if the scanner should be started. */
+		err = bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+		if (err) {
+			LOG_WRN("Error while updating the scanner (%d)", err);
+		}
+	}
+
+	return conn;
+}
+
+#if defined(CONFIG_BT_PER_ADV_SYNC_RSP)
+void bt_hci_le_enh_conn_complete_sync(struct bt_hci_evt_le_enh_conn_complete_v2 *evt,
+				      struct bt_le_per_adv_sync *sync)
+{
+	__ASSERT_NO_MSG(evt->status == BT_HCI_ERR_SUCCESS);
+
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+	/* Read before anything that can wait, logging included, after which
+	 * the sync object could be another sync's
 	 */
-	if (conn->state != BT_CONN_CONNECTED) {
-		goto done;
+	__maybe_unused const uint8_t sync_phy = sync->phy;
+	bt_addr_le_t peer_addr, id_addr;
+	struct bt_conn *conn;
+
+	if (!sync->num_subevents) {
+		LOG_ERR("Unexpected connection complete event");
+
+		return;
 	}
 
-	if ((evt->role == BT_HCI_ROLE_MASTER) ||
-	    BT_FEAT_LE_SLAVE_FEATURE_XCHG(bt_dev.le.features)) {
-		err = hci_le_read_remote_features(conn);
-		if (!err) {
-			goto done;
-		}
+	conn = bt_conn_add_le(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+	if (!conn) {
+		LOG_ERR("Unable to allocate connection");
+		/* Tell the controller to disconnect to keep it in sync with
+		 * the host state and avoid a "rogue" connection.
+		 */
+		bt_hci_disconnect(handle, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+
+		return;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_AUTO_PHY_UPDATE) &&
-	    BT_FEAT_LE_PHY_2M(bt_dev.le.features)) {
-		err = hci_le_set_phy(conn);
-		if (!err) {
-			atomic_set_bit(conn->flags, BT_CONN_AUTO_PHY_UPDATE);
-			goto done;
-		}
+	LOG_DBG("status 0x%02x %s handle %u role %u peer %s%s peer RPA %s",
+		evt->status, bt_hci_err_to_str(evt->status), handle,
+		evt->role, bt_addr_le_str(&evt->peer_addr),
+		bt_addr_le_is_resolved(&evt->peer_addr) ? " (resolved)" : "",
+		bt_addr_str(&evt->peer_rpa));
+	LOG_DBG("local RPA %s", bt_addr_str(&evt->local_rpa));
+
+	if (evt->role != BT_HCI_ROLE_PERIPHERAL) {
+		LOG_ERR("PAwR sync always becomes peripheral");
+
+		return;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_DATA_LEN_UPDATE) &&
-	    BT_FEAT_LE_DLE(bt_dev.le.features)) {
-		hci_le_set_data_len(conn);
+#if defined(CONFIG_BT_SMP)
+	bt_id_pending_keys_update();
+#endif
+
+	translate_addrs(&peer_addr, &id_addr, (const struct bt_hci_evt_le_enh_conn_complete *)evt,
+			BT_ID_DEFAULT);
+	update_conn(conn, &id_addr, (const struct bt_hci_evt_le_enh_conn_complete *)evt);
+
+#if defined(CONFIG_BT_USER_PHY_UPDATE)
+	/* The connection is always initiated on the same phy as the PAwR advertiser */
+	conn->le.phy.tx_phy = sync_phy;
+	conn->le.phy.rx_phy = sync_phy;
+#endif
+
+	bt_addr_le_copy(&conn->le.init_addr, &peer_addr);
+
+	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		bt_addr_le_copy_addr(&conn->le.resp_addr, &evt->local_rpa, BT_ADDR_LE_RANDOM);
+	} else {
+		bt_addr_le_copy(&conn->le.resp_addr, &bt_dev.id_addr[conn->id]);
 	}
 
-	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) &&
-	    conn->role == BT_CONN_ROLE_SLAVE) {
-		slave_update_conn_param(conn);
+	/* Checked after the commands above, during which the controller may
+	 * have reported a disconnection.
+	 */
+	const uint8_t disconnect_reason = conn_handle_is_disconnected(handle);
+
+	bt_conn_set_state(conn, BT_CONN_CONNECTED);
+
+	if (disconnect_reason) {
+		/* Mark the connection as already disconnected before calling
+		 * the connected callback, so that the application cannot
+		 * start sending packets
+		 */
+		conn->err = disconnect_reason;
+		bt_conn_set_state(conn, BT_CONN_DISCONNECT_COMPLETE);
 	}
 
-done:
+	bt_conn_connected(conn);
+
+	/* Since we don't give the application a reference to manage
+	 * for peripheral connections, we need to release this reference here.
+	 */
 	bt_conn_unref(conn);
-	if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
-		bt_le_scan_update(false);
+}
+#endif /* CONFIG_BT_PER_ADV_SYNC_RSP */
+
+static void enh_conn_complete_error_handle(uint8_t status)
+{
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && status == BT_HCI_ERR_ADV_TIMEOUT) {
+		le_conn_complete_adv_timeout();
+		return;
 	}
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && status == BT_HCI_ERR_UNKNOWN_CONN_ID) {
+		le_conn_complete_cancel(status);
+		int err = bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+
+		if (err) {
+			LOG_WRN("Error while updating the scanner (%d)", err);
+		}
+		return;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && IS_ENABLED(CONFIG_BT_PER_ADV_RSP) &&
+	    status == BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
+		le_conn_complete_cancel(status);
+
+		atomic_clear_bit(bt_dev.flags, BT_DEV_INITIATING);
+
+		return;
+	}
+
+	LOG_WRN("Unexpected status 0x%02x %s", status, bt_hci_err_to_str(status));
 }
 
 static void le_enh_conn_complete(struct net_buf *buf)
 {
-	enh_conn_complete((void *)buf->data);
+	struct bt_hci_evt_le_enh_conn_complete *evt =
+		(struct bt_hci_evt_le_enh_conn_complete *)buf->data;
+
+	if (evt->status != BT_HCI_ERR_SUCCESS) {
+		enh_conn_complete_error_handle(evt->status);
+		return;
+	}
+
+	enh_conn_complete(evt);
 }
+
+#if defined(CONFIG_BT_PER_ADV_RSP) || defined(CONFIG_BT_PER_ADV_SYNC_RSP)
+static void le_enh_conn_complete_v2(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_enh_conn_complete_v2 *evt =
+		(struct bt_hci_evt_le_enh_conn_complete_v2 *)buf->data;
+
+	if (evt->status != BT_HCI_ERR_SUCCESS) {
+		enh_conn_complete_error_handle(evt->status);
+		return;
+	}
+
+	if (evt->adv_handle == BT_HCI_ADV_HANDLE_INVALID &&
+	    evt->sync_handle == BT_HCI_SYNC_HANDLE_INVALID) {
+		/* The connection was not created via PAwR, handle the event like v1 */
+		enh_conn_complete((struct bt_hci_evt_le_enh_conn_complete *)evt);
+	}
+#if defined(CONFIG_BT_PER_ADV_RSP)
+	else if (evt->adv_handle != BT_HCI_ADV_HANDLE_INVALID &&
+		 evt->sync_handle == BT_HCI_SYNC_HANDLE_INVALID) {
+		/* The connection was created via PAwR advertiser, it can be handled like v1 */
+		enh_conn_complete((struct bt_hci_evt_le_enh_conn_complete *)evt);
+	}
+#endif /* CONFIG_BT_PER_ADV_RSP */
+#if defined(CONFIG_BT_PER_ADV_SYNC_RSP)
+	else if (evt->adv_handle == BT_HCI_ADV_HANDLE_INVALID &&
+		 evt->sync_handle != BT_HCI_SYNC_HANDLE_INVALID) {
+		/* Created via PAwR sync, no adv set terminated event, needs separate handling */
+		struct bt_le_per_adv_sync *sync;
+
+		sync = bt_hci_per_adv_sync_lookup_handle(evt->sync_handle);
+		if (!sync) {
+			LOG_ERR("Unknown sync handle %d", evt->sync_handle);
+
+			return;
+		}
+
+		bt_hci_le_enh_conn_complete_sync(evt, sync);
+	}
+#endif /* CONFIG_BT_PER_ADV_SYNC_RSP */
+	else {
+		LOG_ERR("Invalid connection complete event");
+	}
+}
+#endif /* CONFIG_BT_PER_ADV_RSP || CONFIG_BT_PER_ADV_SYNC_RSP */
 
 static void le_legacy_conn_complete(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_conn_complete *evt = (void *)buf->data;
 	struct bt_hci_evt_le_enh_conn_complete enh;
-	const bt_addr_le_t *id_addr;
 
-	BT_DBG("status %u role %u %s", evt->status, evt->role,
-	       bt_addr_le_str(&evt->peer_addr));
+	if (evt->status != BT_HCI_ERR_SUCCESS) {
+		enh_conn_complete_error_handle(evt->status);
+		return;
+	}
+
+	LOG_DBG("status 0x%02x %s role %u %s",
+		evt->status, bt_hci_err_to_str(evt->status), evt->role,
+		bt_addr_le_str(&evt->peer_addr));
 
 	enh.status         = evt->status;
 	enh.handle         = evt->handle;
@@ -1066,24 +3409,12 @@ static void le_legacy_conn_complete(struct net_buf *buf)
 	bt_addr_le_copy(&enh.peer_addr, &evt->peer_addr);
 
 	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		bt_addr_copy(&enh.local_rpa, &bt_dev.random_addr.a);
+		bt_addr_copy(&enh.local_rpa, &bt_dev.random_addr);
 	} else {
 		bt_addr_copy(&enh.local_rpa, BT_ADDR_ANY);
 	}
 
-	if (evt->role == BT_HCI_ROLE_SLAVE) {
-		id_addr = find_id_addr(bt_dev.adv_id, &enh.peer_addr);
-	} else {
-		id_addr = find_id_addr(BT_ID_DEFAULT, &enh.peer_addr);
-	}
-
-	if (id_addr != &enh.peer_addr) {
-		bt_addr_copy(&enh.peer_rpa, &enh.peer_addr.a);
-		bt_addr_le_copy(&enh.peer_addr, id_addr);
-		enh.peer_addr.type += BT_ADDR_LE_PUBLIC_ID;
-	} else {
-		bt_addr_copy(&enh.peer_rpa, BT_ADDR_ANY);
-	}
+	bt_addr_copy(&enh.peer_rpa, BT_ADDR_ANY);
 
 	enh_conn_complete(&enh);
 }
@@ -1091,12 +3422,12 @@ static void le_legacy_conn_complete(struct net_buf *buf)
 static void le_remote_feat_complete(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_remote_feat_complete *evt = (void *)buf->data;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
 	struct bt_conn *conn;
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
 	if (!conn) {
-		BT_ERR("Unable to lookup conn for handle %u", handle);
+		LOG_ERR("Unable to lookup conn for handle %u", handle);
 		return;
 	}
 
@@ -1105,54 +3436,118 @@ static void le_remote_feat_complete(struct net_buf *buf)
 		       sizeof(conn->le.features));
 	}
 
-	if (IS_ENABLED(CONFIG_BT_AUTO_PHY_UPDATE) &&
-	    BT_FEAT_LE_PHY_2M(bt_dev.le.features) &&
-	    BT_FEAT_LE_PHY_2M(conn->le.features)) {
-		int err;
+	atomic_set_bit(conn->flags, BT_CONN_LE_FEATURES_EXCHANGED);
 
-		err = hci_le_set_phy(conn);
-		if (!err) {
-			atomic_set_bit(conn->flags, BT_CONN_AUTO_PHY_UPDATE);
-			goto done;
-		}
+	if (IS_ENABLED(CONFIG_BT_REMOTE_INFO) &&
+	    (!IS_ENABLED(CONFIG_BT_REMOTE_VERSION) ||
+	     atomic_test_bit(conn->flags, BT_CONN_AUTO_VERSION_INFO))) {
+		bt_conn_notify_remote_info(conn);
 	}
 
-	if (IS_ENABLED(CONFIG_BT_DATA_LEN_UPDATE) &&
-	    BT_FEAT_LE_DLE(bt_dev.le.features) &&
-	    BT_FEAT_LE_DLE(conn->le.features)) {
-		hci_le_set_data_len(conn);
-	}
-
-	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) &&
-	    conn->role == BT_CONN_ROLE_SLAVE) {
-		slave_update_conn_param(conn);
-	}
-
-done:
 	bt_conn_unref(conn);
 }
+
+#if defined(CONFIG_BT_LE_EXTENDED_FEAT_SET)
+static void le_read_all_remote_feat_complete(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_read_all_remote_feat_complete *evt = (void *)buf->data;
+	struct bt_conn *conn;
+	struct bt_conn_le_read_all_remote_feat_complete params;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+
+	LOG_DBG("Read all remote feature complete: 0x%02x %s handle %u", evt->status,
+		bt_hci_err_to_str(evt->status), handle);
+
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
+	if (conn == NULL) {
+		LOG_ERR("Unknown conn handle 0x%04X", handle);
+		return;
+	}
+
+	params.status = evt->status;
+
+	if (params.status == BT_HCI_ERR_SUCCESS) {
+		params.max_remote_page = evt->max_remote_page;
+		params.max_valid_page = evt->max_valid_page;
+		params.features = evt->features;
+	}
+
+	bt_conn_notify_read_all_remote_feat_complete(conn, &params);
+
+	bt_conn_unref(conn);
+}
+#endif /* CONFIG_BT_LE_EXTENDED_FEAT_SET */
+
+#if defined(CONFIG_BT_FRAME_SPACE_UPDATE)
+static void le_frame_space_update_complete(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_frame_space_update_complete *evt = (void *)buf->data;
+	struct bt_conn *conn;
+	struct bt_conn_le_frame_space_updated params;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
+	if (conn == NULL) {
+		LOG_ERR("Unknown conn handle 0x%04X", handle);
+		return;
+	}
+
+	params.status = evt->status;
+
+	if (params.status == BT_HCI_ERR_SUCCESS) {
+		params.phys = evt->phys;
+		params.spacing_types = evt->spacing_types;
+		params.frame_space = evt->frame_space;
+		params.initiator = evt->initiator;
+	}
+
+	bt_conn_notify_frame_space_update_complete(conn, &params);
+
+	bt_conn_unref(conn);
+}
+#endif /* CONFIG_BT_FRAME_SPACE_UPDATE */
 
 #if defined(CONFIG_BT_DATA_LEN_UPDATE)
 static void le_data_len_change(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_data_len_change *evt = (void *)buf->data;
-	u16_t max_tx_octets = sys_le16_to_cpu(evt->max_tx_octets);
-	u16_t max_rx_octets = sys_le16_to_cpu(evt->max_rx_octets);
-	u16_t max_tx_time = sys_le16_to_cpu(evt->max_tx_time);
-	u16_t max_rx_time = sys_le16_to_cpu(evt->max_rx_time);
-	u16_t handle = sys_le16_to_cpu(evt->handle);
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
 	struct bt_conn *conn;
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
 	if (!conn) {
-		BT_ERR("Unable to lookup conn for handle %u", handle);
+		LOG_ERR("Unable to lookup conn for handle %u", handle);
 		return;
 	}
 
-	BT_DBG("max. tx: %u (%uus), max. rx: %u (%uus)", max_tx_octets,
-	       max_tx_time, max_rx_octets, max_rx_time);
+#if defined(CONFIG_BT_USER_DATA_LEN_UPDATE)
+	uint16_t max_tx_octets = sys_le16_to_cpu(evt->max_tx_octets);
+	uint16_t max_rx_octets = sys_le16_to_cpu(evt->max_rx_octets);
+	uint16_t max_tx_time = sys_le16_to_cpu(evt->max_tx_time);
+	uint16_t max_rx_time = sys_le16_to_cpu(evt->max_rx_time);
 
-	/* TODO use those */
+	if (!IN_RANGE(max_tx_octets, BT_HCI_LE_MAX_TX_OCTETS_MIN, BT_HCI_LE_MAX_TX_OCTETS_MAX)) {
+		LOG_WRN("max_tx_octets exceeds the valid range %u", max_tx_octets);
+	}
+	if (!IN_RANGE(max_rx_octets, BT_HCI_LE_MAX_RX_OCTETS_MIN, BT_HCI_LE_MAX_RX_OCTETS_MAX)) {
+		LOG_WRN("max_rx_octets exceeds the valid range %u", max_rx_octets);
+	}
+	if (!IN_RANGE(max_tx_time, BT_HCI_LE_MAX_TX_TIME_MIN, BT_HCI_LE_MAX_TX_TIME_MAX)) {
+		LOG_WRN("max_tx_time exceeds the valid range %u", max_tx_time);
+	}
+	if (!IN_RANGE(max_rx_time, BT_HCI_LE_MAX_RX_TIME_MIN, BT_HCI_LE_MAX_RX_TIME_MAX)) {
+		LOG_WRN("max_rx_time exceeds the valid range %u", max_rx_time);
+	}
+
+	LOG_DBG("max. tx: %u (%uus), max. rx: %u (%uus)", max_tx_octets, max_tx_time, max_rx_octets,
+		max_rx_time);
+
+	conn->le.data_len.tx_max_len = max_tx_octets;
+	conn->le.data_len.tx_max_time = max_tx_time;
+	conn->le.data_len.rx_max_len = max_rx_octets;
+	conn->le.data_len.rx_max_time = max_rx_time;
+	bt_conn_notify_le_data_len_updated(conn);
+#endif
 
 	bt_conn_unref(conn);
 }
@@ -1162,41 +3557,42 @@ static void le_data_len_change(struct net_buf *buf)
 static void le_phy_update_complete(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_phy_update_complete *evt = (void *)buf->data;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
 	struct bt_conn *conn;
 
-	conn = bt_conn_lookup_handle(handle);
-	if (!conn) {
-		BT_ERR("Unable to lookup conn for handle %u", handle);
+	if (evt->status != BT_HCI_ERR_SUCCESS) {
+		/* The procedure failed, so the controller did not change the PHYs.
+		 * TX_PHY and RX_PHY are only meaningful on success.
+		 */
+		LOG_WRN("status 0x%02x %s handle %u", evt->status,
+			bt_hci_err_to_str(evt->status), handle);
 		return;
 	}
 
-	BT_DBG("PHY updated: status: 0x%x, tx: %u, rx: %u",
-	       evt->status, evt->tx_phy, evt->rx_phy);
-
-	if (!IS_ENABLED(CONFIG_BT_AUTO_PHY_UPDATE) ||
-	    !atomic_test_and_clear_bit(conn->flags, BT_CONN_AUTO_PHY_UPDATE)) {
-		goto done;
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
+	if (!conn) {
+		LOG_ERR("Unable to lookup conn for handle %u", handle);
+		return;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_DATA_LEN_UPDATE) &&
-	    BT_FEAT_LE_DLE(bt_dev.le.features) &&
-	    BT_FEAT_LE_DLE(conn->le.features)) {
-		hci_le_set_data_len(conn);
-	}
+	LOG_DBG("PHY updated: tx: %u, rx: %u", evt->tx_phy, evt->rx_phy);
 
-	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) &&
-	    conn->role == BT_CONN_ROLE_SLAVE) {
-		slave_update_conn_param(conn);
-	}
+#if defined(CONFIG_BT_USER_PHY_UPDATE)
+	conn->le.phy.tx_phy = bt_get_phy(evt->tx_phy);
+	conn->le.phy.rx_phy = bt_get_phy(evt->rx_phy);
+	bt_conn_notify_le_phy_updated(conn);
+#endif
 
-done:
 	bt_conn_unref(conn);
 }
 #endif /* CONFIG_BT_PHY_UPDATE */
 
 bool bt_le_conn_params_valid(const struct bt_le_conn_param *param)
 {
+	if (IS_ENABLED(CONFIG_BT_CONN_PARAM_ANY)) {
+		return true;
+	}
+
 	/* All limits according to BT Core spec 5.0 [Vol 2, Part E, 7.8.12] */
 
 	if (param->interval_min > param->interval_max ||
@@ -1210,22 +3606,21 @@ bool bt_le_conn_params_valid(const struct bt_le_conn_param *param)
 
 	if (param->timeout < 10 || param->timeout > 3200 ||
 	    ((param->timeout * 4U) <=
-	     ((1 + param->latency) * param->interval_max))) {
+	     ((1U + param->latency) * param->interval_max))) {
 		return false;
 	}
 
 	return true;
 }
 
-static void le_conn_param_neg_reply(u16_t handle, u8_t reason)
+static void le_conn_param_neg_reply(uint16_t handle, uint8_t reason)
 {
 	struct bt_hci_cp_le_conn_param_req_neg_reply *cp;
 	struct net_buf *buf;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_CONN_PARAM_REQ_NEG_REPLY,
-				sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
-		BT_ERR("Unable to allocate buffer");
+		LOG_ERR("Unable to allocate buffer");
 		return;
 	}
 
@@ -1233,16 +3628,16 @@ static void le_conn_param_neg_reply(u16_t handle, u8_t reason)
 	cp->handle = sys_cpu_to_le16(handle);
 	cp->reason = sys_cpu_to_le16(reason);
 
-	bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_NEG_REPLY, buf);
+	bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_NEG_REPLY, net_buf_take_plain(&buf));
 }
 
-static int le_conn_param_req_reply(u16_t handle,
+static int le_conn_param_req_reply(uint16_t handle,
 				   const struct bt_le_conn_param *param)
 {
 	struct bt_hci_cp_le_conn_param_req_reply *cp;
 	struct net_buf *buf;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -1256,7 +3651,7 @@ static int le_conn_param_req_reply(u16_t handle,
 	cp->latency = sys_cpu_to_le16(param->latency);
 	cp->timeout = sys_cpu_to_le16(param->timeout);
 
-	return bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_REPLY, buf);
+	return bt_hci_cmd_send(BT_HCI_OP_LE_CONN_PARAM_REQ_REPLY, net_buf_take_plain(&buf));
 }
 
 static void le_conn_param_req(struct net_buf *buf)
@@ -1264,7 +3659,7 @@ static void le_conn_param_req(struct net_buf *buf)
 	struct bt_hci_evt_le_conn_param_req *evt = (void *)buf->data;
 	struct bt_le_conn_param param;
 	struct bt_conn *conn;
-	u16_t handle;
+	uint16_t handle;
 
 	handle = sys_le16_to_cpu(evt->handle);
 	param.interval_min = sys_le16_to_cpu(evt->interval_min);
@@ -1272,14 +3667,14 @@ static void le_conn_param_req(struct net_buf *buf)
 	param.latency = sys_le16_to_cpu(evt->latency);
 	param.timeout = sys_le16_to_cpu(evt->timeout);
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
 	if (!conn) {
-		BT_ERR("Unable to lookup conn for handle %u", handle);
+		LOG_ERR("Unable to lookup conn for handle %u", handle);
 		le_conn_param_neg_reply(handle, BT_HCI_ERR_UNKNOWN_CONN_ID);
 		return;
 	}
 
-	if (!le_param_req(conn, &param)) {
+	if (!bt_conn_le_param_req(conn, &param)) {
 		le_conn_param_neg_reply(handle, BT_HCI_ERR_INVALID_LL_PARAM);
 	} else {
 		le_conn_param_req_reply(handle, &param);
@@ -1292,27 +3687,23 @@ static void le_conn_update_complete(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_conn_update_complete *evt = (void *)buf->data;
 	struct bt_conn *conn;
-	u16_t handle;
+	uint16_t handle;
 
 	handle = sys_le16_to_cpu(evt->handle);
 
-	BT_DBG("status %u, handle %u", evt->status, handle);
+	LOG_DBG("status 0x%02x %s, handle %u",
+		evt->status, bt_hci_err_to_str(evt->status), handle);
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
 	if (!conn) {
-		BT_ERR("Unable to lookup conn for handle %u", handle);
+		LOG_ERR("Unable to lookup conn for handle %u", handle);
 		return;
 	}
 
-	if (!evt->status) {
-		conn->le.interval = sys_le16_to_cpu(evt->interval);
-		conn->le.latency = sys_le16_to_cpu(evt->latency);
-		conn->le.timeout = sys_le16_to_cpu(evt->supv_timeout);
-		notify_le_param_updated(conn);
-	} else if (evt->status == BT_HCI_ERR_UNSUPP_REMOTE_FEATURE &&
-		   conn->role == BT_HCI_ROLE_SLAVE &&
-		   !atomic_test_and_set_bit(conn->flags,
-					    BT_CONN_SLAVE_PARAM_L2CAP)) {
+	if (evt->status == BT_HCI_ERR_UNSUPP_REMOTE_FEATURE &&
+	    conn->role == BT_HCI_ROLE_PERIPHERAL &&
+	    !atomic_test_and_set_bit(conn->flags,
+				     BT_CONN_PERIPHERAL_PARAM_L2CAP)) {
 		/* CPR not supported, let's try L2CAP CPUP instead */
 		struct bt_le_conn_param param;
 
@@ -1322,164 +3713,220 @@ static void le_conn_update_complete(struct net_buf *buf)
 		param.timeout = conn->le.pending_timeout;
 
 		bt_l2cap_update_conn_param(conn, &param);
-	}
-
-	bt_conn_unref(conn);
-}
-
-#if defined(CONFIG_BT_CENTRAL)
-static void check_pending_conn(const bt_addr_le_t *id_addr,
-			       const bt_addr_le_t *addr, u8_t evtype)
-{
-	struct bt_conn *conn;
-
-	/* No connections are allowed during explicit scanning */
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_EXPLICIT_SCAN)) {
-		return;
-	}
-
-	/* Return if event is not connectable */
-	if (evtype != BT_LE_ADV_IND && evtype != BT_LE_ADV_DIRECT_IND) {
-		return;
-	}
-
-	conn = bt_conn_lookup_state_le(id_addr, BT_CONN_CONNECT_SCAN);
-	if (!conn) {
-		return;
-	}
-
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING) &&
-	    set_le_scan_enable(BT_HCI_LE_SCAN_DISABLE)) {
-		goto failed;
-	}
-
-	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		if (le_set_private_addr(BT_ID_DEFAULT)) {
-			goto failed;
-		}
-
-		bt_addr_le_copy(&conn->le.init_addr, &bt_dev.random_addr);
 	} else {
-		const bt_addr_le_t *addr = &bt_dev.id_addr[conn->id];
-
-		/* If Static Random address is used as Identity address we
-		 * need to restore it before creating connection. Otherwise
-		 * NRPA used for active scan could be used for connection.
+		/* Only application-initiated updates that finally failed (i.e. not
+		 * superseded by a host-initiated retry) are reported as rejected.
 		 */
-		if (addr->type == BT_ADDR_LE_RANDOM) {
-			set_random_address(&addr->a);
+		bool notify_rejected = false;
+
+		if (evt->status == BT_HCI_ERR_SUCCESS) {
+			conn->le.interval_us =
+				sys_le16_to_cpu(evt->interval) * BT_HCI_LE_INTERVAL_UNIT_US;
+			conn->le.latency = sys_le16_to_cpu(evt->latency);
+			conn->le.timeout = sys_le16_to_cpu(evt->supv_timeout);
+
+			if (!IS_ENABLED(CONFIG_BT_CONN_PARAM_ANY)) {
+				if (!IN_RANGE(conn->le.interval_us / BT_HCI_LE_INTERVAL_UNIT_US,
+					      BT_HCI_LE_INTERVAL_MIN, BT_HCI_LE_INTERVAL_MAX)) {
+					LOG_WRN("interval exceeds the valid range %u us",
+						conn->le.interval_us);
+				}
+				if (conn->le.latency > BT_HCI_LE_PERIPHERAL_LATENCY_MAX) {
+					LOG_WRN("latency exceeds the valid range 0x%04x",
+						conn->le.latency);
+				}
+				if (!IN_RANGE(conn->le.timeout, BT_HCI_LE_SUPERVISION_TIMEOUT_MIN,
+					      BT_HCI_LE_SUPERVISION_TIMEOUT_MAX)) {
+					LOG_WRN("supv_timeout exceeds the valid range 0x%04x",
+						conn->le.timeout);
+				}
+			}
+
+#if defined(CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS)
+			atomic_clear_bit(conn->flags,
+					 BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+		} else if (atomic_test_bit(conn->flags,
+					   BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE) &&
+			   evt->status == BT_HCI_ERR_UNSUPP_LL_PARAM_VAL &&
+			   conn->le.conn_param_retry_countdown) {
+			conn->le.conn_param_retry_countdown--;
+			bt_work_schedule(&conn->deferred_work,
+					 K_MSEC(CONFIG_BT_CONN_PARAM_RETRY_TIMEOUT));
+		} else {
+			if (IS_ENABLED(CONFIG_BT_USER_CONN_PARAM_REJECTED)) {
+				/* A host-initiated (auto) update is only reported as a
+				 * rejection while the AUTO_UPDATE flag is still set. It
+				 * is cleared right after, so capture the decision now.
+				 */
+				notify_rejected = !atomic_test_bit(conn->flags,
+					BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+			}
+			atomic_clear_bit(conn->flags,
+					 BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+#endif /* CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS */
+
 		}
 
-		bt_addr_le_copy(&conn->le.init_addr, addr);
+		if (IS_ENABLED(CONFIG_BT_USER_CONN_PARAM_REJECTED) &&
+		    !IS_ENABLED(CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS) &&
+		    evt->status != BT_HCI_ERR_SUCCESS) {
+			notify_rejected = true;
+		}
+
+		if (evt->status == BT_HCI_ERR_SUCCESS) {
+			bt_conn_notify_le_param_updated(conn);
+		} else if (IS_ENABLED(CONFIG_BT_USER_CONN_PARAM_REJECTED) && notify_rejected) {
+			LOG_DBG("LE conn param update handle %u status 0x%02x %s", handle,
+				evt->status, bt_hci_err_to_str(evt->status));
+			bt_conn_notify_le_param_rejected(conn, evt->status);
+		} else {
+			/* No action required for failed update. */
+		}
 	}
 
-	bt_addr_le_copy(&conn->le.resp_addr, addr);
-
-	if (hci_le_create_conn(conn)) {
-		goto failed;
-	}
-
-	bt_conn_set_state(conn, BT_CONN_CONNECT);
 	bt_conn_unref(conn);
-	return;
-
-failed:
-	conn->err = BT_HCI_ERR_UNSPECIFIED;
-	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-	bt_conn_unref(conn);
-	bt_le_scan_update(false);
 }
-#endif /* CONFIG_BT_CENTRAL */
 
 #if defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL)
+static int set_controller_to_host_flow_control(uint8_t flow_control)
+{
+	struct net_buf *buf;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (buf == NULL) {
+		return -ENOBUFS;
+	}
+
+	net_buf_add_u8(buf, flow_control);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_SET_CTL_TO_HOST_FLOW, net_buf_take_plain(&buf), NULL);
+}
+
 static int set_flow_control(void)
 {
 	struct bt_hci_cp_host_buffer_size *hbs;
 	struct net_buf *buf;
 	int err;
 
-	/* Check if host flow control is actually supported */
-	if (!BT_CMD_TEST(bt_dev.supported_commands, 10, 5)) {
-		BT_WARN("Controller to host flow control not supported");
+	if (drv_quirk_no_flow_control()) {
+		LOG_WRN("Controller to host flow control disabled by quirk");
 		return 0;
 	}
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_HOST_BUFFER_SIZE,
-				sizeof(*hbs));
+	/* Check if host flow control is actually supported */
+	if (!bt_dev_cmd_supported(BT_DEV_CMD_SET_CTL_TO_HOST_FLOW)) {
+		LOG_WRN("Controller to host flow control not supported");
+		return 0;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
 	hbs = net_buf_add(buf, sizeof(*hbs));
 	(void)memset(hbs, 0, sizeof(*hbs));
-	hbs->acl_mtu = sys_cpu_to_le16(CONFIG_BT_L2CAP_RX_MTU +
-				       sizeof(struct bt_l2cap_hdr));
-	hbs->acl_pkts = sys_cpu_to_le16(CONFIG_BT_ACL_RX_COUNT);
+	hbs->acl_mtu = sys_cpu_to_le16(CONFIG_BT_BUF_ACL_RX_SIZE);
+	hbs->acl_pkts = sys_cpu_to_le16(BT_BUF_HCI_ACL_RX_COUNT);
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	hbs->sco_mtu = CONFIG_BT_SCO_RX_BUF_SIZE;
+	hbs->sco_pkts = sys_cpu_to_le16(CONFIG_BT_SCO_RX_BUF_COUNT);
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_HOST_BUFFER_SIZE, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_HOST_BUFFER_SIZE, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_SET_CTL_TO_HOST_FLOW, 1);
-	if (!buf) {
-		return -ENOBUFS;
+#if defined(CONFIG_BT_HCI_SCO_FLOW_CONTROL)
+	err = set_controller_to_host_flow_control(BT_HCI_CTL_TO_HOST_FLOW_ACL_ON_SCO_ON);
+	if (err == 0) {
+		bt_dev.br.sco_c2h_fc_enabled = true;
+		return 0;
 	}
 
-	net_buf_add_u8(buf, BT_HCI_CTL_TO_HOST_FLOW_ENABLE);
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SET_CTL_TO_HOST_FLOW, buf, NULL);
+	bt_dev.br.sco_c2h_fc_enabled = false;
+	LOG_WRN("Controller to host flow HCI sync data packets control unsupported");
+#endif /* CONFIG_BT_HCI_SCO_FLOW_CONTROL */
+
+	return set_controller_to_host_flow_control(BT_HCI_CTL_TO_HOST_FLOW_ENABLE);
 }
 #endif /* CONFIG_BT_HCI_ACL_FLOW_CONTROL */
 
-static int bt_clear_all_pairings(u8_t id)
+static void unpair(uint8_t id, const bt_addr_le_t *addr)
 {
-	bt_conn_disconnect_all(id);
+	struct bt_keys *keys = NULL;
+	struct bt_conn *conn = bt_conn_lookup_addr_le(id, addr);
+	bool was_bonded = false;
 
-	if (IS_ENABLED(CONFIG_BT_SMP)) {
-		bt_keys_clear_all(id);
-	}
-
-	if (IS_ENABLED(CONFIG_BT_BREDR)) {
-		bt_keys_link_key_clear_addr(NULL);
-	}
-
-	return 0;
-}
-
-int bt_unpair(u8_t id, const bt_addr_le_t *addr)
-{
-	struct bt_conn *conn;
-
-	if (id >= CONFIG_BT_ID_MAX) {
-		return -EINVAL;
-	}
-
-	if (!addr || !bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
-		return bt_clear_all_pairings(id);
-	}
-
-	conn = bt_conn_lookup_addr_le(id, addr);
 	if (conn) {
+		/* Clear the conn->le.keys pointer since we'll invalidate it,
+		 * and don't want any subsequent code (like disconnected
+		 * callbacks) accessing it.
+		 */
+		if (bt_conn_is_le(conn)) {
+			keys = conn->le.keys;
+			conn->le.keys = NULL;
+		}
+
 		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		bt_conn_unref(conn);
 	}
 
-	if (IS_ENABLED(CONFIG_BT_BREDR)) {
-		/* LE Public may indicate BR/EDR as well */
-		if (addr->type == BT_ADDR_LE_PUBLIC) {
-			bt_keys_link_key_clear_addr(&addr->a);
-		}
-	}
-
 	if (IS_ENABLED(CONFIG_BT_SMP)) {
-		struct bt_keys *keys = bt_keys_find_addr(id, addr);
+		if (!keys) {
+			keys = bt_keys_find_addr(id, addr);
+		}
+
 		if (keys) {
+			/* A bond existed if any keys were present. */
+			if (keys->keys != 0) {
+				was_bonded = true;
+			}
+
 			bt_keys_clear(keys);
 		}
 	}
 
-	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
-		bt_gatt_clear_ccc(id, addr);
+	bt_gatt_le_bond_deleted(id, addr);
+
+	if (IS_ENABLED(CONFIG_BT_SMP) && was_bonded) {
+		struct bt_conn_auth_info_cb *listener, *next;
+
+		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
+						  next, node) {
+			if (listener->bond_deleted) {
+				listener->bond_deleted(id, addr);
+			}
+		}
+	}
+}
+
+static void unpair_remote(const struct bt_bond_info *info, void *data)
+{
+	uint8_t *id = (uint8_t *) data;
+
+	unpair(*id, &info->addr);
+}
+
+int bt_unpair(uint8_t id, const bt_addr_le_t *addr)
+{
+	if (id >= CONFIG_BT_ID_MAX) {
+		return -EINVAL;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		if (!addr || bt_addr_le_eq(addr, BT_ADDR_LE_ANY)) {
+			bt_foreach_bond(id, unpair_remote, &id);
+		} else {
+			unpair(id, addr);
+		}
+	} else {
+		if (addr == NULL) {
+			LOG_DBG("addr is NULL");
+			return -EINVAL;
+		}
+
+		unpair(id, addr);
 	}
 
 	return 0;
@@ -1487,1348 +3934,123 @@ int bt_unpair(u8_t id, const bt_addr_le_t *addr)
 
 #endif /* CONFIG_BT_CONN */
 
-#if defined(CONFIG_BT_BREDR)
-static void reset_pairing(struct bt_conn *conn)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
+enum bt_security_err bt_security_err_get(uint8_t hci_err)
 {
-	atomic_clear_bit(conn->flags, BT_CONN_BR_PAIRING);
-	atomic_clear_bit(conn->flags, BT_CONN_BR_PAIRING_INITIATOR);
-	atomic_clear_bit(conn->flags, BT_CONN_BR_LEGACY_SECURE);
-
-	/* Reset required security level to current operational */
-	conn->required_sec_level = conn->sec_level;
-}
-
-static int reject_conn(const bt_addr_t *bdaddr, u8_t reason)
-{
-	struct bt_hci_cp_reject_conn_req *cp;
-	struct net_buf *buf;
-	int err;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_REJECT_CONN_REQ, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, bdaddr);
-	cp->reason = reason;
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_REJECT_CONN_REQ, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	return 0;
-}
-
-static int accept_sco_conn(const bt_addr_t *bdaddr, struct bt_conn *sco_conn)
-{
-	struct bt_hci_cp_accept_sync_conn_req *cp;
-	struct net_buf *buf;
-	int err;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_ACCEPT_SYNC_CONN_REQ, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, bdaddr);
-	cp->pkt_type = sco_conn->sco.pkt_type;
-	cp->tx_bandwidth = 0x00001f40;
-	cp->rx_bandwidth = 0x00001f40;
-	cp->max_latency = 0x0007;
-	cp->retrans_effort = 0x01;
-	cp->content_format = BT_VOICE_CVSD_16BIT;
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_ACCEPT_SYNC_CONN_REQ, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	return 0;
-}
-
-static int accept_conn(const bt_addr_t *bdaddr)
-{
-	struct bt_hci_cp_accept_conn_req *cp;
-	struct net_buf *buf;
-	int err;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_ACCEPT_CONN_REQ, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, bdaddr);
-	cp->role = BT_HCI_ROLE_SLAVE;
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_ACCEPT_CONN_REQ, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	return 0;
-}
-
-static void bt_esco_conn_req(struct bt_hci_evt_conn_request *evt)
-{
-	struct bt_conn *sco_conn;
-
-	sco_conn = bt_conn_add_sco(&evt->bdaddr, evt->link_type);
-	if (!sco_conn) {
-		reject_conn(&evt->bdaddr, BT_HCI_ERR_INSUFFICIENT_RESOURCES);
-		return;
-	}
-
-	if (accept_sco_conn(&evt->bdaddr, sco_conn)) {
-		BT_ERR("Error accepting connection from %s",
-		       bt_addr_str(&evt->bdaddr));
-		reject_conn(&evt->bdaddr, BT_HCI_ERR_UNSPECIFIED);
-		bt_sco_cleanup(sco_conn);
-		return;
-	}
-
-	sco_conn->role = BT_HCI_ROLE_SLAVE;
-	bt_conn_set_state(sco_conn, BT_CONN_CONNECT);
-	bt_conn_unref(sco_conn);
-}
-
-static void conn_req(struct net_buf *buf)
-{
-	struct bt_hci_evt_conn_request *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("conn req from %s, type 0x%02x", bt_addr_str(&evt->bdaddr),
-	       evt->link_type);
-
-	if (evt->link_type != BT_HCI_ACL) {
-		bt_esco_conn_req(evt);
-		return;
-	}
-
-	conn = bt_conn_add_br(&evt->bdaddr);
-	if (!conn) {
-		reject_conn(&evt->bdaddr, BT_HCI_ERR_INSUFFICIENT_RESOURCES);
-		return;
-	}
-
-	accept_conn(&evt->bdaddr);
-	conn->role = BT_HCI_ROLE_SLAVE;
-	bt_conn_set_state(conn, BT_CONN_CONNECT);
-	bt_conn_unref(conn);
-}
-
-static void update_sec_level_br(struct bt_conn *conn)
-{
-	if (!conn->encrypt) {
-		conn->sec_level = BT_SECURITY_LOW;
-		return;
-	}
-
-	if (conn->br.link_key) {
-		if (conn->br.link_key->flags & BT_LINK_KEY_AUTHENTICATED) {
-			if (conn->encrypt == 0x02) {
-				conn->sec_level = BT_SECURITY_FIPS;
-			} else {
-				conn->sec_level = BT_SECURITY_HIGH;
-			}
-		} else {
-			conn->sec_level = BT_SECURITY_MEDIUM;
-		}
-	} else {
-		BT_WARN("No BR/EDR link key found");
-		conn->sec_level = BT_SECURITY_MEDIUM;
-	}
-
-	if (conn->required_sec_level > conn->sec_level) {
-		BT_ERR("Failed to set required security level");
-		bt_conn_disconnect(conn, BT_HCI_ERR_AUTHENTICATION_FAIL);
-	}
-}
-
-static void synchronous_conn_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_sync_conn_complete *evt = (void *)buf->data;
-	struct bt_conn *sco_conn;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
-
-	BT_DBG("status 0x%02x, handle %u, type 0x%02x", evt->status, handle,
-	       evt->link_type);
-
-	sco_conn = bt_conn_lookup_addr_sco(&evt->bdaddr);
-	if (!sco_conn) {
-		BT_ERR("Unable to find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	if (evt->status) {
-		sco_conn->err = evt->status;
-		bt_conn_set_state(sco_conn, BT_CONN_DISCONNECTED);
-		bt_conn_unref(sco_conn);
-		return;
-	}
-
-	sco_conn->handle = handle;
-	bt_conn_set_state(sco_conn, BT_CONN_CONNECTED);
-	bt_conn_unref(sco_conn);
-}
-
-static void conn_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_conn_complete *evt = (void *)buf->data;
-	struct bt_conn *conn;
-	struct bt_hci_cp_read_remote_features *cp;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
-
-	BT_DBG("status 0x%02x, handle %u, type 0x%02x", evt->status, handle,
-	       evt->link_type);
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Unable to find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	if (evt->status) {
-		conn->err = evt->status;
-		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-		bt_conn_unref(conn);
-		return;
-	}
-
-	conn->handle = handle;
-	conn->err = 0U;
-	conn->encrypt = evt->encr_enabled;
-	update_sec_level_br(conn);
-	bt_conn_set_state(conn, BT_CONN_CONNECTED);
-	bt_conn_unref(conn);
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_READ_REMOTE_FEATURES, sizeof(*cp));
-	if (!buf) {
-		return;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	cp->handle = evt->handle;
-
-	bt_hci_cmd_send_sync(BT_HCI_OP_READ_REMOTE_FEATURES, buf, NULL);
-}
-
-static void pin_code_req(struct net_buf *buf)
-{
-	struct bt_hci_evt_pin_code_req *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("");
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	bt_conn_pin_code_req(conn);
-	bt_conn_unref(conn);
-}
-
-static void link_key_notify(struct net_buf *buf)
-{
-	struct bt_hci_evt_link_key_notify *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	BT_DBG("%s, link type 0x%02x", bt_addr_str(&evt->bdaddr), evt->key_type);
-
-	if (!conn->br.link_key) {
-		conn->br.link_key = bt_keys_get_link_key(&evt->bdaddr);
-	}
-	if (!conn->br.link_key) {
-		BT_ERR("Can't update keys for %s", bt_addr_str(&evt->bdaddr));
-		bt_conn_unref(conn);
-		return;
-	}
-
-	/* clear any old Link Key flags */
-	conn->br.link_key->flags = 0U;
-
-	switch (evt->key_type) {
-	case BT_LK_COMBINATION:
-		/*
-		 * Setting Combination Link Key as AUTHENTICATED means it was
-		 * successfully generated by 16 digits wide PIN code.
-		 */
-		if (atomic_test_and_clear_bit(conn->flags,
-					      BT_CONN_BR_LEGACY_SECURE)) {
-			conn->br.link_key->flags |= BT_LINK_KEY_AUTHENTICATED;
-		}
-		memcpy(conn->br.link_key->val, evt->link_key, 16);
-		break;
-	case BT_LK_AUTH_COMBINATION_P192:
-		conn->br.link_key->flags |= BT_LINK_KEY_AUTHENTICATED;
-		/* fall through */
-	case BT_LK_UNAUTH_COMBINATION_P192:
-		/* Mark no-bond so that link-key is removed on disconnection */
-		if (bt_conn_ssp_get_auth(conn) < BT_HCI_DEDICATED_BONDING) {
-			atomic_set_bit(conn->flags, BT_CONN_BR_NOBOND);
-		}
-
-		memcpy(conn->br.link_key->val, evt->link_key, 16);
-		break;
-	case BT_LK_AUTH_COMBINATION_P256:
-		conn->br.link_key->flags |= BT_LINK_KEY_AUTHENTICATED;
-		/* fall through */
-	case BT_LK_UNAUTH_COMBINATION_P256:
-		conn->br.link_key->flags |= BT_LINK_KEY_SC;
-
-		/* Mark no-bond so that link-key is removed on disconnection */
-		if (bt_conn_ssp_get_auth(conn) < BT_HCI_DEDICATED_BONDING) {
-			atomic_set_bit(conn->flags, BT_CONN_BR_NOBOND);
-		}
-
-		memcpy(conn->br.link_key->val, evt->link_key, 16);
-		break;
+	switch (hci_err) {
+	case BT_HCI_ERR_SUCCESS:
+		return BT_SECURITY_ERR_SUCCESS;
+	case BT_HCI_ERR_AUTH_FAIL:
+		return BT_SECURITY_ERR_AUTH_FAIL;
+	case BT_HCI_ERR_PIN_OR_KEY_MISSING:
+		return BT_SECURITY_ERR_PIN_OR_KEY_MISSING;
+	case BT_HCI_ERR_PAIRING_NOT_SUPPORTED:
+		return BT_SECURITY_ERR_PAIR_NOT_SUPPORTED;
+	case BT_HCI_ERR_PAIRING_NOT_ALLOWED:
+		return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
+	case BT_HCI_ERR_INVALID_PARAM:
+		return BT_SECURITY_ERR_INVALID_PARAM;
 	default:
-		BT_WARN("Unsupported Link Key type %u", evt->key_type);
-		(void)memset(conn->br.link_key->val, 0,
-			     sizeof(conn->br.link_key->val));
-		break;
-	}
-
-	bt_conn_unref(conn);
-}
-
-static void link_key_neg_reply(const bt_addr_t *bdaddr)
-{
-	struct bt_hci_cp_link_key_neg_reply *cp;
-	struct net_buf *buf;
-
-	BT_DBG("");
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LINK_KEY_NEG_REPLY, sizeof(*cp));
-	if (!buf) {
-		BT_ERR("Out of command buffers");
-		return;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, bdaddr);
-	bt_hci_cmd_send_sync(BT_HCI_OP_LINK_KEY_NEG_REPLY, buf, NULL);
-}
-
-static void link_key_reply(const bt_addr_t *bdaddr, const u8_t *lk)
-{
-	struct bt_hci_cp_link_key_reply *cp;
-	struct net_buf *buf;
-
-	BT_DBG("");
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LINK_KEY_REPLY, sizeof(*cp));
-	if (!buf) {
-		BT_ERR("Out of command buffers");
-		return;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, bdaddr);
-	memcpy(cp->link_key, lk, 16);
-	bt_hci_cmd_send_sync(BT_HCI_OP_LINK_KEY_REPLY, buf, NULL);
-}
-
-static void link_key_req(struct net_buf *buf)
-{
-	struct bt_hci_evt_link_key_req *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("%s", bt_addr_str(&evt->bdaddr));
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		link_key_neg_reply(&evt->bdaddr);
-		return;
-	}
-
-	if (!conn->br.link_key) {
-		conn->br.link_key = bt_keys_find_link_key(&evt->bdaddr);
-	}
-
-	if (!conn->br.link_key) {
-		link_key_neg_reply(&evt->bdaddr);
-		bt_conn_unref(conn);
-		return;
-	}
-
-	/*
-	 * Enforce regenerate by controller stronger link key since found one
-	 * in database not covers requested security level.
-	 */
-	if (!(conn->br.link_key->flags & BT_LINK_KEY_AUTHENTICATED) &&
-	    conn->required_sec_level > BT_SECURITY_MEDIUM) {
-		link_key_neg_reply(&evt->bdaddr);
-		bt_conn_unref(conn);
-		return;
-	}
-
-	link_key_reply(&evt->bdaddr, conn->br.link_key->val);
-	bt_conn_unref(conn);
-}
-
-static void io_capa_neg_reply(const bt_addr_t *bdaddr, const u8_t reason)
-{
-	struct bt_hci_cp_io_capability_neg_reply *cp;
-	struct net_buf *resp_buf;
-
-	resp_buf = bt_hci_cmd_create(BT_HCI_OP_IO_CAPABILITY_NEG_REPLY,
-				     sizeof(*cp));
-	if (!resp_buf) {
-		BT_ERR("Out of command buffers");
-		return;
-	}
-
-	cp = net_buf_add(resp_buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, bdaddr);
-	cp->reason = reason;
-	bt_hci_cmd_send_sync(BT_HCI_OP_IO_CAPABILITY_NEG_REPLY, resp_buf, NULL);
-}
-
-static void io_capa_resp(struct net_buf *buf)
-{
-	struct bt_hci_evt_io_capa_resp *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("remote %s, IOcapa 0x%02x, auth 0x%02x",
-	       bt_addr_str(&evt->bdaddr), evt->capability, evt->authentication);
-
-	if (evt->authentication > BT_HCI_GENERAL_BONDING_MITM) {
-		BT_ERR("Invalid remote authentication requirements");
-		io_capa_neg_reply(&evt->bdaddr,
-				  BT_HCI_ERR_UNSUPP_FEATURE_PARAM_VAL);
-		return;
-	}
-
-	if (evt->capability > BT_IO_NO_INPUT_OUTPUT) {
-		BT_ERR("Invalid remote io capability requirements");
-		io_capa_neg_reply(&evt->bdaddr,
-				  BT_HCI_ERR_UNSUPP_FEATURE_PARAM_VAL);
-		return;
-	}
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Unable to find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	conn->br.remote_io_capa = evt->capability;
-	conn->br.remote_auth = evt->authentication;
-	atomic_set_bit(conn->flags, BT_CONN_BR_PAIRING);
-	bt_conn_unref(conn);
-}
-
-static void io_capa_req(struct net_buf *buf)
-{
-	struct bt_hci_evt_io_capa_req *evt = (void *)buf->data;
-	struct net_buf *resp_buf;
-	struct bt_conn *conn;
-	struct bt_hci_cp_io_capability_reply *cp;
-	u8_t auth;
-
-	BT_DBG("");
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	resp_buf = bt_hci_cmd_create(BT_HCI_OP_IO_CAPABILITY_REPLY,
-				     sizeof(*cp));
-	if (!resp_buf) {
-		BT_ERR("Out of command buffers");
-		bt_conn_unref(conn);
-		return;
-	}
-
-	/*
-	 * Set authentication requirements when acting as pairing initiator to
-	 * 'dedicated bond' with MITM protection set if local IO capa
-	 * potentially allows it, and for acceptor, based on local IO capa and
-	 * remote's authentication set.
-	 */
-	if (atomic_test_bit(conn->flags, BT_CONN_BR_PAIRING_INITIATOR)) {
-		if (bt_conn_get_io_capa() != BT_IO_NO_INPUT_OUTPUT) {
-			auth = BT_HCI_DEDICATED_BONDING_MITM;
-		} else {
-			auth = BT_HCI_DEDICATED_BONDING;
-		}
-	} else {
-		auth = bt_conn_ssp_get_auth(conn);
-	}
-
-	cp = net_buf_add(resp_buf, sizeof(*cp));
-	bt_addr_copy(&cp->bdaddr, &evt->bdaddr);
-	cp->capability = bt_conn_get_io_capa();
-	cp->authentication = auth;
-	cp->oob_data = 0U;
-	bt_hci_cmd_send_sync(BT_HCI_OP_IO_CAPABILITY_REPLY, resp_buf, NULL);
-	bt_conn_unref(conn);
-}
-
-static void ssp_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_ssp_complete *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("status %u", evt->status);
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	if (evt->status) {
-		bt_conn_disconnect(conn, BT_HCI_ERR_AUTHENTICATION_FAIL);
-	}
-
-	bt_conn_unref(conn);
-}
-
-static void user_confirm_req(struct net_buf *buf)
-{
-	struct bt_hci_evt_user_confirm_req *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	bt_conn_ssp_auth(conn, sys_le32_to_cpu(evt->passkey));
-	bt_conn_unref(conn);
-}
-
-static void user_passkey_notify(struct net_buf *buf)
-{
-	struct bt_hci_evt_user_passkey_notify *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("");
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	bt_conn_ssp_auth(conn, sys_le32_to_cpu(evt->passkey));
-	bt_conn_unref(conn);
-}
-
-static void user_passkey_req(struct net_buf *buf)
-{
-	struct bt_hci_evt_user_passkey_req *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	bt_conn_ssp_auth(conn, 0);
-	bt_conn_unref(conn);
-}
-
-struct discovery_priv {
-	u16_t clock_offset;
-	u8_t pscan_rep_mode;
-	u8_t resolving;
-} __packed;
-
-static int request_name(const bt_addr_t *addr, u8_t pscan, u16_t offset)
-{
-	struct bt_hci_cp_remote_name_request *cp;
-	struct net_buf *buf;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_REMOTE_NAME_REQUEST, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-
-	bt_addr_copy(&cp->bdaddr, addr);
-	cp->pscan_rep_mode = pscan;
-	cp->reserved = 0x00; /* reserver, should be set to 0x00 */
-	cp->clock_offset = offset;
-
-	return bt_hci_cmd_send_sync(BT_HCI_OP_REMOTE_NAME_REQUEST, buf, NULL);
-}
-
-#define EIR_SHORT_NAME		0x08
-#define EIR_COMPLETE_NAME	0x09
-
-static bool eir_has_name(const u8_t *eir)
-{
-	int len = 240;
-
-	while (len) {
-		if (len < 2) {
-			break;
-		};
-
-		/* Look for early termination */
-		if (!eir[0]) {
-			break;
-		}
-
-		/* Check if field length is correct */
-		if (eir[0] > len - 1) {
-			break;
-		}
-
-		switch (eir[1]) {
-		case EIR_SHORT_NAME:
-		case EIR_COMPLETE_NAME:
-			if (eir[0] > 1) {
-				return true;
-			}
-			break;
-		default:
-			break;
-		}
-
-		/* Parse next AD Structure */
-		len -= eir[0] + 1;
-		eir += eir[0] + 1;
-	}
-
-	return false;
-}
-
-static void report_discovery_results(void)
-{
-	bool resolving_names = false;
-	int i;
-
-	for (i = 0; i < discovery_results_count; i++) {
-		struct discovery_priv *priv;
-
-		priv = (struct discovery_priv *)&discovery_results[i]._priv;
-
-		if (eir_has_name(discovery_results[i].eir)) {
-			continue;
-		}
-
-		if (request_name(&discovery_results[i].addr,
-				 priv->pscan_rep_mode, priv->clock_offset)) {
-			continue;
-		}
-
-		priv->resolving = 1U;
-		resolving_names = true;
-	}
-
-	if (resolving_names) {
-		return;
-	}
-
-	atomic_clear_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	discovery_cb(discovery_results, discovery_results_count);
-
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
-}
-
-static void inquiry_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_inquiry_complete *evt = (void *)buf->data;
-
-	if (evt->status) {
-		BT_ERR("Failed to complete inquiry");
-	}
-
-	report_discovery_results();
-}
-
-static struct bt_br_discovery_result *get_result_slot(const bt_addr_t *addr,
-						      s8_t rssi)
-{
-	struct bt_br_discovery_result *result = NULL;
-	size_t i;
-
-	/* check if already present in results */
-	for (i = 0; i < discovery_results_count; i++) {
-		if (!bt_addr_cmp(addr, &discovery_results[i].addr)) {
-			return &discovery_results[i];
-		}
-	}
-
-	/* Pick a new slot (if available) */
-	if (discovery_results_count < discovery_results_size) {
-		bt_addr_copy(&discovery_results[discovery_results_count].addr,
-			     addr);
-		return &discovery_results[discovery_results_count++];
-	}
-
-	/* ignore if invalid RSSI */
-	if (rssi == 0xff) {
-		return NULL;
-	}
-
-	/*
-	 * Pick slot with smallest RSSI that is smaller then passed RSSI
-	 * TODO handle TX if present
-	 */
-	for (i = 0; i < discovery_results_size; i++) {
-		if (discovery_results[i].rssi > rssi) {
-			continue;
-		}
-
-		if (!result || result->rssi > discovery_results[i].rssi) {
-			result = &discovery_results[i];
-		}
-	}
-
-	if (result) {
-		BT_DBG("Reusing slot (old %s rssi %d dBm)",
-		       bt_addr_str(&result->addr), result->rssi);
-
-		bt_addr_copy(&result->addr, addr);
-	}
-
-	return result;
-}
-
-static void inquiry_result_with_rssi(struct net_buf *buf)
-{
-	u8_t num_reports = net_buf_pull_u8(buf);
-
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
-		return;
-	}
-
-	BT_DBG("number of results: %u", num_reports);
-
-	while (num_reports--) {
-		struct bt_hci_evt_inquiry_result_with_rssi *evt;
-		struct bt_br_discovery_result *result;
-		struct discovery_priv *priv;
-
-		if (buf->len < sizeof(*evt)) {
-			BT_ERR("Unexpected end to buffer");
-			return;
-		}
-
-		evt = net_buf_pull_mem(buf, sizeof(*evt));
-		BT_DBG("%s rssi %d dBm", bt_addr_str(&evt->addr), evt->rssi);
-
-		result = get_result_slot(&evt->addr, evt->rssi);
-		if (!result) {
-			return;
-		}
-
-		priv = (struct discovery_priv *)&result->_priv;
-		priv->pscan_rep_mode = evt->pscan_rep_mode;
-		priv->clock_offset = evt->clock_offset;
-
-		memcpy(result->cod, evt->cod, 3);
-		result->rssi = evt->rssi;
-
-		/* we could reuse slot so make sure EIR is cleared */
-		(void)memset(result->eir, 0, sizeof(result->eir));
+		return BT_SECURITY_ERR_UNSPECIFIED;
 	}
 }
+#endif /* defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC) */
 
-static void extended_inquiry_result(struct net_buf *buf)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
+/* Whether the encryption that the Controller reports for an encrypted LE link is one the Host can
+ * trust: with the LTK, with or without EKS, and a known MIC length. The Host never enables
+ * opportunistic encryption, so the Controller shall not report it, and reserved values are
+ * erroneous (Core 7.0 Vol 1 Part E 2.4.1).
+ */
+static bool le_enc_mode_valid(const struct bt_conn *conn)
 {
-	struct bt_hci_evt_extended_inquiry_result *evt = (void *)buf->data;
-	struct bt_br_discovery_result *result;
-	struct discovery_priv *priv;
-
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
-		return;
-	}
-
-	BT_DBG("%s rssi %d dBm", bt_addr_str(&evt->addr), evt->rssi);
-
-	result = get_result_slot(&evt->addr, evt->rssi);
-	if (!result) {
-		return;
-	}
-
-	priv = (struct discovery_priv *)&result->_priv;
-	priv->pscan_rep_mode = evt->pscan_rep_mode;
-	priv->clock_offset = evt->clock_offset;
-
-	result->rssi = evt->rssi;
-	memcpy(result->cod, evt->cod, 3);
-	memcpy(result->eir, evt->eir, sizeof(result->eir));
-}
-
-static void remote_name_request_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_remote_name_req_complete *evt = (void *)buf->data;
-	struct bt_br_discovery_result *result;
-	struct discovery_priv *priv;
-	int eir_len = 240;
-	u8_t *eir;
-	int i;
-
-	result = get_result_slot(&evt->bdaddr, 0xff);
-	if (!result) {
-		return;
-	}
-
-	priv = (struct discovery_priv *)&result->_priv;
-	priv->resolving = 0U;
-
-	if (evt->status) {
-		goto check_names;
-	}
-
-	eir = result->eir;
-
-	while (eir_len) {
-		if (eir_len < 2) {
-			break;
-		};
-
-		/* Look for early termination */
-		if (!eir[0]) {
-			size_t name_len;
-
-			eir_len -= 2;
-
-			/* name is null terminated */
-			name_len = strlen((const char *)evt->name);
-
-			if (name_len > eir_len) {
-				eir[0] = eir_len + 1;
-				eir[1] = EIR_SHORT_NAME;
-			} else {
-				eir[0] = name_len + 1;
-				eir[1] = EIR_SHORT_NAME;
-			}
-
-			memcpy(&eir[2], evt->name, eir[0] - 1);
-
-			break;
-		}
-
-		/* Check if field length is correct */
-		if (eir[0] > eir_len - 1) {
-			break;
-		}
-
-		/* next EIR Structure */
-		eir_len -= eir[0] + 1;
-		eir += eir[0] + 1;
-	}
-
-check_names:
-	/* if still waiting for names */
-	for (i = 0; i < discovery_results_count; i++) {
-		struct discovery_priv *priv;
-
-		priv = (struct discovery_priv *)&discovery_results[i]._priv;
-
-		if (priv->resolving) {
-			return;
-		}
-	}
-
-	/* all names resolved, report discovery results */
-	atomic_clear_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	discovery_cb(discovery_results, discovery_results_count);
-
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
-}
-
-static void link_encr(const u16_t handle)
-{
-	struct bt_hci_cp_set_conn_encrypt *encr;
-	struct net_buf *buf;
-
-	BT_DBG("");
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_SET_CONN_ENCRYPT, sizeof(*encr));
-	if (!buf) {
-		BT_ERR("Out of command buffers");
-		return;
-	}
-
-	encr = net_buf_add(buf, sizeof(*encr));
-	encr->handle = sys_cpu_to_le16(handle);
-	encr->encrypt = 0x01;
-
-	bt_hci_cmd_send_sync(BT_HCI_OP_SET_CONN_ENCRYPT, buf, NULL);
-}
-
-static void auth_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_auth_complete *evt = (void *)buf->data;
-	struct bt_conn *conn;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
-
-	BT_DBG("status %u, handle %u", evt->status, handle);
-
-	conn = bt_conn_lookup_handle(handle);
-	if (!conn) {
-		BT_ERR("Can't find conn for handle %u", handle);
-		return;
-	}
-
-	if (evt->status) {
-		if (conn->state == BT_CONN_CONNECTED) {
-			/*
-			 * Inform layers above HCI about non-zero authentication
-			 * status to make them able cleanup pending jobs.
-			 */
-			bt_l2cap_encrypt_change(conn, evt->status);
-		}
-		reset_pairing(conn);
-	} else {
-		link_encr(handle);
-	}
-
-	bt_conn_unref(conn);
-}
-
-static void read_remote_features_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_remote_features *evt = (void *)buf->data;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
-	struct bt_hci_cp_read_remote_ext_features *cp;
-	struct bt_conn *conn;
-
-	BT_DBG("status %u handle %u", evt->status, handle);
-
-	conn = bt_conn_lookup_handle(handle);
-	if (!conn) {
-		BT_ERR("Can't find conn for handle %u", handle);
-		return;
-	}
-
-	if (evt->status) {
-		goto done;
-	}
-
-	memcpy(conn->br.features[0], evt->features, sizeof(evt->features));
-
-	if (!BT_FEAT_EXT_FEATURES(conn->br.features)) {
-		goto done;
-	}
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_READ_REMOTE_EXT_FEATURES,
-				sizeof(*cp));
-	if (!buf) {
-		goto done;
-	}
-
-	/* Read remote host features (page 1) */
-	cp = net_buf_add(buf, sizeof(*cp));
-	cp->handle = evt->handle;
-	cp->page = 0x01;
-
-	bt_hci_cmd_send_sync(BT_HCI_OP_READ_REMOTE_EXT_FEATURES, buf, NULL);
-
-done:
-	bt_conn_unref(conn);
-}
-
-static void read_remote_ext_features_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_remote_ext_features *evt = (void *)buf->data;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
-	struct bt_conn *conn;
-
-	BT_DBG("status %u handle %u", evt->status, handle);
-
-	conn = bt_conn_lookup_handle(handle);
-	if (!conn) {
-		BT_ERR("Can't find conn for handle %u", handle);
-		return;
-	}
-
-	if (!evt->status && evt->page == 0x01) {
-		memcpy(conn->br.features[1], evt->features,
-		       sizeof(conn->br.features[1]));
-	}
-
-	bt_conn_unref(conn);
-}
-
-static void role_change(struct net_buf *buf)
-{
-	struct bt_hci_evt_role_change *evt = (void *)buf->data;
-	struct bt_conn *conn;
-
-	BT_DBG("status %u role %u addr %s", evt->status, evt->role,
-	       bt_addr_str(&evt->bdaddr));
-
-	if (evt->status) {
-		return;
-	}
-
-	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
-	if (!conn) {
-		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
-		return;
-	}
-
-	if (evt->role) {
-		conn->role = BT_CONN_ROLE_SLAVE;
-	} else {
-		conn->role = BT_CONN_ROLE_MASTER;
-	}
-
-	bt_conn_unref(conn);
-}
-#endif /* CONFIG_BT_BREDR */
-
-#if defined(CONFIG_BT_SMP)
-static int le_set_privacy_mode(const bt_addr_le_t *addr, u8_t mode)
-{
-	struct bt_hci_cp_le_set_privacy_mode cp;
-	struct net_buf *buf;
-	int err;
-
-	/* Check if set privacy mode command is supported */
-	if (!BT_CMD_TEST(bt_dev.supported_commands, 39, 2)) {
-		BT_WARN("Set privacy mode command is not supported");
-		return 0;
-	}
-
-	BT_DBG("addr %s mode 0x%02x", bt_addr_le_str(addr), mode);
-
-	bt_addr_le_copy(&cp.id_addr, addr);
-	cp.mode = mode;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_PRIVACY_MODE, sizeof(cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	net_buf_add_mem(buf, &cp, sizeof(cp));
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_PRIVACY_MODE, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	return 0;
-}
-
-static int addr_res_enable(u8_t enable)
-{
-	struct net_buf *buf;
-
-	BT_DBG("%s", enable ? "enabled" : "disabled");
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_ADDR_RES_ENABLE, 1);
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	net_buf_add_u8(buf, enable);
-
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADDR_RES_ENABLE,
-				    buf, NULL);
-}
-
-static int hci_id_add(const bt_addr_le_t *addr, u8_t val[16])
-{
-	struct bt_hci_cp_le_add_dev_to_rl *cp;
-	struct net_buf *buf;
-
-	BT_DBG("addr %s", bt_addr_le_str(addr));
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_ADD_DEV_TO_RL, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_le_copy(&cp->peer_id_addr, addr);
-	memcpy(cp->peer_irk, val, 16);
-
-#if defined(CONFIG_BT_PRIVACY)
-	memcpy(cp->local_irk, bt_dev.irk, 16);
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+	return (conn->le.key_schedule == BT_HCI_KEY_SCHEDULE_NONE ||
+		conn->le.key_schedule == BT_HCI_KEY_SCHEDULE_EKS) &&
+	       conn->le.mic_length <= BT_HCI_ENC_MIC_LENGTH_128BIT;
 #else
-	(void)memset(cp->local_irk, 0, 16);
-#endif
+	ARG_UNUSED(conn);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_RL, buf, NULL);
+	return true;
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
 }
 
-void bt_id_add(struct bt_keys *keys)
+static bool update_sec_level(struct bt_conn *conn)
 {
-	bool adv_enabled;
-#if defined(CONFIG_BT_OBSERVER)
-	bool scan_enabled;
-#endif /* CONFIG_BT_OBSERVER */
-	struct bt_conn *conn;
-	int err;
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+	if (conn->encrypt != 0U && !le_enc_mode_valid(conn)) {
+		LOG_WRN("Unsupported encryption: key schedule 0x%02x MIC length 0x%02x",
+			conn->le.key_schedule, conn->le.mic_length);
 
-	BT_DBG("addr %s", bt_addr_le_str(&keys->addr));
-
-	/* Nothing to be done if host-side resolving is used */
-	if (!bt_dev.le.rl_size || bt_dev.le.rl_entries > bt_dev.le.rl_size) {
-		bt_dev.le.rl_entries++;
-		return;
+		/* Do not trust a link that uses a mode that was not requested */
+		conn->encrypt = 0U;
+		conn->sec_level = BT_SECURITY_L1;
+		return false;
 	}
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
 
-	conn = bt_conn_lookup_state_le(NULL, BT_CONN_CONNECT);
-	if (conn) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_ID_PENDING);
-		keys->flags |= BT_KEYS_ID_PENDING_ADD;
-		bt_conn_unref(conn);
-		return;
-	}
-
-	adv_enabled = atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING);
-	if (adv_enabled) {
-		set_advertise_enable(false);
-	}
-
-#if defined(CONFIG_BT_OBSERVER)
-	scan_enabled = atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING);
-	if (scan_enabled) {
-		set_le_scan_enable(BT_HCI_LE_SCAN_DISABLE);
-	}
-#endif /* CONFIG_BT_OBSERVER */
-
-	/* If there are any existing entries address resolution will be on */
-	if (bt_dev.le.rl_entries) {
-		err = addr_res_enable(BT_HCI_ADDR_RES_DISABLE);
-		if (err) {
-			BT_WARN("Failed to disable address resolution");
-			goto done;
-		}
-	}
-
-	if (bt_dev.le.rl_entries == bt_dev.le.rl_size) {
-		BT_WARN("Resolving list size exceeded. Switching to host.");
-
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CLEAR_RL, NULL, NULL);
-		if (err) {
-			BT_ERR("Failed to clear resolution list");
-			goto done;
-		}
-
-		bt_dev.le.rl_entries++;
-
-		goto done;
-	}
-
-	err = hci_id_add(&keys->addr, keys->irk.val);
-	if (err) {
-		BT_ERR("Failed to add IRK to controller");
-		goto done;
-	}
-
-	bt_dev.le.rl_entries++;
-
-	/*
-	 * According to Core Spec. 5.0 Vol 1, Part A 5.4.5 Privacy Feature
-	 *
-	 * By default, network privacy mode is used when private addresses are
-	 * resolved and generated by the Controller, so advertising packets from
-	 * peer devices that contain private addresses will only be accepted.
-	 * By changing to the device privacy mode device is only concerned about
-	 * its privacy and will accept advertising packets from peer devices
-	 * that contain their identity address as well as ones that contain
-	 * a private address, even if the peer device has distributed its IRK in
-	 * the past.
-	 */
-	err = le_set_privacy_mode(&keys->addr, BT_HCI_LE_PRIVACY_MODE_DEVICE);
-	if (err) {
-		BT_ERR("Failed to set privacy mode");
-		goto done;
-	}
-
-done:
-	addr_res_enable(BT_HCI_ADDR_RES_ENABLE);
-
-#if defined(CONFIG_BT_OBSERVER)
-	if (scan_enabled) {
-		set_le_scan_enable(BT_HCI_LE_SCAN_ENABLE);
-	}
-#endif /* CONFIG_BT_OBSERVER */
-
-	if (adv_enabled) {
-		set_advertise_enable(true);
-	}
-}
-
-static void keys_add_id(struct bt_keys *keys, void *data)
-{
-	hci_id_add(&keys->addr, keys->irk.val);
-}
-
-void bt_id_del(struct bt_keys *keys)
-{
-	struct bt_hci_cp_le_rem_dev_from_rl *cp;
-	bool adv_enabled;
-#if defined(CONFIG_BT_OBSERVER)
-	bool scan_enabled;
-#endif /* CONFIG_BT_OBSERVER */
-	struct bt_conn *conn;
-	struct net_buf *buf;
-	int err;
-
-	BT_DBG("addr %s", bt_addr_le_str(&keys->addr));
-
-	if (!bt_dev.le.rl_size ||
-	    bt_dev.le.rl_entries > bt_dev.le.rl_size + 1) {
-		bt_dev.le.rl_entries--;
-		return;
-	}
-
-	conn = bt_conn_lookup_state_le(NULL, BT_CONN_CONNECT);
-	if (conn) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_ID_PENDING);
-		keys->flags |= BT_KEYS_ID_PENDING_DEL;
-		bt_conn_unref(conn);
-		return;
-	}
-
-	adv_enabled = atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING);
-	if (adv_enabled) {
-		set_advertise_enable(false);
-	}
-
-#if defined(CONFIG_BT_OBSERVER)
-	scan_enabled = atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING);
-	if (scan_enabled) {
-		set_le_scan_enable(BT_HCI_LE_SCAN_DISABLE);
-	}
-#endif /* CONFIG_BT_OBSERVER */
-
-	err = addr_res_enable(BT_HCI_ADDR_RES_DISABLE);
-	if (err) {
-		BT_ERR("Disabling address resolution failed (err %d)", err);
-		goto done;
-	}
-
-	/* We checked size + 1 earlier, so here we know we can fit again */
-	if (bt_dev.le.rl_entries > bt_dev.le.rl_size) {
-		bt_dev.le.rl_entries--;
-		keys->keys &= ~BT_KEYS_IRK;
-		bt_keys_foreach(BT_KEYS_IRK, keys_add_id, NULL);
-		goto done;
-	}
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_REM_DEV_FROM_RL, sizeof(*cp));
-	if (!buf) {
-		goto done;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	bt_addr_le_copy(&cp->peer_id_addr, &keys->addr);
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_RL, buf, NULL);
-	if (err) {
-		BT_ERR("Failed to remove IRK from controller");
-		goto done;
-	}
-
-	bt_dev.le.rl_entries--;
-
-done:
-	/* Only re-enable if there are entries to do resolving with */
-	if (bt_dev.le.rl_entries) {
-		addr_res_enable(BT_HCI_ADDR_RES_ENABLE);
-	}
-
-#if defined(CONFIG_BT_OBSERVER)
-	if (scan_enabled) {
-		set_le_scan_enable(BT_HCI_LE_SCAN_ENABLE);
-	}
-#endif /* CONFIG_BT_OBSERVER */
-
-	if (adv_enabled) {
-		set_advertise_enable(true);
-	}
-}
-
-static void update_sec_level(struct bt_conn *conn)
-{
-	if (!conn->encrypt) {
-		conn->sec_level = BT_SECURITY_LOW;
-		return;
-	}
-
-	if (conn->le.keys && (conn->le.keys->flags & BT_KEYS_AUTHENTICATED)) {
+	/* Keys that reach a non-paired connection, e.g. from BR/EDR, say nothing about a TAK */
+	if (!bt_conn_le_non_paired(conn) && conn->le.keys &&
+	    (conn->le.keys->flags & BT_KEYS_AUTHENTICATED)) {
 		if (conn->le.keys->flags & BT_KEYS_SC &&
 		    conn->le.keys->enc_size == BT_SMP_MAX_ENC_KEY_SIZE) {
-			conn->sec_level = BT_SECURITY_FIPS;
+			conn->sec_level = BT_SECURITY_L4;
 		} else {
-			conn->sec_level = BT_SECURITY_HIGH;
+			conn->sec_level = BT_SECURITY_L3;
 		}
 	} else {
-		conn->sec_level = BT_SECURITY_MEDIUM;
+		conn->sec_level = BT_SECURITY_L2;
 	}
 
-	if (conn->required_sec_level > conn->sec_level) {
-		BT_ERR("Failed to set required security level");
-		bt_conn_disconnect(conn, BT_HCI_ERR_AUTHENTICATION_FAIL);
-	}
+	return !(conn->required_sec_level > conn->sec_level);
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_BREDR)
-static void hci_encrypt_change(struct net_buf *buf)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
+/* Common handling of the Encryption Change events. The MIC length and key schedule only apply to
+ * LE links.
+ */
+static void encrypt_change(uint16_t handle, uint8_t status, uint8_t encrypt, uint8_t mic_length,
+			   uint8_t key_schedule)
 {
-	struct bt_hci_evt_encrypt_change *evt = (void *)buf->data;
-	u16_t handle = sys_le16_to_cpu(evt->handle);
 	struct bt_conn *conn;
 
-	BT_DBG("status %u handle %u encrypt 0x%02x", evt->status, handle,
-	       evt->encrypt);
+	/* Only stored with CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+	ARG_UNUSED(mic_length);
+	ARG_UNUSED(key_schedule);
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_ALL);
 	if (!conn) {
-		BT_ERR("Unable to look up conn with handle %u", handle);
+		LOG_ERR("Unable to look up conn with handle %u", handle);
 		return;
 	}
 
-	if (evt->status) {
-		/* TODO report error */
-		if (conn->type == BT_CONN_TYPE_LE) {
-			/* reset required security level in case of error */
-			conn->required_sec_level = conn->sec_level;
-#if defined(CONFIG_BT_BREDR)
-		} else {
-			bt_l2cap_encrypt_change(conn, evt->status);
-			reset_pairing(conn);
-#endif /* CONFIG_BT_BREDR */
-		}
+	if (status) {
+		bt_conn_le_tak_enc_done(conn);
+		bt_conn_security_changed(conn, status,
+					 bt_security_err_get(status));
 		bt_conn_unref(conn);
 		return;
 	}
 
-	conn->encrypt = evt->encrypt;
+	if (conn->encrypt == encrypt) {
+		LOG_WRN("No change to encryption state (encrypt 0x%02x)", encrypt);
+		bt_conn_le_tak_enc_done(conn);
+		bt_conn_unref(conn);
+		return;
+	}
 
-#if defined(CONFIG_BT_SMP)
-	if (conn->type == BT_CONN_TYPE_LE) {
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+	if (bt_conn_is_le(conn)) {
+		conn->le.mic_length = mic_length;
+		conn->le.key_schedule = key_schedule;
+	}
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+
+	conn->encrypt = encrypt;
+
+#if defined(CONFIG_BT_LE_ENCRYPTION)
+	if (bt_conn_is_le(conn)) {
 		/*
 		 * we update keys properties only on successful encryption to
 		 * avoid losing valid keys if encryption was not successful.
@@ -2836,56 +4058,101 @@ static void hci_encrypt_change(struct net_buf *buf)
 		 * Update keys with last pairing info for proper sec level
 		 * update. This is done only for LE transport, for BR/EDR keys
 		 * are updated on HCI 'Link Key Notification Event'
+		 *
+		 * Not with an encryption mode that update_sec_level() rejects.
 		 */
-		if (conn->encrypt) {
+		if (IS_ENABLED(CONFIG_BT_SMP) && conn->encrypt && le_enc_mode_valid(conn)) {
 			bt_smp_update_keys(conn);
 		}
-		update_sec_level(conn);
+
+		if (!update_sec_level(conn)) {
+			status = BT_HCI_ERR_AUTH_FAIL;
+		}
+
+		/* After the encryption state and the level are recorded: bt_conn_le_tak_set()
+		 * and bt_conn_set_security() look at the pending state first and at those second.
+		 */
+		bt_conn_le_tak_enc_done(conn);
 	}
-#endif /* CONFIG_BT_SMP */
-#if defined(CONFIG_BT_BREDR)
-	if (conn->type == BT_CONN_TYPE_BR) {
-		update_sec_level_br(conn);
+#endif /* CONFIG_BT_LE_ENCRYPTION */
+#if defined(CONFIG_BT_CLASSIC)
+	if (bt_conn_is_br(conn)) {
+		if (!bt_br_update_sec_level(conn)) {
+			bt_conn_unref(conn);
+			return;
+		}
 
 		if (IS_ENABLED(CONFIG_BT_SMP)) {
 			/*
 			 * Start SMP over BR/EDR if we are pairing and are
-			 * master on the link
+			 * central on the link
 			 */
-			if (atomic_test_bit(conn->flags, BT_CONN_BR_PAIRING) &&
-			    conn->role == BT_CONN_ROLE_MASTER) {
+			if (atomic_test_bit(conn->flags, BT_CONN_BR_PAIRED) &&
+			    conn->role == BT_CONN_ROLE_CENTRAL) {
 				bt_smp_br_send_pairing_req(conn);
 			}
 		}
-
-		reset_pairing(conn);
 	}
-#endif /* CONFIG_BT_BREDR */
+#endif /* CONFIG_BT_CLASSIC */
 
-	bt_l2cap_encrypt_change(conn, evt->status);
-	bt_conn_security_changed(conn);
+	bt_conn_security_changed(conn, status, bt_security_err_get(status));
+
+	if (status) {
+		LOG_ERR("Failed to set required security level");
+		bt_conn_disconnect(conn, status);
+	}
 
 	bt_conn_unref(conn);
 }
 
-static void hci_encrypt_key_refresh_complete(struct net_buf *buf)
+static void hci_encrypt_change(struct net_buf *buf)
 {
-	struct bt_hci_evt_encrypt_key_refresh_complete *evt = (void *)buf->data;
+	struct bt_hci_evt_encrypt_change *evt = (void *)buf->data;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+
+	LOG_DBG("status 0x%02x %s handle %u encrypt 0x%02x", evt->status,
+		bt_hci_err_to_str(evt->status), handle, evt->encrypt);
+
+	/* Without the v3 event, an encrypted LE link uses the 32-bit MIC and no key schedule. */
+	encrypt_change(handle, evt->status, evt->encrypt, BT_HCI_ENC_MIC_LENGTH_32BIT,
+		       BT_HCI_KEY_SCHEDULE_NONE);
+}
+
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+static void hci_encrypt_change_v3(struct net_buf *buf)
+{
+	struct bt_hci_evt_encrypt_change_v3 *evt = (void *)buf->data;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+
+	LOG_DBG("status 0x%02x %s handle %u encrypt 0x%02x key size %u mic 0x%02x eks 0x%02x",
+		evt->status, bt_hci_err_to_str(evt->status), handle, evt->encrypt,
+		evt->enc_key_size, evt->mic_length, evt->key_schedule_enabled);
+
+	encrypt_change(handle, evt->status, evt->encrypt, evt->mic_length,
+		       evt->key_schedule_enabled);
+}
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+
+/* Common handling of the Encryption Key Refresh Complete events. */
+static void encrypt_key_refresh_complete(uint16_t handle, uint8_t status, uint8_t mic_length,
+					 uint8_t key_schedule)
+{
 	struct bt_conn *conn;
-	u16_t handle;
 
-	handle = sys_le16_to_cpu(evt->handle);
+	/* Only stored with CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+	ARG_UNUSED(mic_length);
+	ARG_UNUSED(key_schedule);
 
-	BT_DBG("status %u handle %u", evt->status, handle);
-
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_ALL);
 	if (!conn) {
-		BT_ERR("Unable to look up conn with handle %u", handle);
+		LOG_ERR("Unable to look up conn with handle %u", handle);
 		return;
 	}
 
-	if (evt->status) {
-		bt_l2cap_encrypt_change(conn, evt->status);
+	if (status) {
+		bt_conn_security_changed(conn, status,
+					 bt_security_err_get(status));
+		bt_conn_unref(conn);
 		return;
 	}
 
@@ -2895,481 +4162,657 @@ static void hci_encrypt_key_refresh_complete(struct net_buf *buf)
 	 * updated on HCI 'Link Key Notification Event', therefore update here
 	 * only security level based on available keys and encryption state.
 	 */
-#if defined(CONFIG_BT_SMP)
-	if (conn->type == BT_CONN_TYPE_LE) {
-		bt_smp_update_keys(conn);
-		update_sec_level(conn);
-	}
-#endif /* CONFIG_BT_SMP */
-#if defined(CONFIG_BT_BREDR)
-	if (conn->type == BT_CONN_TYPE_BR) {
-		update_sec_level_br(conn);
-	}
-#endif /* CONFIG_BT_BREDR */
+#if defined(CONFIG_BT_LE_ENCRYPTION)
+	if (bt_conn_is_le(conn)) {
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+		conn->le.mic_length = mic_length;
+		conn->le.key_schedule = key_schedule;
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
 
-	bt_l2cap_encrypt_change(conn, evt->status);
-	bt_conn_security_changed(conn);
+		/* Not with an encryption mode that update_sec_level() rejects */
+		if (IS_ENABLED(CONFIG_BT_SMP) && le_enc_mode_valid(conn)) {
+			bt_smp_update_keys(conn);
+		}
+
+		if (!update_sec_level(conn)) {
+			status = BT_HCI_ERR_AUTH_FAIL;
+		}
+	}
+#endif /* CONFIG_BT_LE_ENCRYPTION */
+#if defined(CONFIG_BT_CLASSIC)
+	if (bt_conn_is_br(conn)) {
+		if (!bt_br_update_sec_level(conn)) {
+			bt_conn_unref(conn);
+			return;
+		}
+
+		if (IS_ENABLED(CONFIG_BT_SMP)) {
+			/*
+			 * Start SMP over BR/EDR if we are pairing and are
+			 * central on the link
+			 */
+			if (atomic_test_bit(conn->flags, BT_CONN_BR_PAIRED) &&
+			    conn->role == BT_CONN_ROLE_CENTRAL) {
+				bt_smp_br_send_pairing_req(conn);
+			}
+		}
+	}
+#endif /* CONFIG_BT_CLASSIC */
+
+	bt_conn_security_changed(conn, status, bt_security_err_get(status));
+	if (status) {
+		LOG_ERR("Failed to set required security level");
+		bt_conn_disconnect(conn, status);
+	}
+
 	bt_conn_unref(conn);
 }
-#endif /* CONFIG_BT_SMP || CONFIG_BT_BREDR */
 
-#if defined(CONFIG_BT_SMP)
-static void le_ltk_neg_reply(u16_t handle)
+static void hci_encrypt_key_refresh_complete(struct net_buf *buf)
+{
+	struct bt_hci_evt_encrypt_key_refresh_complete *evt = (void *)buf->data;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+
+	LOG_DBG("status 0x%02x %s handle %u", evt->status, bt_hci_err_to_str(evt->status), handle);
+
+	/* Without the v2 event, an encrypted LE link uses the 32-bit MIC and no key schedule. */
+	encrypt_key_refresh_complete(handle, evt->status, BT_HCI_ENC_MIC_LENGTH_32BIT,
+				     BT_HCI_KEY_SCHEDULE_NONE);
+}
+
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+static void hci_encrypt_key_refresh_complete_v2(struct net_buf *buf)
+{
+	struct bt_hci_evt_encrypt_key_refresh_complete_v2 *evt = (void *)buf->data;
+	uint16_t handle = sys_le16_to_cpu(evt->handle);
+
+	LOG_DBG("status 0x%02x %s handle %u mic 0x%02x eks 0x%02x", evt->status,
+		bt_hci_err_to_str(evt->status), handle, evt->mic_length, evt->key_schedule_enabled);
+
+	encrypt_key_refresh_complete(handle, evt->status, evt->mic_length,
+				     evt->key_schedule_enabled);
+}
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
+
+#if defined(CONFIG_BT_REMOTE_VERSION)
+static void bt_hci_evt_read_remote_version_complete(struct net_buf *buf)
+{
+	struct bt_hci_evt_remote_version_info *evt;
+	struct bt_conn *conn;
+	uint16_t handle;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+	handle = sys_le16_to_cpu(evt->handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_ALL);
+	if (!conn) {
+		LOG_ERR("No connection for handle %u", handle);
+		return;
+	}
+
+	if (!evt->status) {
+		conn->rv.version = evt->version;
+		conn->rv.manufacturer = sys_le16_to_cpu(evt->manufacturer);
+		conn->rv.subversion = sys_le16_to_cpu(evt->subversion);
+	}
+
+	atomic_set_bit(conn->flags, BT_CONN_AUTO_VERSION_INFO);
+
+	if (IS_ENABLED(CONFIG_BT_REMOTE_INFO) &&
+	    atomic_test_bit(conn->flags, BT_CONN_LE_FEATURES_EXCHANGED)) {
+		/* Remote features is already present */
+		bt_conn_notify_remote_info(conn);
+	}
+
+	bt_conn_unref(conn);
+}
+#endif /* CONFIG_BT_REMOTE_VERSION */
+
+static void hci_hardware_error(struct net_buf *buf)
+{
+	struct bt_hci_evt_hardware_error *evt;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+
+	LOG_ERR("Hardware error, hardware code: %d", evt->hardware_code);
+}
+
+#if defined(CONFIG_BT_LE_ENCRYPTION)
+static void le_ltk_neg_reply(uint16_t handle)
 {
 	struct bt_hci_cp_le_ltk_req_neg_reply *cp;
 	struct net_buf *buf;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_LTK_REQ_NEG_REPLY, sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
-		BT_ERR("Out of command buffers");
+		LOG_ERR("Out of command buffers");
 
 		return;
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
-	cp->handle = handle;
+	cp->handle = sys_cpu_to_le16(handle);
 
-	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_NEG_REPLY, buf);
+	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_NEG_REPLY, net_buf_take_plain(&buf));
+}
+
+static void le_ltk_reply(uint16_t handle, uint8_t *ltk)
+{
+	struct bt_hci_cp_le_ltk_req_reply *cp;
+	struct net_buf *buf;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		LOG_ERR("Out of command buffers");
+		return;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->handle = sys_cpu_to_le16(handle);
+	memcpy(cp->ltk, ltk, sizeof(cp->ltk));
+
+	bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_REPLY, net_buf_take_plain(&buf));
 }
 
 static void le_ltk_request(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_ltk_request *evt = (void *)buf->data;
-	struct bt_hci_cp_le_ltk_req_reply *cp;
 	struct bt_conn *conn;
-	u16_t handle;
-	u8_t tk[16];
+	uint16_t handle;
+	uint8_t ltk[16];
+	uint64_t rand_value;
+	bool reply = false;
+	uint16_t ediv;
 
 	handle = sys_le16_to_cpu(evt->handle);
 
-	BT_DBG("handle %u", handle);
+	LOG_DBG("handle %u", handle);
 
-	conn = bt_conn_lookup_handle(handle);
+	conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE);
 	if (!conn) {
-		BT_ERR("Unable to lookup conn for handle %u", handle);
+		LOG_ERR("Unable to lookup conn for handle %u", handle);
 		return;
 	}
 
-	/*
-	 * if TK is present use it, that means pairing is in progress and
-	 * we should use new TK for encryption
-	 *
-	 * Both legacy STK and LE SC LTK have rand and ediv equal to zero.
-	 */
-	if (evt->rand == 0U && evt->ediv == 0U && bt_smp_get_tk(conn, tk)) {
-		buf = bt_hci_cmd_create(BT_HCI_OP_LE_LTK_REQ_REPLY,
-					sizeof(*cp));
-		if (!buf) {
-			BT_ERR("Out of command buffers");
-			goto done;
+	(void)memcpy(&rand_value, evt->rand, sizeof(rand_value));
+	(void)memcpy(&ediv, evt->ediv, sizeof(ediv));
+
+	if (IS_ENABLED(CONFIG_BT_TAK) && bt_conn_le_non_paired(conn)) {
+		/* Core 7.0 Vol 3 Part C 10.6.2: a TAK goes with EDIV and Rand zero */
+		if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && rand_value == 0U && ediv == 0U) {
+			reply = bt_conn_le_tak_take(conn, ltk);
 		}
-
-		cp = net_buf_add(buf, sizeof(*cp));
-		cp->handle = evt->handle;
-		memcpy(cp->ltk, tk, sizeof(cp->ltk));
-
-		bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_REPLY, buf);
-		goto done;
+	} else if (IS_ENABLED(CONFIG_BT_SMP)) {
+		reply = bt_smp_request_ltk(conn, rand_value, ediv, ltk);
+	} else {
+		/* No source of keys: the negative reply below */
 	}
 
-	if (!conn->le.keys) {
-		conn->le.keys = bt_keys_find(BT_KEYS_LTK_P256, conn->id,
-					     &conn->le.dst);
-		if (!conn->le.keys) {
-			conn->le.keys = bt_keys_find(BT_KEYS_SLAVE_LTK,
-						     conn->id, &conn->le.dst);
-		}
+	if (reply) {
+		le_ltk_reply(handle, ltk);
+	} else {
+		le_ltk_neg_reply(handle);
 	}
 
-	if (conn->le.keys && (conn->le.keys->keys & BT_KEYS_LTK_P256) &&
-	    evt->rand == 0U && evt->ediv == 0U) {
-		buf = bt_hci_cmd_create(BT_HCI_OP_LE_LTK_REQ_REPLY,
-					sizeof(*cp));
-		if (!buf) {
-			BT_ERR("Out of command buffers");
-			goto done;
-		}
-
-		cp = net_buf_add(buf, sizeof(*cp));
-		cp->handle = evt->handle;
-
-		/* use only enc_size bytes of key for encryption */
-		memcpy(cp->ltk, conn->le.keys->ltk.val,
-		       conn->le.keys->enc_size);
-		if (conn->le.keys->enc_size < sizeof(cp->ltk)) {
-			(void)memset(cp->ltk + conn->le.keys->enc_size, 0,
-				     sizeof(cp->ltk) - conn->le.keys->enc_size);
-		}
-
-		bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_REPLY, buf);
-		goto done;
-	}
-
-#if !defined(CONFIG_BT_SMP_SC_PAIR_ONLY)
-	if (conn->le.keys && (conn->le.keys->keys & BT_KEYS_SLAVE_LTK) &&
-	    !memcmp(conn->le.keys->slave_ltk.rand, &evt->rand, 8) &&
-	    !memcmp(conn->le.keys->slave_ltk.ediv, &evt->ediv, 2)) {
-		buf = bt_hci_cmd_create(BT_HCI_OP_LE_LTK_REQ_REPLY,
-					sizeof(*cp));
-		if (!buf) {
-			BT_ERR("Out of command buffers");
-			goto done;
-		}
-
-		cp = net_buf_add(buf, sizeof(*cp));
-		cp->handle = evt->handle;
-
-		/* use only enc_size bytes of key for encryption */
-		memcpy(cp->ltk, conn->le.keys->slave_ltk.val,
-		       conn->le.keys->enc_size);
-		if (conn->le.keys->enc_size < sizeof(cp->ltk)) {
-			(void)memset(cp->ltk + conn->le.keys->enc_size, 0,
-				     sizeof(cp->ltk) - conn->le.keys->enc_size);
-		}
-
-		bt_hci_cmd_send(BT_HCI_OP_LE_LTK_REQ_REPLY, buf);
-		goto done;
-	}
-#endif /* !CONFIG_BT_SMP_SC_PAIR_ONLY */
-
-	le_ltk_neg_reply(evt->handle);
-
-done:
 	bt_conn_unref(conn);
 }
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
 
-#if defined(CONFIG_BT_ECC)
-static void le_pkey_complete(struct net_buf *buf)
+static void hci_reset_complete(void)
 {
-	struct bt_hci_evt_le_p256_public_key_complete *evt = (void *)buf->data;
-	struct bt_pub_key_cb *cb;
-
-	BT_DBG("status: 0x%x", evt->status);
-
-	atomic_clear_bit(bt_dev.flags, BT_DEV_PUB_KEY_BUSY);
-
-	if (!evt->status) {
-		memcpy(pub_key, evt->key, 64);
-		atomic_set_bit(bt_dev.flags, BT_DEV_HAS_PUB_KEY);
-	}
-
-	for (cb = pub_key_cb; cb; cb = cb->_next) {
-		cb->func(evt->status ? NULL : evt->key);
-	}
-}
-
-static void le_dhkey_complete(struct net_buf *buf)
-{
-	struct bt_hci_evt_le_generate_dhkey_complete *evt = (void *)buf->data;
-
-	BT_DBG("status: 0x%x", evt->status);
-
-	if (dh_key_cb) {
-		dh_key_cb(evt->status ? NULL : evt->dhkey);
-		dh_key_cb = NULL;
-	}
-}
-#endif /* CONFIG_BT_ECC */
-
-static void hci_reset_complete(struct net_buf *buf)
-{
-	u8_t status = buf->data[0];
 	atomic_t flags;
 
-	BT_DBG("status %u", status);
-
-	if (status) {
-		return;
+	if (IS_ENABLED(CONFIG_BT_OBSERVER)) {
+		bt_scan_reset();
 	}
 
-	scan_dev_found_cb = NULL;
-#if defined(CONFIG_BT_BREDR)
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
-#endif /* CONFIG_BT_BREDR */
+#if defined(CONFIG_BT_CLASSIC)
+	bt_br_discovery_reset();
+#endif /* CONFIG_BT_CLASSIC */
 
 	flags = (atomic_get(bt_dev.flags) & BT_DEV_PERSISTENT_FLAGS);
 	atomic_set(bt_dev.flags, flags);
 }
 
-static void hci_cmd_done(u16_t opcode, u8_t status, struct net_buf *buf)
+static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_buf)
 {
-	BT_DBG("opcode 0x%04x status 0x%02x buf %p", opcode, status, buf);
+	/* Original command buffer. */
+	struct net_buf *buf = NULL;
+	struct bt_hci_cmd_op *op = NULL;
+	uint16_t expected = 0U;
+	k_spinlock_key_t key;
+	int result = 0;
 
-	if (net_buf_pool_get(buf->pool_id) != &hci_cmd_pool) {
-		BT_WARN("opcode 0x%04x pool id %u pool %p != &hci_cmd_pool %p",
-			opcode, buf->pool_id, net_buf_pool_get(buf->pool_id),
-			&hci_cmd_pool);
-		return;
+	LOG_DBG("opcode 0x%04x status 0x%02x %s buf %p", opcode,
+		status, bt_hci_err_to_str(status), evt_buf);
+
+	/* Unsolicited cmd complete. This does not complete a command.
+	 * The controller can send these for effect of the `ncmd` field.
+	 */
+	if (opcode == 0) {
+		goto exit;
 	}
 
-	if (cmd(buf)->opcode != opcode) {
-		BT_WARN("OpCode 0x%04x completed instead of expected 0x%04x",
-			opcode, cmd(buf)->opcode);
+	/* Take the original command buffer reference, unless the response
+	 * is for a different command than the one sent to the controller.
+	 */
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	buf = bt_dev.sent_cmd;
+	if (buf != NULL && cmd(buf)->opcode == opcode) {
+		bt_dev.sent_cmd = NULL;
+		op = cmd_op_detach(buf);
+		cmd_deadline_restart();
+	} else {
+		expected = (buf != NULL) ? cmd(buf)->opcode : 0U;
+		buf = NULL;
+	}
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (buf == NULL) {
+		if (expected != 0U) {
+			LOG_ERR("OpCode 0x%04x completed instead of expected 0x%04x", opcode,
+				expected);
+		} else {
+			LOG_ERR("No command sent for cmd complete 0x%04x", opcode);
+		}
+
+		goto exit;
+	}
+
+	if (op != NULL) {
+		/* The return parameter handler reads them here. The operation
+		 * is handed back below, after the buffer has been released.
+		 */
+		result = cmd_op_rsp(op, status, evt_buf);
+		goto exit;
+	}
+
+	/* Response data is to be delivered in the original command
+	 * buffer.
+	 */
+	if (evt_buf != buf) {
+		net_buf_reset(buf);
+
+		if (evt_buf->len > net_buf_tailroom(buf)) {
+			/* The command buffer holds a response of the size that
+			 * CONFIG_BT_BUF_EVT_RX_SIZE allows. A longer one cannot
+			 * be handed over, so the command fails.
+			 */
+			LOG_ERR("Response to opcode 0x%04x too long (%u bytes)", opcode,
+				evt_buf->len);
+			status = BT_HCI_ERR_UNSPECIFIED;
+		} else {
+			net_buf_add_mem(buf, evt_buf->data, evt_buf->len);
+		}
+	}
+
+	if (cmd(buf)->state && !status) {
+		struct bt_hci_cmd_state_set *update = cmd(buf)->state;
+
+		/* bt_recv() has locked the scheduler, so no thread can delete
+		 * the object between the check and the update.
+		 */
+		if (update->gen == NULL || *update->gen == update->expected_gen) {
+			atomic_set_bit_to(update->target, update->bit, update->val);
+		}
 	}
 
 	/* If the command was synchronous wake up bt_hci_cmd_send_sync() */
 	if (cmd(buf)->sync) {
+		LOG_DBG("sync cmd released");
 		cmd(buf)->status = status;
 		k_sem_give(cmd(buf)->sync);
+	}
+
+exit:
+	if (buf) {
+		net_buf_unref(buf);
+	}
+
+	/* Only after the command buffer has been released: the owner of the
+	 * operation may be slow to collect the result, and must not hold up
+	 * other commands while it does.
+	 */
+	if (op != NULL) {
+		cmd_op_complete(op, result);
 	}
 }
 
 static void hci_cmd_complete(struct net_buf *buf)
 {
-	struct bt_hci_evt_cmd_complete *evt;
-	u8_t status, ncmd;
-	u16_t opcode;
+	struct bt_hci_pkt_cmd_rsp rsp;
+	int err;
 
-	evt = net_buf_pull_mem(buf, sizeof(*evt));
-	ncmd = evt->ncmd;
-	opcode = sys_le16_to_cpu(evt->opcode);
-
-	BT_DBG("opcode 0x%04x", opcode);
-
-	/* All command return parameters have a 1-byte status in the
-	 * beginning, so we can safely make this generalization.
-	 */
-	status = buf->data[0];
-
-	hci_cmd_done(opcode, status, buf);
-
-	/* Allow next command to be sent */
-	if (ncmd) {
-		k_sem_give(&bt_dev.ncmd_sem);
+	err = bt_hci_pkt_pull_cmd_complete(&buf->b, &rsp);
+	if (err == -ENODATA) {
+		/* The return parameters lack the status they start with, so
+		 * rsp carries BT_HCI_ERR_UNSPECIFIED: the command fails below
+		 * instead of leaving its sender waiting for the command timeout,
+		 * and the command flow control keeps going.
+		 */
+		LOG_WRN("Command Complete for opcode 0x%04x without status", rsp.opcode);
+	} else if (err != 0) {
+		LOG_WRN("Malformed Command Complete event (err %d)", err);
+		return;
 	}
+
+	LOG_DBG("opcode 0x%04x", rsp.opcode);
+
+	/* HOST_NUM_COMPLETED_PACKETS should not generate a response under normal operation.
+	 * The generation of this command ignores `ncmd_sem`, so should not be given here.
+	 */
+	if (rsp.opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
+		LOG_WRN("Unexpected HOST_NUM_COMPLETED_PACKETS, status 0x%02x %s",
+			rsp.status, bt_hci_err_to_str(rsp.status));
+		return;
+	}
+
+	hci_cmd_done(rsp.opcode, rsp.status, buf);
+
+	/* Also when the count allows no further command */
+	cmd_credit_update(rsp.ncmd);
 }
 
 static void hci_cmd_status(struct net_buf *buf)
 {
-	struct bt_hci_evt_cmd_status *evt;
-	u16_t opcode;
-	u8_t ncmd;
-
-	evt = net_buf_pull_mem(buf, sizeof(*evt));
-	opcode = sys_le16_to_cpu(evt->opcode);
-	ncmd = evt->ncmd;
-
-	BT_DBG("opcode 0x%04x", opcode);
-
-	hci_cmd_done(opcode, evt->status, buf);
-
-	/* Allow next command to be sent */
-	if (ncmd) {
-		k_sem_give(&bt_dev.ncmd_sem);
-	}
-}
-
-#if defined(CONFIG_BT_OBSERVER)
-static int start_le_scan(u8_t scan_type, u16_t interval, u16_t window)
-{
-	struct bt_hci_cp_le_set_scan_param set_param;
-	struct net_buf *buf;
+	struct bt_hci_pkt_cmd_rsp rsp;
 	int err;
 
-	(void)memset(&set_param, 0, sizeof(set_param));
-
-	set_param.scan_type = scan_type;
-
-	/* for the rest parameters apply default values according to
-	 *  spec 4.2, vol2, part E, 7.8.10
-	 */
-	set_param.interval = sys_cpu_to_le16(interval);
-	set_param.window = sys_cpu_to_le16(window);
-	set_param.filter_policy = 0x00;
-
-	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		err = le_set_private_addr(BT_ID_DEFAULT);
-		if (err) {
-			return err;
-		}
-
-		if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
-			set_param.addr_type = BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
-		} else {
-			set_param.addr_type = BT_ADDR_LE_RANDOM;
-		}
-	} else {
-		set_param.addr_type =  bt_dev.id_addr[0].type;
-
-		/* Use NRPA unless identity has been explicitly requested
-		 * (through Kconfig), or if there is no advertising ongoing.
+	err = bt_hci_pkt_pull_cmd_status(&buf->b, &rsp);
+	if (err != 0) {
+		/* Not reachable: the event dispatch guarantees the parameters
+		 * a Command Status event consists of, so there is nothing to
+		 * recover here.
 		 */
-		if (!IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY) &&
-		    scan_type == BT_HCI_LE_SCAN_ACTIVE &&
-		    !atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-			err = le_set_private_addr(BT_ID_DEFAULT);
-			if (err) {
-				return err;
+		LOG_WRN("Malformed Command Status event (err %d)", err);
+		return;
+	}
+
+	LOG_DBG("opcode 0x%04x", rsp.opcode);
+
+	hci_cmd_done(rsp.opcode, rsp.status, buf);
+
+	/* Also when the count allows no further command */
+	cmd_credit_update(rsp.ncmd);
+}
+
+int bt_hci_get_conn_handle(const struct bt_conn *conn, uint16_t *conn_handle)
+{
+	if (conn->state != BT_CONN_CONNECTED) {
+		return -ENOTCONN;
+	}
+
+	*conn_handle = conn->handle;
+	return 0;
+}
+
+#if defined(CONFIG_BT_EXT_ADV)
+int bt_hci_get_adv_handle(const struct bt_le_ext_adv *adv, uint8_t *adv_handle)
+{
+	if (!atomic_test_bit(adv->flags, BT_ADV_CREATED)) {
+		return -EINVAL;
+	}
+
+	*adv_handle = adv->handle;
+	return 0;
+}
+#endif /* CONFIG_BT_EXT_ADV */
+
+#if defined(CONFIG_BT_PER_ADV_SYNC)
+int bt_hci_get_adv_sync_handle(const struct bt_le_per_adv_sync *sync, uint16_t *sync_handle)
+{
+	if (!atomic_test_bit(sync->flags, BT_PER_ADV_SYNC_CREATED)) {
+		return -EINVAL;
+	}
+
+	*sync_handle = sync->handle;
+
+	return 0;
+}
+#endif
+
+#if defined(CONFIG_BT_HCI_VS_EVT_USER)
+int bt_hci_register_vnd_evt_cb(bt_hci_vnd_evt_cb_t cb)
+{
+	hci_vnd_evt_cb = cb;
+	return 0;
+}
+#endif /* CONFIG_BT_HCI_VS_EVT_USER */
+
+#if defined(CONFIG_BT_TRANSMIT_POWER_CONTROL)
+void bt_hci_le_transmit_power_report(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_transmit_power_report *evt;
+	struct bt_conn_le_tx_power_report report;
+	struct bt_conn *conn;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+	conn = bt_conn_lookup_handle(sys_le16_to_cpu(evt->handle), BT_CONN_TYPE_LE);
+	if (!conn) {
+		LOG_ERR("Unknown conn handle 0x%04X for transmit power report",
+		       sys_le16_to_cpu(evt->handle));
+		return;
+	}
+
+	report.reason = evt->reason;
+	report.phy = evt->phy;
+	report.tx_power_level = evt->tx_power_level;
+	report.tx_power_level_flag = evt->tx_power_level_flag;
+	report.delta = evt->delta;
+
+	bt_conn_notify_tx_power_report(conn, report);
+
+	bt_conn_unref(conn);
+}
+#endif /* CONFIG_BT_TRANSMIT_POWER_CONTROL */
+
+#if defined(CONFIG_BT_PATH_LOSS_MONITORING)
+void bt_hci_le_path_loss_threshold_event(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_path_loss_threshold *evt;
+	struct bt_conn_le_path_loss_threshold_report report;
+	struct bt_conn *conn;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+
+	if (evt->zone_entered > BT_CONN_LE_PATH_LOSS_ZONE_ENTERED_HIGH) {
+		LOG_ERR("Invalid zone %u in bt_hci_evt_le_path_loss_threshold",
+			evt->zone_entered);
+		return;
+	}
+
+	conn = bt_conn_lookup_handle(sys_le16_to_cpu(evt->handle), BT_CONN_TYPE_LE);
+	if (!conn) {
+		LOG_ERR("Unknown conn handle 0x%04X for path loss threshold report",
+		       sys_le16_to_cpu(evt->handle));
+		return;
+	}
+
+	if (evt->current_path_loss == BT_HCI_LE_PATH_LOSS_UNAVAILABLE) {
+		report.zone = BT_CONN_LE_PATH_LOSS_ZONE_UNAVAILABLE;
+		report.path_loss = BT_HCI_LE_PATH_LOSS_UNAVAILABLE;
+	} else {
+		report.zone = evt->zone_entered;
+		report.path_loss = evt->current_path_loss;
+	}
+
+	bt_conn_notify_path_loss_threshold_report(conn, report);
+
+	bt_conn_unref(conn);
+}
+#endif /* CONFIG_BT_PATH_LOSS_MONITORING */
+
+#if defined(CONFIG_BT_SUBRATING)
+void bt_hci_le_subrate_change_event(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_subrate_change *evt;
+	struct bt_conn_le_subrate_changed params;
+	struct bt_conn *conn;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+
+	conn = bt_conn_lookup_handle(sys_le16_to_cpu(evt->handle), BT_CONN_TYPE_LE);
+	if (!conn) {
+		LOG_ERR("Unknown conn handle 0x%04X for subrating event",
+		       sys_le16_to_cpu(evt->handle));
+		return;
+	}
+
+	if (evt->status == BT_HCI_ERR_SUCCESS) {
+		conn->le.subrate.factor = sys_le16_to_cpu(evt->subrate_factor);
+		conn->le.subrate.continuation_number = sys_le16_to_cpu(evt->continuation_number);
+		conn->le.latency = sys_le16_to_cpu(evt->peripheral_latency);
+		conn->le.timeout = sys_le16_to_cpu(evt->supervision_timeout);
+
+		if (!IS_ENABLED(CONFIG_BT_CONN_PARAM_ANY)) {
+			if (!IN_RANGE(conn->le.subrate.factor, BT_HCI_LE_SUBRATE_FACTOR_MIN,
+				      BT_HCI_LE_SUBRATE_FACTOR_MAX)) {
+				LOG_WRN("subrate_factor exceeds the valid range %d",
+					conn->le.subrate.factor);
 			}
-
-			set_param.addr_type = BT_ADDR_LE_RANDOM;
-		} else if (set_param.addr_type == BT_ADDR_LE_RANDOM) {
-			set_random_address(&bt_dev.id_addr[0].a);
+			if (conn->le.latency > BT_HCI_LE_PERIPHERAL_LATENCY_MAX) {
+				LOG_WRN("peripheral_latency exceeds the valid range 0x%04x",
+					conn->le.latency);
+			}
+			if (conn->le.subrate.continuation_number > BT_HCI_LE_CONTINUATION_NUM_MAX) {
+				LOG_WRN("continuation_number exceeds the valid range %d",
+					conn->le.subrate.continuation_number);
+			}
+			if (!IN_RANGE(conn->le.timeout, BT_HCI_LE_SUPERVISION_TIMEOUT_MIN,
+				      BT_HCI_LE_SUPERVISION_TIMEOUT_MAX)) {
+				LOG_WRN("supervision_timeout exceeds the valid range 0x%04x",
+					conn->le.timeout);
+			}
 		}
 	}
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_SCAN_PARAM, sizeof(set_param));
-	if (!buf) {
-		return -ENOBUFS;
-	}
+	params.status = evt->status;
+	params.factor = conn->le.subrate.factor;
+	params.continuation_number = conn->le.subrate.continuation_number;
+	params.peripheral_latency = conn->le.latency;
+	params.supervision_timeout = conn->le.timeout;
 
-	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+	bt_conn_notify_subrate_change(conn, params);
 
-	bt_hci_cmd_send(BT_HCI_OP_LE_SET_SCAN_PARAM, buf);
-
-	err = set_le_scan_enable(BT_HCI_LE_SCAN_ENABLE);
-	if (err) {
-		return err;
-	}
-
-	atomic_set_bit_to(bt_dev.flags, BT_DEV_ACTIVE_SCAN,
-			  scan_type == BT_HCI_LE_SCAN_ACTIVE);
-
-	return 0;
+	bt_conn_unref(conn);
 }
+#endif /* CONFIG_BT_SUBRATING */
 
-int bt_le_scan_update(bool fast_scan)
+#if defined(CONFIG_BT_SHORTER_CONNECTION_INTERVALS)
+void bt_hci_le_conn_rate_change_event(struct net_buf *buf)
 {
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_EXPLICIT_SCAN)) {
-		return 0;
+	struct bt_hci_evt_le_conn_rate_change *evt;
+	struct bt_conn_le_conn_rate_changed params;
+	struct bt_conn *conn;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+
+	conn = bt_conn_lookup_handle(sys_le16_to_cpu(evt->handle), BT_CONN_TYPE_LE);
+	if (conn == NULL) {
+		LOG_ERR("Unknown conn handle 0x%04X for connection rate event",
+			sys_le16_to_cpu(evt->handle));
+		return;
 	}
 
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING)) {
-		int err;
+	if (evt->status == BT_HCI_ERR_SUCCESS) {
+		conn->le.interval_us =
+			BT_CONN_SCI_INTERVAL_TO_US(sys_le16_to_cpu(evt->conn_interval));
+		conn->le.subrate.factor = sys_le16_to_cpu(evt->subrate_factor);
+		conn->le.subrate.continuation_number = sys_le16_to_cpu(evt->continuation_number);
+		conn->le.latency = sys_le16_to_cpu(evt->peripheral_latency);
+		conn->le.timeout = sys_le16_to_cpu(evt->supervision_timeout);
 
-		err = set_le_scan_enable(BT_HCI_LE_SCAN_DISABLE);
-		if (err) {
-			return err;
+		if (!IS_ENABLED(CONFIG_BT_CONN_PARAM_ANY)) {
+			if (!IN_RANGE(conn->le.interval_us / BT_HCI_LE_SCI_INTERVAL_UNIT_US,
+				      BT_HCI_LE_SCI_INTERVAL_MIN_125US,
+				      BT_HCI_LE_SCI_INTERVAL_MAX_125US)) {
+				LOG_WRN("interval_us exceeds the valid range %u us",
+					conn->le.interval_us);
+			}
+			if (!IN_RANGE(conn->le.subrate.factor, BT_HCI_LE_SUBRATE_FACTOR_MIN,
+				      BT_HCI_LE_SUBRATE_FACTOR_MAX)) {
+				LOG_WRN("subrate_factor exceeds the valid range %d",
+					conn->le.subrate.factor);
+			}
+			if (conn->le.latency > BT_HCI_LE_PERIPHERAL_LATENCY_MAX) {
+				LOG_WRN("peripheral_latency exceeds the valid range 0x%04x",
+					conn->le.latency);
+			}
+			if (conn->le.subrate.continuation_number > BT_HCI_LE_CONTINUATION_NUM_MAX) {
+				LOG_WRN("continuation_number exceeds the valid range %d",
+					conn->le.subrate.continuation_number);
+			}
+			if (!IN_RANGE(conn->le.timeout, BT_HCI_LE_SUPERVISION_TIMEOUT_MIN,
+				      BT_HCI_LE_SUPERVISION_TIMEOUT_MAX)) {
+				LOG_WRN("supervision_timeout exceeds the valid range 0x%04x",
+					conn->le.timeout);
+			}
 		}
+
+		params.interval_us = conn->le.interval_us;
+		params.subrate_factor = conn->le.subrate.factor;
+		params.continuation_number = conn->le.subrate.continuation_number;
+		params.peripheral_latency = conn->le.latency;
+		params.supervision_timeout_10ms = conn->le.timeout;
+
+		bt_conn_notify_conn_rate_change(conn, evt->status, &params);
+	} else {
+		bt_conn_notify_conn_rate_change(conn, evt->status, NULL);
 	}
 
-	if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
-		u16_t interval, window;
-		struct bt_conn *conn;
-
-		/* don't restart scan if we have pending connection */
-		conn = bt_conn_lookup_state_le(NULL, BT_CONN_CONNECT);
-		if (conn) {
-			bt_conn_unref(conn);
-			return 0;
-		}
-
-		conn = bt_conn_lookup_state_le(NULL, BT_CONN_CONNECT_SCAN);
-		if (!conn) {
-			return 0;
-		}
-
-		atomic_set_bit(bt_dev.flags, BT_DEV_SCAN_FILTER_DUP);
-
-		bt_conn_unref(conn);
-
-		if (fast_scan) {
-			interval = BT_GAP_SCAN_FAST_INTERVAL;
-			window = BT_GAP_SCAN_FAST_WINDOW;
-		} else {
-			interval = CONFIG_BT_BACKGROUND_SCAN_INTERVAL;
-			window = CONFIG_BT_BACKGROUND_SCAN_WINDOW;
-		}
-
-		return start_le_scan(BT_HCI_LE_SCAN_PASSIVE, interval, window);
-	}
-
-	return 0;
+	bt_conn_unref(conn);
 }
+#endif /* CONFIG_BT_SHORTER_CONNECTION_INTERVALS */
 
-void bt_data_parse(struct net_buf_simple *ad,
-		   bool (*func)(struct bt_data *data, void *user_data),
-		   void *user_data)
+static const struct event_handler vs_events[] = {
+#if defined(CONFIG_BT_DF_VS_CL_IQ_REPORT_16_BITS_IQ_SAMPLES)
+	EVENT_HANDLER(BT_HCI_EVT_VS_LE_CONNECTIONLESS_IQ_REPORT,
+		      bt_hci_le_vs_df_connectionless_iq_report,
+		      sizeof(struct bt_hci_evt_vs_le_connectionless_iq_report)),
+#endif /* CONFIG_BT_DF_VS_CL_IQ_REPORT_16_BITS_IQ_SAMPLES */
+#if defined(CONFIG_BT_DF_VS_CONN_IQ_REPORT_16_BITS_IQ_SAMPLES)
+	EVENT_HANDLER(BT_HCI_EVT_VS_LE_CONNECTION_IQ_REPORT, bt_hci_le_vs_df_connection_iq_report,
+		      sizeof(struct bt_hci_evt_vs_le_connection_iq_report)),
+#endif /* CONFIG_BT_DF_VS_CONN_IQ_REPORT_16_BITS_IQ_SAMPLES */
+};
+
+static void hci_vendor_event(struct net_buf *buf)
 {
-	while (ad->len > 1) {
-		struct bt_data data;
-		u8_t len;
+	bool handled = false;
 
-		len = net_buf_simple_pull_u8(ad);
-		if (len == 0U) {
-			/* Early termination */
-			return;
-		}
+#if defined(CONFIG_BT_HCI_VS_EVT_USER)
+	if (hci_vnd_evt_cb) {
+		struct net_buf_simple_state state;
 
-		if (len > ad->len) {
-			BT_WARN("Malformed data");
-			return;
-		}
+		net_buf_simple_save(&buf->b, &state);
 
-		data.type = net_buf_simple_pull_u8(ad);
-		data.data_len = len - 1;
-		data.data = ad->data;
+		handled = hci_vnd_evt_cb(&buf->b);
 
-		if (!func(&data, user_data)) {
-			return;
-		}
+		net_buf_simple_restore(&buf->b, &state);
+	}
+#endif /* CONFIG_BT_HCI_VS_EVT_USER */
 
-		net_buf_simple_pull(ad, len - 1);
+	if (IS_ENABLED(CONFIG_BT_HCI_VS) && !handled) {
+		struct bt_hci_evt_vs *evt;
+
+		evt = net_buf_pull_mem(buf, sizeof(*evt));
+
+		LOG_DBG("subevent 0x%02x", evt->subevent);
+
+		handle_vs_event(evt->subevent, buf, vs_events, ARRAY_SIZE(vs_events));
 	}
 }
-
-static void le_adv_report(struct net_buf *buf)
-{
-	u8_t num_reports = net_buf_pull_u8(buf);
-	struct bt_hci_evt_le_advertising_info *info;
-
-	BT_DBG("Adv number of reports %u",  num_reports);
-
-	while (num_reports--) {
-		bt_addr_le_t id_addr;
-		s8_t rssi;
-
-		if (buf->len < sizeof(*info)) {
-			BT_ERR("Unexpected end of buffer");
-			break;
-		}
-
-		info = net_buf_pull_mem(buf, sizeof(*info));
-		rssi = info->data[info->length];
-
-		BT_DBG("%s event %u, len %u, rssi %d dBm",
-		       bt_addr_le_str(&info->addr),
-		       info->evt_type, info->length, rssi);
-
-		if (info->addr.type == BT_ADDR_LE_PUBLIC_ID ||
-		    info->addr.type == BT_ADDR_LE_RANDOM_ID) {
-			bt_addr_le_copy(&id_addr, &info->addr);
-			id_addr.type -= BT_ADDR_LE_PUBLIC_ID;
-		} else {
-			bt_addr_le_copy(&id_addr,
-					find_id_addr(bt_dev.adv_id,
-						     &info->addr));
-		}
-
-		if (scan_dev_found_cb) {
-			struct net_buf_simple_state state;
-
-			net_buf_simple_save(&buf->b, &state);
-
-			buf->len = info->length;
-			scan_dev_found_cb(&id_addr, rssi, info->evt_type,
-					  &buf->b);
-
-			net_buf_simple_restore(&buf->b, &state);
-		}
-
-#if defined(CONFIG_BT_CENTRAL)
-		check_pending_conn(&id_addr, &info->addr, info->evt_type);
-#endif /* CONFIG_BT_CENTRAL */
-
-		net_buf_pull(buf, info->length + sizeof(rssi));
-	}
-}
-#endif /* CONFIG_BT_OBSERVER */
 
 static const struct event_handler meta_events[] = {
 #if defined(CONFIG_BT_OBSERVER)
-	EVENT_HANDLER(BT_HCI_EVT_LE_ADVERTISING_REPORT, le_adv_report,
+	EVENT_HANDLER(BT_HCI_EVT_LE_ADVERTISING_REPORT, bt_hci_le_adv_report,
 		      sizeof(struct bt_hci_evt_le_advertising_report)),
+#if defined(CONFIG_BT_SCAN_EXT_FILTER_POLICY)
+	EVENT_HANDLER(BT_HCI_EVT_LE_DIRECT_ADV_REPORT, bt_hci_le_direct_adv_report,
+		      sizeof(struct bt_hci_evt_le_direct_adv_report)),
+#endif /* CONFIG_BT_SCAN_EXT_FILTER_POLICY */
 #endif /* CONFIG_BT_OBSERVER */
 #if defined(CONFIG_BT_CONN)
 	EVENT_HANDLER(BT_HCI_EVT_LE_CONN_COMPLETE, le_legacy_conn_complete,
@@ -3379,7 +4822,7 @@ static const struct event_handler meta_events[] = {
 	EVENT_HANDLER(BT_HCI_EVT_LE_CONN_UPDATE_COMPLETE,
 		      le_conn_update_complete,
 		      sizeof(struct bt_hci_evt_le_conn_update_complete)),
-	EVENT_HANDLER(BT_HCI_EV_LE_REMOTE_FEAT_COMPLETE,
+	EVENT_HANDLER(BT_HCI_EVT_LE_REMOTE_FEAT_COMPLETE,
 		      le_remote_feat_complete,
 		      sizeof(struct bt_hci_evt_le_remote_feat_complete)),
 	EVENT_HANDLER(BT_HCI_EVT_LE_CONN_PARAM_REQ, le_conn_param_req,
@@ -3394,16 +4837,160 @@ static const struct event_handler meta_events[] = {
 		      sizeof(struct bt_hci_evt_le_phy_update_complete)),
 #endif /* CONFIG_BT_PHY_UPDATE */
 #endif /* CONFIG_BT_CONN */
-#if defined(CONFIG_BT_SMP)
+#if defined(CONFIG_BT_LE_ENCRYPTION)
 	EVENT_HANDLER(BT_HCI_EVT_LE_LTK_REQUEST, le_ltk_request,
 		      sizeof(struct bt_hci_evt_le_ltk_request)),
-#endif /* CONFIG_BT_SMP */
-#if defined(CONFIG_BT_ECC)
-	EVENT_HANDLER(BT_HCI_EVT_LE_P256_PUBLIC_KEY_COMPLETE, le_pkey_complete,
-		      sizeof(struct bt_hci_evt_le_p256_public_key_complete)),
-	EVENT_HANDLER(BT_HCI_EVT_LE_GENERATE_DHKEY_COMPLETE, le_dhkey_complete,
-		      sizeof(struct bt_hci_evt_le_generate_dhkey_complete)),
-#endif /* CONFIG_BT_SMP */
+#endif /* CONFIG_BT_LE_ENCRYPTION */
+#if defined(CONFIG_BT_EXT_ADV)
+#if defined(CONFIG_BT_BROADCASTER)
+	EVENT_HANDLER(BT_HCI_EVT_LE_ADV_SET_TERMINATED, bt_hci_le_adv_set_terminated,
+		      sizeof(struct bt_hci_evt_le_adv_set_terminated)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_SCAN_REQ_RECEIVED, bt_hci_le_scan_req_received,
+		      sizeof(struct bt_hci_evt_le_scan_req_received)),
+#endif
+#if defined(CONFIG_BT_OBSERVER)
+	EVENT_HANDLER(BT_HCI_EVT_LE_SCAN_TIMEOUT, bt_hci_le_scan_timeout,
+		      0),
+	EVENT_HANDLER(BT_HCI_EVT_LE_EXT_ADVERTISING_REPORT, bt_hci_le_adv_ext_report,
+		      sizeof(struct bt_hci_evt_le_ext_advertising_report)),
+#endif /* defined(CONFIG_BT_OBSERVER) */
+#if defined(CONFIG_BT_PER_ADV_SYNC)
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADV_SYNC_ESTABLISHED,
+		      bt_hci_le_per_adv_sync_established,
+		      sizeof(struct bt_hci_evt_le_per_adv_sync_established)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADVERTISING_REPORT, bt_hci_le_per_adv_report,
+		      sizeof(struct bt_hci_evt_le_per_advertising_report)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADV_SYNC_LOST, bt_hci_le_per_adv_sync_lost,
+		      sizeof(struct bt_hci_evt_le_per_adv_sync_lost)),
+#if defined(CONFIG_BT_PER_ADV_SYNC_TRANSFER_RECEIVER)
+	EVENT_HANDLER(BT_HCI_EVT_LE_PAST_RECEIVED, bt_hci_le_past_received,
+		      sizeof(struct bt_hci_evt_le_past_received)),
+#endif /* CONFIG_BT_PER_ADV_SYNC_TRANSFER_RECEIVER */
+#endif /* defined(CONFIG_BT_PER_ADV_SYNC) */
+#endif /* defined(CONFIG_BT_EXT_ADV) */
+#if defined(CONFIG_BT_ISO_UNICAST)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CIS_ESTABLISHED, hci_le_cis_established,
+		      sizeof(struct bt_hci_evt_le_cis_established)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CIS_ESTABLISHED_V2, hci_le_cis_established_v2,
+		      sizeof(struct bt_hci_evt_le_cis_established_v2)),
+#if defined(CONFIG_BT_ISO_PERIPHERAL)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CIS_REQ, hci_le_cis_req,
+		      sizeof(struct bt_hci_evt_le_cis_req)),
+#endif /* (CONFIG_BT_ISO_PERIPHERAL) */
+#endif /* (CONFIG_BT_ISO_UNICAST) */
+#if defined(CONFIG_BT_ISO_BROADCASTER)
+	EVENT_HANDLER(BT_HCI_EVT_LE_BIG_COMPLETE,
+		      hci_le_big_complete,
+		      sizeof(struct bt_hci_evt_le_big_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_BIG_TERMINATE,
+		      hci_le_big_terminate,
+		      sizeof(struct bt_hci_evt_le_big_terminate)),
+#endif /* CONFIG_BT_ISO_BROADCASTER */
+#if defined(CONFIG_BT_ISO_SYNC_RECEIVER)
+	EVENT_HANDLER(BT_HCI_EVT_LE_BIG_SYNC_ESTABLISHED,
+		      hci_le_big_sync_established,
+		      sizeof(struct bt_hci_evt_le_big_sync_established)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_BIG_SYNC_LOST,
+		      hci_le_big_sync_lost,
+		      sizeof(struct bt_hci_evt_le_big_sync_lost)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_BIGINFO_ADV_REPORT,
+		      bt_hci_le_biginfo_adv_report,
+		      sizeof(struct bt_hci_evt_le_biginfo_adv_report)),
+#endif /* CONFIG_BT_ISO_SYNC_RECEIVER */
+#if defined(CONFIG_BT_DF_CONNECTIONLESS_CTE_RX)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CONNECTIONLESS_IQ_REPORT, bt_hci_le_df_connectionless_iq_report,
+		      sizeof(struct bt_hci_evt_le_connectionless_iq_report)),
+#endif /* CONFIG_BT_DF_CONNECTIONLESS_CTE_RX */
+#if defined(CONFIG_BT_DF_CONNECTION_CTE_RX)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CONNECTION_IQ_REPORT, bt_hci_le_df_connection_iq_report,
+		      sizeof(struct bt_hci_evt_le_connection_iq_report)),
+#endif /* CONFIG_BT_DF_CONNECTION_CTE_RX */
+#if defined(CONFIG_BT_DF_CONNECTION_CTE_REQ)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CTE_REQUEST_FAILED, bt_hci_le_df_cte_req_failed,
+		      sizeof(struct bt_hci_evt_le_cte_req_failed)),
+#endif /* CONFIG_BT_DF_CONNECTION_CTE_REQ */
+#if defined(CONFIG_BT_TRANSMIT_POWER_CONTROL)
+	EVENT_HANDLER(BT_HCI_EVT_LE_TRANSMIT_POWER_REPORT, bt_hci_le_transmit_power_report,
+		      sizeof(struct bt_hci_evt_le_transmit_power_report)),
+#endif /* CONFIG_BT_TRANSMIT_POWER_CONTROL */
+#if defined(CONFIG_BT_PATH_LOSS_MONITORING)
+	EVENT_HANDLER(BT_HCI_EVT_LE_PATH_LOSS_THRESHOLD, bt_hci_le_path_loss_threshold_event,
+		      sizeof(struct bt_hci_evt_le_path_loss_threshold)),
+#endif /* CONFIG_BT_PATH_LOSS_MONITORING */
+#if defined(CONFIG_BT_SUBRATING)
+	EVENT_HANDLER(BT_HCI_EVT_LE_SUBRATE_CHANGE, bt_hci_le_subrate_change_event,
+		      sizeof(struct bt_hci_evt_le_subrate_change)),
+#endif /* CONFIG_BT_SUBRATING */
+#if defined(CONFIG_BT_SHORTER_CONNECTION_INTERVALS)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CONN_RATE_CHANGE, bt_hci_le_conn_rate_change_event,
+		      sizeof(struct bt_hci_evt_le_conn_rate_change)),
+#endif /* CONFIG_BT_SHORTER_CONNECTION_INTERVALS */
+#if defined(CONFIG_BT_PER_ADV_SYNC_RSP)
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADVERTISING_REPORT_V2, bt_hci_le_per_adv_report_v2,
+		      sizeof(struct bt_hci_evt_le_per_advertising_report_v2)),
+#if defined(CONFIG_BT_PER_ADV_SYNC_TRANSFER_RECEIVER)
+	EVENT_HANDLER(BT_HCI_EVT_LE_PAST_RECEIVED_V2, bt_hci_le_past_received_v2,
+		      sizeof(struct bt_hci_evt_le_past_received_v2)),
+#endif /* CONFIG_BT_PER_ADV_SYNC_TRANSFER_RECEIVER */
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADV_SYNC_ESTABLISHED_V2,
+		      bt_hci_le_per_adv_sync_established_v2,
+		      sizeof(struct bt_hci_evt_le_per_adv_sync_established_v2)),
+#endif /* CONFIG_BT_PER_ADV_SYNC_RSP */
+#if defined(CONFIG_BT_PER_ADV_RSP)
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADV_SUBEVENT_DATA_REQUEST,
+		      bt_hci_le_per_adv_subevent_data_request,
+		      sizeof(struct bt_hci_evt_le_per_adv_subevent_data_request)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_PER_ADV_RESPONSE_REPORT, bt_hci_le_per_adv_response_report,
+		      sizeof(struct bt_hci_evt_le_per_adv_response_report)),
+#endif /* CONFIG_BT_PER_ADV_RSP */
+#if defined(CONFIG_BT_CONN)
+#if defined(CONFIG_BT_PER_ADV_RSP) || defined(CONFIG_BT_PER_ADV_SYNC_RSP)
+	EVENT_HANDLER(BT_HCI_EVT_LE_ENH_CONN_COMPLETE_V2, le_enh_conn_complete_v2,
+		      sizeof(struct bt_hci_evt_le_enh_conn_complete_v2)),
+#endif /* CONFIG_BT_PER_ADV_RSP || CONFIG_BT_PER_ADV_SYNC_RSP */
+#if defined(CONFIG_BT_LE_EXTENDED_FEAT_SET)
+	EVENT_HANDLER(BT_HCI_EVT_LE_READ_ALL_REMOTE_FEAT_COMPLETE,
+		      le_read_all_remote_feat_complete,
+		      sizeof(struct bt_hci_evt_le_read_all_remote_feat_complete)),
+#endif /* CONFIG_BT_LE_EXTENDED_FEAT_SET */
+#if defined(CONFIG_BT_FRAME_SPACE_UPDATE)
+	EVENT_HANDLER(BT_HCI_EVT_LE_FRAME_SPACE_UPDATE_COMPLETE,
+		      le_frame_space_update_complete,
+		      sizeof(struct bt_hci_evt_le_frame_space_update_complete)),
+#endif /* CONFIG_BT_FRAME_SPACE_UPDATE */
+#endif /* CONFIG_BT_CONN */
+#if defined(CONFIG_BT_CHANNEL_SOUNDING)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE,
+		      bt_hci_le_cs_read_remote_supported_capabilities_complete,
+		      sizeof(struct bt_hci_evt_le_cs_read_remote_supported_capabilities_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE_V2,
+		      bt_hci_le_cs_read_remote_supported_capabilities_complete_v2,
+		      sizeof(
+		      struct bt_hci_evt_le_cs_read_remote_supported_capabilities_complete_v2)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_READ_REMOTE_FAE_TABLE_COMPLETE,
+		      bt_hci_le_cs_read_remote_fae_table_complete,
+		      sizeof(struct bt_hci_evt_le_cs_read_remote_fae_table_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_CONFIG_COMPLETE, bt_hci_le_cs_config_complete_event,
+		      sizeof(struct bt_hci_evt_le_cs_config_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_SECURITY_ENABLE_COMPLETE,
+		      bt_hci_le_cs_security_enable_complete,
+		      sizeof(struct bt_hci_evt_le_cs_security_enable_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_PROCEDURE_ENABLE_COMPLETE,
+		      bt_hci_le_cs_procedure_enable_complete,
+		      sizeof(struct bt_hci_evt_le_cs_procedure_enable_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_SUBEVENT_RESULT,
+		      bt_hci_le_cs_subevent_result,
+		      sizeof(struct bt_hci_evt_le_cs_subevent_result)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_SUBEVENT_RESULT_CONTINUE,
+		      bt_hci_le_cs_subevent_result_continue,
+		      sizeof(struct bt_hci_evt_le_cs_subevent_result_continue)),
+#if defined(CONFIG_BT_CHANNEL_SOUNDING_TEST)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CS_TEST_END_COMPLETE,
+		      bt_hci_le_cs_test_end_complete,
+		      sizeof(struct bt_hci_evt_le_cs_test_end_complete)),
+#endif /* CONFIG_BT_CHANNEL_SOUNDING_TEST */
+#endif /* CONFIG_BT_CHANNEL_SOUNDING */
+
 };
 
 static void hci_le_meta_event(struct net_buf *buf)
@@ -3412,214 +4999,266 @@ static void hci_le_meta_event(struct net_buf *buf)
 
 	evt = net_buf_pull_mem(buf, sizeof(*evt));
 
-	BT_DBG("subevent 0x%02x", evt->subevent);
+	LOG_DBG("subevent 0x%02x", evt->subevent);
 
 	handle_event(evt->subevent, buf, meta_events, ARRAY_SIZE(meta_events));
 }
 
 static const struct event_handler normal_events[] = {
+	EVENT_HANDLER(BT_HCI_EVT_VENDOR, hci_vendor_event,
+		      sizeof(struct bt_hci_evt_vs)),
 	EVENT_HANDLER(BT_HCI_EVT_LE_META_EVENT, hci_le_meta_event,
 		      sizeof(struct bt_hci_evt_le_meta_event)),
-#if defined(CONFIG_BT_BREDR)
-	EVENT_HANDLER(BT_HCI_EVT_CONN_REQUEST, conn_req,
+#if defined(CONFIG_BT_CLASSIC)
+	EVENT_HANDLER(BT_HCI_EVT_CONN_REQUEST, bt_hci_conn_req,
 		      sizeof(struct bt_hci_evt_conn_request)),
-	EVENT_HANDLER(BT_HCI_EVT_CONN_COMPLETE, conn_complete,
+	EVENT_HANDLER(BT_HCI_EVT_CONN_COMPLETE, bt_hci_conn_complete,
 		      sizeof(struct bt_hci_evt_conn_complete)),
-	EVENT_HANDLER(BT_HCI_EVT_PIN_CODE_REQ, pin_code_req,
+	EVENT_HANDLER(BT_HCI_EVT_PIN_CODE_REQ, bt_hci_pin_code_req,
 		      sizeof(struct bt_hci_evt_pin_code_req)),
-	EVENT_HANDLER(BT_HCI_EVT_LINK_KEY_NOTIFY, link_key_notify,
+	EVENT_HANDLER(BT_HCI_EVT_LINK_KEY_NOTIFY, bt_hci_link_key_notify,
 		      sizeof(struct bt_hci_evt_link_key_notify)),
-	EVENT_HANDLER(BT_HCI_EVT_LINK_KEY_REQ, link_key_req,
+	EVENT_HANDLER(BT_HCI_EVT_LINK_KEY_REQ, bt_hci_link_key_req,
 		      sizeof(struct bt_hci_evt_link_key_req)),
-	EVENT_HANDLER(BT_HCI_EVT_IO_CAPA_RESP, io_capa_resp,
+	EVENT_HANDLER(BT_HCI_EVT_IO_CAPA_RESP, bt_hci_io_capa_resp,
 		      sizeof(struct bt_hci_evt_io_capa_resp)),
-	EVENT_HANDLER(BT_HCI_EVT_IO_CAPA_REQ, io_capa_req,
+	EVENT_HANDLER(BT_HCI_EVT_IO_CAPA_REQ, bt_hci_io_capa_req,
 		      sizeof(struct bt_hci_evt_io_capa_req)),
-	EVENT_HANDLER(BT_HCI_EVT_SSP_COMPLETE, ssp_complete,
+	EVENT_HANDLER(BT_HCI_EVT_SSP_COMPLETE, bt_hci_ssp_complete,
 		      sizeof(struct bt_hci_evt_ssp_complete)),
-	EVENT_HANDLER(BT_HCI_EVT_USER_CONFIRM_REQ, user_confirm_req,
+	EVENT_HANDLER(BT_HCI_EVT_USER_CONFIRM_REQ, bt_hci_user_confirm_req,
 		      sizeof(struct bt_hci_evt_user_confirm_req)),
-	EVENT_HANDLER(BT_HCI_EVT_USER_PASSKEY_NOTIFY, user_passkey_notify,
+	EVENT_HANDLER(BT_HCI_EVT_USER_PASSKEY_NOTIFY,
+		      bt_hci_user_passkey_notify,
 		      sizeof(struct bt_hci_evt_user_passkey_notify)),
-	EVENT_HANDLER(BT_HCI_EVT_USER_PASSKEY_REQ, user_passkey_req,
+	EVENT_HANDLER(BT_HCI_EVT_USER_PASSKEY_REQ, bt_hci_user_passkey_req,
 		      sizeof(struct bt_hci_evt_user_passkey_req)),
-	EVENT_HANDLER(BT_HCI_EVT_INQUIRY_COMPLETE, inquiry_complete,
+	EVENT_HANDLER(BT_HCI_EVT_INQUIRY_COMPLETE, bt_hci_inquiry_complete,
 		      sizeof(struct bt_hci_evt_inquiry_complete)),
 	EVENT_HANDLER(BT_HCI_EVT_INQUIRY_RESULT_WITH_RSSI,
-		      inquiry_result_with_rssi,
+		      bt_hci_inquiry_result_with_rssi,
 		      sizeof(struct bt_hci_evt_inquiry_result_with_rssi)),
 	EVENT_HANDLER(BT_HCI_EVT_EXTENDED_INQUIRY_RESULT,
-		      extended_inquiry_result,
+		      bt_hci_extended_inquiry_result,
 		      sizeof(struct bt_hci_evt_extended_inquiry_result)),
 	EVENT_HANDLER(BT_HCI_EVT_REMOTE_NAME_REQ_COMPLETE,
-		      remote_name_request_complete,
+		      bt_hci_remote_name_request_complete,
 		      sizeof(struct bt_hci_evt_remote_name_req_complete)),
-	EVENT_HANDLER(BT_HCI_EVT_AUTH_COMPLETE, auth_complete,
+	EVENT_HANDLER(BT_HCI_EVT_AUTH_COMPLETE, bt_hci_auth_complete,
 		      sizeof(struct bt_hci_evt_auth_complete)),
 	EVENT_HANDLER(BT_HCI_EVT_REMOTE_FEATURES,
-		      read_remote_features_complete,
+		      bt_hci_read_remote_features_complete,
 		      sizeof(struct bt_hci_evt_remote_features)),
 	EVENT_HANDLER(BT_HCI_EVT_REMOTE_EXT_FEATURES,
-		      read_remote_ext_features_complete,
+		      bt_hci_read_remote_ext_features_complete,
 		      sizeof(struct bt_hci_evt_remote_ext_features)),
-	EVENT_HANDLER(BT_HCI_EVT_ROLE_CHANGE, role_change,
+	EVENT_HANDLER(BT_HCI_EVT_ROLE_CHANGE, bt_hci_role_change,
 		      sizeof(struct bt_hci_evt_role_change)),
-	EVENT_HANDLER(BT_HCI_EVT_SYNC_CONN_COMPLETE, synchronous_conn_complete,
+	EVENT_HANDLER(BT_HCI_EVT_MAX_SLOTS_CHANGE, bt_hci_max_slots_change,
+		      sizeof(struct bt_hci_evt_max_slots_change)),
+	EVENT_HANDLER(BT_HCI_EVT_CONN_PKT_TYPE_CHANGED, bt_hci_conn_pkt_type_changed,
+		      sizeof(struct bt_hci_evt_conn_pkt_type_changed)),
+#if defined(CONFIG_BT_POWER_MODE_CONTROL)
+	EVENT_HANDLER(BT_HCI_EVT_MODE_CHANGE, bt_hci_link_mode_change,
+		      sizeof(struct bt_hci_evt_mode_change)),
+#endif /* CONFIG_BT_POWER_MODE_CONTROL */
+	EVENT_HANDLER(BT_HCI_EVT_SYNC_CONN_COMPLETE, bt_hci_synchronous_conn_complete,
 		      sizeof(struct bt_hci_evt_sync_conn_complete)),
-#endif /* CONFIG_BT_BREDR */
+#endif /* CONFIG_BT_CLASSIC */
 #if defined(CONFIG_BT_CONN)
 	EVENT_HANDLER(BT_HCI_EVT_DISCONN_COMPLETE, hci_disconn_complete,
 		      sizeof(struct bt_hci_evt_disconn_complete)),
 #endif /* CONFIG_BT_CONN */
-#if defined(CONFIG_BT_SMP) || defined(CONFIG_BT_BREDR)
+#if defined(CONFIG_BT_LE_ENCRYPTION) || defined(CONFIG_BT_CLASSIC)
 	EVENT_HANDLER(BT_HCI_EVT_ENCRYPT_CHANGE, hci_encrypt_change,
 		      sizeof(struct bt_hci_evt_encrypt_change)),
 	EVENT_HANDLER(BT_HCI_EVT_ENCRYPT_KEY_REFRESH_COMPLETE,
 		      hci_encrypt_key_refresh_complete,
 		      sizeof(struct bt_hci_evt_encrypt_key_refresh_complete)),
-#endif /* CONFIG_BT_SMP || CONFIG_BT_BREDR */
+#if defined(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE)
+	EVENT_HANDLER(BT_HCI_EVT_ENCRYPT_CHANGE_V3, hci_encrypt_change_v3,
+		      sizeof(struct bt_hci_evt_encrypt_change_v3)),
+	EVENT_HANDLER(BT_HCI_EVT_ENCRYPT_KEY_REFRESH_COMPLETE_V2,
+		      hci_encrypt_key_refresh_complete_v2,
+		      sizeof(struct bt_hci_evt_encrypt_key_refresh_complete_v2)),
+#endif /* CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE */
+#endif /* CONFIG_BT_LE_ENCRYPTION || CONFIG_BT_CLASSIC */
+#if defined(CONFIG_BT_REMOTE_VERSION)
+	EVENT_HANDLER(BT_HCI_EVT_REMOTE_VERSION_INFO,
+		      bt_hci_evt_read_remote_version_complete,
+		      sizeof(struct bt_hci_evt_remote_version_info)),
+#endif /* CONFIG_BT_REMOTE_VERSION */
+	EVENT_HANDLER(BT_HCI_EVT_HARDWARE_ERROR, hci_hardware_error,
+		      sizeof(struct bt_hci_evt_hardware_error)),
 };
+
+#define BT_HCI_EVT_FLAG_RECV_PRIO BIT(0)
+#define BT_HCI_EVT_FLAG_RECV      BIT(1)
+
+/** @brief Get HCI event flags.
+ *
+ * Helper for the HCI driver to get HCI event flags that describes rules that.
+ * must be followed.
+ *
+ * @param evt HCI event code.
+ *
+ * @return HCI event flags for the specified event.
+ */
+static inline uint8_t bt_hci_evt_get_flags(uint8_t evt)
+{
+	switch (evt) {
+	case BT_HCI_EVT_DISCONN_COMPLETE:
+		return BT_HCI_EVT_FLAG_RECV | BT_HCI_EVT_FLAG_RECV_PRIO;
+		/* fallthrough */
+#if defined(CONFIG_BT_CONN) || defined(CONFIG_BT_ISO)
+	case BT_HCI_EVT_NUM_COMPLETED_PACKETS:
+#if defined(CONFIG_BT_CONN)
+	case BT_HCI_EVT_DATA_BUF_OVERFLOW:
+		__fallthrough;
+#endif /* defined(CONFIG_BT_CONN) */
+#endif /* CONFIG_BT_CONN ||  CONFIG_BT_ISO */
+	case BT_HCI_EVT_CMD_COMPLETE:
+	case BT_HCI_EVT_CMD_STATUS:
+		return BT_HCI_EVT_FLAG_RECV_PRIO;
+	default:
+		return BT_HCI_EVT_FLAG_RECV;
+	}
+}
+
+static inline uint8_t bt_hci_le_subevent_get_flags(uint8_t subevent)
+{
+	switch (subevent) {
+	case BT_HCI_EVT_LE_ENH_CONN_COMPLETE:
+	case BT_HCI_EVT_LE_CONN_COMPLETE:
+		return BT_HCI_EVT_FLAG_RECV | BT_HCI_EVT_FLAG_RECV_PRIO;
+	default:
+		return BT_HCI_EVT_FLAG_RECV;
+	}
+}
 
 static void hci_event(struct net_buf *buf)
 {
 	struct bt_hci_evt_hdr *hdr;
 
-	BT_ASSERT(buf->len >= sizeof(*hdr));
-
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
-	BT_DBG("event 0x%02x", hdr->evt);
-	BT_ASSERT(!bt_hci_evt_is_prio(hdr->evt));
+	LOG_DBG("event 0x%02x", hdr->evt);
+
+	if (hdr->evt == BT_HCI_EVT_LE_META_EVENT) {
+		struct bt_hci_evt_le_meta_event *le_evt;
+
+		le_evt = (struct bt_hci_evt_le_meta_event *)buf->data;
+
+		BT_ASSERT(bt_hci_le_subevent_get_flags(le_evt->subevent) & BT_HCI_EVT_FLAG_RECV);
+	} else {
+		BT_ASSERT(bt_hci_evt_get_flags(hdr->evt) & BT_HCI_EVT_FLAG_RECV);
+	}
 
 	handle_event(hdr->evt, buf, normal_events, ARRAY_SIZE(normal_events));
 
 	net_buf_unref(buf);
 }
 
-static void send_cmd(void)
+/* Pass the next queued command to the driver. The caller has taken the
+ * command credit.
+ */
+static bool hci_core_send_cmd(void)
 {
+	k_spinlock_key_t key;
 	struct net_buf *buf;
+	sys_snode_t *node;
 	int err;
 
-	/* Get next command */
-	BT_DBG("calling net_buf_get");
-	buf = net_buf_get(&bt_dev.cmd_tx_queue, K_NO_WAIT);
-	BT_ASSERT(buf);
+	key = k_spin_lock(&bt_dev.cmd_lock);
 
-	/* Wait until ncmd > 0 */
-	BT_DBG("calling sem_take_wait");
-	k_sem_take(&bt_dev.ncmd_sem, K_FOREVER);
-
-	/* Clear out any existing sent command */
-	if (bt_dev.sent_cmd) {
-		BT_ERR("Uncleared pending sent_cmd");
-		net_buf_unref(bt_dev.sent_cmd);
-		bt_dev.sent_cmd = NULL;
+	if (bt_dev.sent_cmd != NULL) {
+		/* Not reachable, as the credit is only given while no
+		 * command is outstanding, see cmd_credit_update(). Keep to
+		 * one command at a time regardless, as the responses to the
+		 * two commands could not be told apart.
+		 */
+		LOG_ERR("Uncleared pending sent_cmd");
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return false;
 	}
 
-	bt_dev.sent_cmd = net_buf_ref(buf);
+	/* The credit only wakes the sender up: a response may have set the
+	 * allowed count to zero again since the credit was given.
+	 */
+	if (!cmd_allowed) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return false;
+	}
 
-	BT_DBG("Sending command 0x%04x (buf %p) to driver",
-	       cmd(buf)->opcode, buf);
+	/* The queue may have been purged since the caller checked it */
+	node = cmd_admission_open() ? sys_slist_get(&bt_dev.cmd_tx_queue) : NULL;
+	if (node == NULL) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		k_sem_give(&bt_dev.ncmd_sem);
+		return false;
+	}
+
+	buf = CONTAINER_OF(node, struct net_buf, node);
+
+	/* From here on, an operation can only be waited for, not cancelled */
+	cmd_op_sent(buf);
+
+	/* Restart the deadline before the driver gets the command, as the
+	 * response may arrive before bt_send() returns.
+	 */
+	bt_dev.sent_cmd = net_buf_ref(buf);
+	cmd_deadline_restart();
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	LOG_DBG("Sending command 0x%04x (buf %p) to driver", cmd(buf)->opcode, buf);
 
 	err = bt_send(buf);
-	if (err) {
-		BT_ERR("Unable to send to driver (err %d)", err);
-		k_sem_give(&bt_dev.ncmd_sem);
-		hci_cmd_done(cmd(buf)->opcode, BT_HCI_ERR_UNSPECIFIED,
-			     NULL);
-		net_buf_unref(bt_dev.sent_cmd);
-		bt_dev.sent_cmd = NULL;
-		net_buf_unref(buf);
-	}
-}
+	if (err != 0) {
+		LOG_ERR("Unable to send to driver (err %d)", err);
 
-static void process_events(struct k_poll_event *ev, int count)
-{
-	BT_DBG("count %d", count);
-
-	for (; count; ev++, count--) {
-		BT_DBG("ev->state %u", ev->state);
-
-		switch (ev->state) {
-		case K_POLL_STATE_SIGNALED:
-			break;
-		case K_POLL_STATE_FIFO_DATA_AVAILABLE:
-			if (ev->tag == BT_EVENT_CMD_TX) {
-				send_cmd();
-			} else if (IS_ENABLED(CONFIG_BT_CONN)) {
-				struct bt_conn *conn;
-
-				if (ev->tag == BT_EVENT_CONN_TX_NOTIFY) {
-					conn = CONTAINER_OF(ev->fifo,
-							    struct bt_conn,
-							    tx_notify);
-					bt_conn_notify_tx(conn);
-				} else if (ev->tag == BT_EVENT_CONN_TX_QUEUE) {
-					conn = CONTAINER_OF(ev->fifo,
-							    struct bt_conn,
-							    tx_queue);
-					bt_conn_process_tx(conn);
-				}
-			}
-			break;
-		case K_POLL_STATE_NOT_READY:
-			break;
-		default:
-			BT_WARN("Unexpected k_poll event state %u", ev->state);
-			break;
+		/* The driver did not accept the command, so no response can
+		 * follow: complete it and continue with the next one.
+		 */
+		if (cmd_sent_take(buf) != NULL) {
+			/* Both references belong to the command engine again.
+			 * The queue's reference is released first, so that the
+			 * buffer is free before anyone is told of the failure.
+			 */
+			net_buf_unref(buf);
+			cmd_complete_local(buf, -EIO);
+		} else {
+			net_buf_unref(buf);
 		}
+
+		bt_tx_irq_raise();
 	}
+
+	return true;
 }
 
 #if defined(CONFIG_BT_CONN)
-/* command FIFO + conn_change signal + MAX_CONN * 2 (tx & tx_notify) */
-#define EV_COUNT (2 + (CONFIG_BT_MAX_CONN * 2))
+#if defined(CONFIG_BT_ISO)
+/* command FIFO + conn_change signal + MAX_CONN + ISO_MAX_CHAN */
+#define EV_COUNT (2 + CONFIG_BT_MAX_CONN + CONFIG_BT_ISO_MAX_CHAN)
+#else
+/* command FIFO + conn_change signal + MAX_CONN */
+#define EV_COUNT (2 + CONFIG_BT_MAX_CONN)
+#endif /* CONFIG_BT_ISO */
+#else
+#if defined(CONFIG_BT_ISO)
+/* command FIFO + conn_change signal + ISO_MAX_CHAN */
+#define EV_COUNT (2 + CONFIG_BT_ISO_MAX_CHAN)
 #else
 /* command FIFO */
 #define EV_COUNT 1
-#endif
-
-static void hci_tx_thread(void *p1, void *p2, void *p3)
-{
-	static struct k_poll_event events[EV_COUNT] = {
-		K_POLL_EVENT_STATIC_INITIALIZER(K_POLL_TYPE_FIFO_DATA_AVAILABLE,
-						K_POLL_MODE_NOTIFY_ONLY,
-						&bt_dev.cmd_tx_queue,
-						BT_EVENT_CMD_TX),
-	};
-
-	BT_DBG("Started");
-
-	while (1) {
-		int ev_count, err;
-
-		events[0].state = K_POLL_STATE_NOT_READY;
-		ev_count = 1;
-
-		if (IS_ENABLED(CONFIG_BT_CONN)) {
-			ev_count += bt_conn_prepare_events(&events[1]);
-		}
-
-		BT_DBG("Calling k_poll with %d events", ev_count);
-
-		err = k_poll(events, ev_count, K_FOREVER);
-		BT_ASSERT(err == 0);
-
-		process_events(events, ev_count);
-
-		/* Make sure we don't hog the CPU if there's all the time
-		 * some ready events.
-		 */
-		k_yield();
-	}
-}
-
+#endif /* CONFIG_BT_ISO */
+#endif /* CONFIG_BT_CONN */
 
 static void read_local_ver_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_read_local_version_info *rp = (void *)buf->data;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
 	bt_dev.hci_version = rp->hci_version;
 	bt_dev.hci_revision = sys_le16_to_cpu(rp->hci_revision);
@@ -3628,107 +5267,201 @@ static void read_local_ver_complete(struct net_buf *buf)
 	bt_dev.manufacturer = sys_le16_to_cpu(rp->manufacturer);
 }
 
-static void read_bdaddr_complete(struct net_buf *buf)
-{
-	struct bt_hci_rp_read_bd_addr *rp = (void *)buf->data;
-
-	BT_DBG("status %u", rp->status);
-
-	if (!bt_addr_cmp(&rp->bdaddr, BT_ADDR_ANY) ||
-	    !bt_addr_cmp(&rp->bdaddr, BT_ADDR_NONE)) {
-		BT_DBG("Controller has no public address");
-		return;
-	}
-
-	bt_addr_copy(&bt_dev.id_addr[0].a, &rp->bdaddr);
-	bt_dev.id_addr[0].type = BT_ADDR_LE_PUBLIC;
-	bt_dev.id_count = 1U;
-}
-
 static void read_le_features_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_le_read_local_features *rp = (void *)buf->data;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
+
+	memcpy(bt_dev.le.features, rp->features, sizeof(rp->features));
+}
+
+static void read_le_all_supported_features_complete(struct net_buf *buf)
+{
+	struct bt_hci_rp_le_read_all_local_supported_features *rp = (void *)buf->data;
+
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
 	memcpy(bt_dev.le.features, rp->features, sizeof(bt_dev.le.features));
 }
 
-#if defined(CONFIG_BT_BREDR)
-static void read_buffer_size_complete(struct net_buf *buf)
+static int read_le_local_supported_features(void)
 {
-	struct bt_hci_rp_read_buffer_size *rp = (void *)buf->data;
-	u16_t pkts;
+	struct net_buf *rsp;
+	int err;
 
-	BT_DBG("status %u", rp->status);
+	/* Read Low Energy Supported Features */
+	if (IS_ENABLED(CONFIG_BT_LE_EXTENDED_FEAT_SET) &&
+	    bt_dev_cmd_supported(BT_DEV_CMD_LE_READ_ALL_LOCAL_SUPPORTED_FEATURES)) {
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_ALL_LOCAL_SUPPORTED_FEATURES, NULL,
+					   &rsp);
+		if (err != 0) {
+			return err;
+		}
 
-	bt_dev.br.mtu = sys_le16_to_cpu(rp->acl_max_len);
-	pkts = sys_le16_to_cpu(rp->acl_max_num);
+		read_le_all_supported_features_complete(rsp);
+	} else {
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_LOCAL_FEATURES, NULL,
+					   &rsp);
+		if (err != 0) {
+			return err;
+		}
 
-	BT_DBG("ACL BR/EDR buffers: pkts %u mtu %u", pkts, bt_dev.br.mtu);
+		read_le_features_complete(rsp);
+	}
 
-	k_sem_init(&bt_dev.br.pkts, pkts, pkts);
+	net_buf_unref(rsp);
+	return 0;
 }
-#elif defined(CONFIG_BT_CONN)
+
+#if defined(CONFIG_BT_CONN)
+#if !defined(CONFIG_BT_CLASSIC)
 static void read_buffer_size_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_read_buffer_size *rp = (void *)buf->data;
-	u16_t pkts;
+	uint16_t pkts;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
 	/* If LE-side has buffers we can ignore the BR/EDR values */
-	if (bt_dev.le.mtu) {
+	if (bt_dev.le.acl_mtu) {
 		return;
 	}
 
-	bt_dev.le.mtu = sys_le16_to_cpu(rp->acl_max_len);
+	bt_dev.le.acl_mtu = sys_le16_to_cpu(rp->acl_max_len);
 	pkts = sys_le16_to_cpu(rp->acl_max_num);
 
-	BT_DBG("ACL BR/EDR buffers: pkts %u mtu %u", pkts, bt_dev.le.mtu);
+	LOG_DBG("ACL BR/EDR buffers: pkts %u mtu %u", pkts, bt_dev.le.acl_mtu);
 
-	pkts = MIN(pkts, CONFIG_BT_CONN_TX_MAX);
-
-	k_sem_init(&bt_dev.le.pkts, pkts, pkts);
+	k_sem_init(&bt_dev.le.acl_pkts, pkts, pkts);
 }
-#endif
+#endif /* !defined(CONFIG_BT_CLASSIC) */
+#endif /* CONFIG_BT_CONN */
 
-#if defined(CONFIG_BT_CONN)
 static void le_read_buffer_size_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_le_read_buffer_size *rp = (void *)buf->data;
-	u8_t le_max_num;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
-	bt_dev.le.mtu = sys_le16_to_cpu(rp->le_max_len);
-	if (!bt_dev.le.mtu) {
+#if defined(CONFIG_BT_CONN)
+	uint16_t acl_mtu = sys_le16_to_cpu(rp->le_max_len);
+
+	if (!acl_mtu || !rp->le_max_num) {
 		return;
 	}
 
-	BT_DBG("ACL LE buffers: pkts %u mtu %u", rp->le_max_num, bt_dev.le.mtu);
+	bt_dev.le.acl_mtu = acl_mtu;
 
-	le_max_num = MIN(rp->le_max_num, CONFIG_BT_CONN_TX_MAX);
-	k_sem_init(&bt_dev.le.pkts, le_max_num, le_max_num);
+	LOG_DBG("ACL LE buffers: pkts %u mtu %u", rp->le_max_num, bt_dev.le.acl_mtu);
+
+	CHECK_NUM_OF_ACL_PKTS(rp->le_max_num);
+
+	k_sem_init(&bt_dev.le.acl_pkts, rp->le_max_num, rp->le_max_num);
+#endif /* CONFIG_BT_CONN */
 }
-#endif
+
+static void read_buffer_size_v2_complete(struct net_buf *buf)
+{
+#if defined(CONFIG_BT_ISO)
+	struct bt_hci_rp_le_read_buffer_size_v2 *rp = (void *)buf->data;
+
+	LOG_DBG("status %u %s", rp->status, bt_hci_err_to_str(rp->status));
+
+#if defined(CONFIG_BT_CONN)
+	uint16_t acl_mtu = sys_le16_to_cpu(rp->acl_max_len);
+
+	if (acl_mtu && rp->acl_max_num) {
+		bt_dev.le.acl_mtu = acl_mtu;
+		LOG_DBG("ACL LE buffers: pkts %u mtu %u", rp->acl_max_num, bt_dev.le.acl_mtu);
+
+		k_sem_init(&bt_dev.le.acl_pkts, rp->acl_max_num, rp->acl_max_num);
+
+		CHECK_NUM_OF_ACL_PKTS(rp->acl_max_num);
+	}
+#endif /* CONFIG_BT_CONN */
+
+	uint16_t iso_mtu = sys_le16_to_cpu(rp->iso_max_len);
+
+	if (!iso_mtu || !rp->iso_max_num) {
+		LOG_ERR("ISO buffer size not set");
+		return;
+	}
+
+	bt_dev.le.iso_mtu = iso_mtu;
+
+	LOG_DBG("ISO buffers: pkts %u mtu %u", rp->iso_max_num, bt_dev.le.iso_mtu);
+
+	k_sem_init(&bt_dev.le.iso_pkts, rp->iso_max_num, rp->iso_max_num);
+	bt_dev.le.iso_limit = rp->iso_max_num;
+
+	CHECK_NUM_OF_ISO_PKTS(rp->iso_max_num);
+#endif /* CONFIG_BT_ISO */
+}
+
+static int le_set_host_feature(uint8_t bit_number, uint8_t bit_value)
+{
+	struct bt_hci_cp_le_set_host_feature *cp;
+	struct net_buf *buf;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->bit_number = bit_number;
+	cp->bit_value = bit_value;
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_HOST_FEATURE, net_buf_take_plain(&buf), NULL);
+}
 
 static void read_supported_commands_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_read_supported_commands *rp = (void *)buf->data;
+	const uint8_t *cmds = rp->commands;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
-	memcpy(bt_dev.supported_commands, rp->commands,
-	       sizeof(bt_dev.supported_commands));
-
-	/*
-	 * Report "LE Read Local P-256 Public Key" and "LE Generate DH Key" as
-	 * supported if TinyCrypt ECC is used for emulation.
-	 */
-	if (IS_ENABLED(CONFIG_BT_TINYCRYPT_ECC)) {
-		bt_dev.supported_commands[34] |= 0x02;
-		bt_dev.supported_commands[34] |= 0x04;
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_WRITE_CONN_ACCEPT_TIMEOUT,
+			  BT_CMD_TEST(cmds, 7, 3) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_SET_CTL_TO_HOST_FLOW,
+			  BT_CMD_TEST(cmds, 10, 5) != 0U);
+	if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
+		atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_READ_ENC_KEY_SIZE,
+				  BT_CMD_TEST(cmds, 20, 4) != 0U);
+	}
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_HOST_CHAN_CLASSIF,
+			  BT_CMD_TEST(cmds, 27, 3) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_RAND,
+			  BT_CMD_TEST(cmds, 27, 7) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_READ_SUPP_STATES,
+			  BT_CMD_LE_STATES(cmds) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_PRIVACY_MODE,
+			  BT_CMD_TEST(cmds, 39, 2) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_READ_BUFFER_SIZE_V2,
+			  BT_CMD_TEST(cmds, 41, 5) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_SET_MIN_ENCRYPTION_KEY_SIZE,
+			  BT_CMD_TEST(cmds, 45, 7) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands,
+			  BT_DEV_CMD_LE_READ_ALL_LOCAL_SUPPORTED_FEATURES,
+			  BT_READ_ALL_LOCAL_FEATURES_SUPPORTED(cmds) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands,
+			  BT_DEV_CMD_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2,
+			  BT_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2_SUPPORTED(cmds) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_DECISION_DATA,
+			  BT_LE_SET_DECISION_DATA_SUPPORTED(cmds) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_DECISION_INSTRUCTIONS,
+			  BT_LE_SET_DECISION_INSTRUCTIONS_SUPPORTED(cmds) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_SET_EVENT_MASK_PAGE_2,
+			  BT_SET_EVENT_MASK_PAGE_2_SUPPORTED(cmds) != 0U);
+	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_START_ENCRYPTION_V2,
+			  BT_LE_START_ENCRYPTION_V2_SUPPORTED(cmds) != 0U);
+	if (IS_ENABLED(CONFIG_BT_VOICE_OVER_HCI)) {
+		atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_READ_SYNC_FLOW_ENABLE,
+				  BT_HCI_READ_SYNC_FLOW_ENABLE_SUPPORTED(cmds) != 0U);
+		atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_WRITE_SYNC_FLOW_ENABLE,
+				  BT_HCI_WRITE_SYNC_FLOW_ENABLE_SUPPORTED(cmds) != 0U);
 	}
 }
 
@@ -3736,7 +5469,12 @@ static void read_local_features_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_read_local_features *rp = (void *)buf->data;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
+
+	if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
+		/* The extended pages are read later, if at all: drop a previous Controller's */
+		(void)memset(bt_dev.features, 0, sizeof(bt_dev.features));
+	}
 
 	memcpy(bt_dev.features[0], rp->features, sizeof(bt_dev.features[0]));
 }
@@ -3745,9 +5483,55 @@ static void le_read_supp_states_complete(struct net_buf *buf)
 {
 	struct bt_hci_rp_le_read_supp_states *rp = (void *)buf->data;
 
-	BT_DBG("status %u", rp->status);
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
 	bt_dev.le.states = sys_get_le64(rp->le_states);
+}
+
+#if defined(CONFIG_BT_BROADCASTER)
+static void le_read_maximum_adv_data_len_complete(struct net_buf *buf)
+{
+	struct bt_hci_rp_le_read_max_adv_data_len *rp = (void *)buf->data;
+
+	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
+
+	bt_dev.le.max_adv_data_len = sys_le16_to_cpu(rp->max_adv_data_len);
+}
+#endif /* CONFIG_BT_BROADCASTER */
+
+#if defined(CONFIG_BT_SMP)
+static void le_read_resolving_list_size_complete(struct net_buf *buf)
+{
+	struct bt_hci_rp_le_read_rl_size *rp = (void *)buf->data;
+
+	LOG_DBG("Resolving List size %u", rp->rl_size);
+
+	bt_dev.le.rl_size = rp->rl_size;
+}
+#endif /* defined(CONFIG_BT_SMP) */
+
+__maybe_unused static int set_conn_accept_timeout(uint16_t timeout)
+{
+	struct bt_hci_cp_write_conn_accept_timeout *cp;
+	struct net_buf *buf;
+
+	/* Leave the controller default in place when it does not claim the
+	 * command.
+	 */
+	if (!bt_dev_cmd_supported(BT_DEV_CMD_WRITE_CONN_ACCEPT_TIMEOUT)) {
+		return 0;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (buf == NULL) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->conn_accept_timeout = sys_cpu_to_le16(timeout);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_CONN_ACCEPT_TIMEOUT, net_buf_take_plain(&buf),
+				    NULL);
 }
 
 static int common_init(void)
@@ -3755,14 +5539,14 @@ static int common_init(void)
 	struct net_buf *rsp;
 	int err;
 
-	if (!(bt_dev.drv->quirks & BT_QUIRK_NO_RESET)) {
+	if (!drv_quirk_no_reset()) {
 		/* Send HCI_RESET */
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_RESET, NULL, &rsp);
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_RESET, NULL, NULL);
 		if (err) {
 			return err;
 		}
-		hci_reset_complete(rsp);
-		net_buf_unref(rsp);
+
+		hci_reset_complete();
 	}
 
 	/* Read Local Supported Features */
@@ -3782,16 +5566,6 @@ static int common_init(void)
 	read_local_ver_complete(rsp);
 	net_buf_unref(rsp);
 
-	/* Read Bluetooth Address */
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_USER_ID_ADDR)) {
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_BD_ADDR, NULL, &rsp);
-		if (err) {
-			return err;
-		}
-		read_bdaddr_complete(rsp);
-		net_buf_unref(rsp);
-	}
-
 	/* Read Local Supported Commands */
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_SUPPORTED_COMMANDS, NULL,
 				   &rsp);
@@ -3802,10 +5576,8 @@ static int common_init(void)
 	net_buf_unref(rsp);
 
 	if (IS_ENABLED(CONFIG_BT_HOST_CRYPTO)) {
-		/* Initialize the PRNG so that it is safe to use it later
-		 * on in the initialization process.
-		 */
-		err = prng_init();
+		/* Initialize crypto for host */
+		err = bt_crypto_init();
 		if (err) {
 			return err;
 		}
@@ -3816,7 +5588,14 @@ static int common_init(void)
 	if (err) {
 		return err;
 	}
-#endif /* CONFIG_BT_CONN */
+#endif /* CONFIG_BT_HCI_ACL_FLOW_CONTROL */
+
+#if defined(CONFIG_BT_CONN_ACCEPT_TIMEOUT)
+	err = set_conn_accept_timeout(CONFIG_BT_CONN_ACCEPT_TIMEOUT);
+	if (err != 0) {
+		return err;
+	}
+#endif /* CONFIG_BT_CONN_ACCEPT_TIMEOUT */
 
 	return 0;
 }
@@ -3825,10 +5604,10 @@ static int le_set_event_mask(void)
 {
 	struct bt_hci_cp_le_set_event_mask *cp_mask;
 	struct net_buf *buf;
-	u64_t mask = 0U;
+	uint64_t mask = 0U;
 
 	/* Set LE event mask */
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_EVENT_MASK, sizeof(*cp_mask));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -3837,9 +5616,38 @@ static int le_set_event_mask(void)
 
 	mask |= BT_EVT_MASK_LE_ADVERTISING_REPORT;
 
+	if (IS_ENABLED(CONFIG_BT_SCAN_EXT_FILTER_POLICY) &&
+	    BT_FEAT_LE_EXT_SCAN(bt_dev.le.features)) {
+		/* Only generated by a Controller that supports the Extended Scanner Filter
+		 * Policies, and only while scanning with one of them.
+		 */
+		mask |= BT_EVT_MASK_LE_DIRECT_ADV_REPORT;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+	    BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		mask |= BT_EVT_MASK_LE_ADV_SET_TERMINATED;
+		mask |= BT_EVT_MASK_LE_SCAN_REQ_RECEIVED;
+		mask |= BT_EVT_MASK_LE_EXT_ADVERTISING_REPORT;
+		mask |= BT_EVT_MASK_LE_SCAN_TIMEOUT;
+		if (IS_ENABLED(CONFIG_BT_PER_ADV_SYNC)) {
+			mask |= BT_EVT_MASK_LE_PER_ADV_SYNC_ESTABLISHED;
+			mask |= BT_EVT_MASK_LE_PER_ADVERTISING_REPORT;
+			mask |= BT_EVT_MASK_LE_PER_ADV_SYNC_LOST;
+			mask |= BT_EVT_MASK_LE_PAST_RECEIVED;
+		}
+	}
+
 	if (IS_ENABLED(CONFIG_BT_CONN)) {
-		if (IS_ENABLED(CONFIG_BT_SMP) &&
-		    BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
+		if ((IS_ENABLED(CONFIG_BT_SMP) &&
+		     BT_FEAT_LE_PRIVACY(bt_dev.le.features)) ||
+		    (IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+		     BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+			/* C24:
+			 * Mandatory if the LE Controller supports Connection
+			 * State and either LE Feature (LL Privacy) or
+			 * LE Feature (Extended Advertising) is supported, ...
+			 */
 			mask |= BT_EVT_MASK_LE_ENH_CONN_COMPLETE;
 		} else {
 			mask |= BT_EVT_MASK_LE_CONN_COMPLETE;
@@ -3862,26 +5670,182 @@ static int le_set_event_mask(void)
 		     BT_FEAT_LE_PHY_CODED(bt_dev.le.features))) {
 			mask |= BT_EVT_MASK_LE_PHY_UPDATE_COMPLETE;
 		}
+		if (IS_ENABLED(CONFIG_BT_TRANSMIT_POWER_CONTROL)) {
+			mask |= BT_EVT_MASK_LE_TRANSMIT_POWER_REPORTING;
+		}
+
+		if (IS_ENABLED(CONFIG_BT_PATH_LOSS_MONITORING)) {
+			mask |= BT_EVT_MASK_LE_PATH_LOSS_THRESHOLD;
+		}
+
+		if (IS_ENABLED(CONFIG_BT_SUBRATING) &&
+		    BT_FEAT_LE_CONN_SUBRATING(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_SUBRATE_CHANGE;
+		}
+
+		if (IS_ENABLED(CONFIG_BT_SHORTER_CONNECTION_INTERVALS) &&
+		    BT_FEAT_LE_SHORTER_CONN_INTERVALS(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_CONN_RATE_CHANGE;
+		}
+
+		if (IS_ENABLED(CONFIG_BT_LE_EXTENDED_FEAT_SET) &&
+		    BT_FEAT_LE_EXTENDED_FEAT_SET(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_READ_ALL_REMOTE_FEAT_COMPLETE;
+		}
+
+		if (IS_ENABLED(CONFIG_BT_FRAME_SPACE_UPDATE) &&
+		    BT_FEAT_LE_FRAME_SPACE_UPDATE_SET(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_FRAME_SPACE_UPDATE_COMPLETE;
+		}
 	}
 
-	if (IS_ENABLED(CONFIG_BT_SMP) &&
+	if (IS_ENABLED(CONFIG_BT_LE_ENCRYPTION) &&
 	    BT_FEAT_LE_ENCR(bt_dev.le.features)) {
 		mask |= BT_EVT_MASK_LE_LTK_REQUEST;
 	}
 
 	/*
-	 * If "LE Read Local P-256 Public Key" and "LE Generate DH Key" are
-	 * supported we need to enable events generated by those commands.
+	 * Enable CIS events only if ISO connections are enabled and controller
+	 * support them.
 	 */
-	if (IS_ENABLED(CONFIG_BT_ECC) &&
-	    (BT_CMD_TEST(bt_dev.supported_commands, 34, 1)) &&
-	    (BT_CMD_TEST(bt_dev.supported_commands, 34, 2))) {
-		mask |= BT_EVT_MASK_LE_P256_PUBLIC_KEY_COMPLETE;
-		mask |= BT_EVT_MASK_LE_GENERATE_DHKEY_COMPLETE;
+	if (IS_ENABLED(CONFIG_BT_ISO) &&
+	    BT_FEAT_LE_CIS(bt_dev.le.features)) {
+		mask |= BT_EVT_MASK_LE_CIS_ESTABLISHED;
+		mask |= BT_EVT_MASK_LE_CIS_ESTABLISHED_V2;
+		if (BT_FEAT_LE_CIS_PERIPHERAL(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_CIS_REQ;
+		}
+	}
+
+	/* Enable BIS events for broadcaster and/or receiver */
+	if (IS_ENABLED(CONFIG_BT_ISO) && BT_FEAT_LE_BIS(bt_dev.le.features)) {
+		if (IS_ENABLED(CONFIG_BT_ISO_BROADCASTER) &&
+		    BT_FEAT_LE_ISO_BROADCASTER(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_BIG_COMPLETE;
+			mask |= BT_EVT_MASK_LE_BIG_TERMINATED;
+		}
+		if (IS_ENABLED(CONFIG_BT_ISO_SYNC_RECEIVER) &&
+		    BT_FEAT_LE_SYNC_RECEIVER(bt_dev.le.features)) {
+			mask |= BT_EVT_MASK_LE_BIG_SYNC_ESTABLISHED;
+			mask |= BT_EVT_MASK_LE_BIG_SYNC_LOST;
+			mask |= BT_EVT_MASK_LE_BIGINFO_ADV_REPORT;
+		}
+	}
+
+	/* Enable IQ samples report events receiver */
+	if (IS_ENABLED(CONFIG_BT_DF_CONNECTIONLESS_CTE_RX)) {
+		mask |= BT_EVT_MASK_LE_CONNECTIONLESS_IQ_REPORT;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_DF_CONNECTION_CTE_RX)) {
+		mask |= BT_EVT_MASK_LE_CONNECTION_IQ_REPORT;
+		mask |= BT_EVT_MASK_LE_CTE_REQUEST_FAILED;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_PER_ADV_RSP)) {
+		mask |= BT_EVT_MASK_LE_PER_ADV_SUBEVENT_DATA_REQ;
+		mask |= BT_EVT_MASK_LE_PER_ADV_RESPONSE_REPORT;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_PER_ADV_SYNC_RSP)) {
+		mask |= BT_EVT_MASK_LE_PER_ADVERTISING_REPORT_V2;
+		mask |= BT_EVT_MASK_LE_PER_ADV_SYNC_ESTABLISHED_V2;
+		mask |= BT_EVT_MASK_LE_PAST_RECEIVED_V2;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_CONN) &&
+	    (IS_ENABLED(CONFIG_BT_PER_ADV_RSP) || IS_ENABLED(CONFIG_BT_PER_ADV_SYNC_RSP))) {
+		mask |= BT_EVT_MASK_LE_ENH_CONN_COMPLETE_V2;
+	}
+
+
+	if (IS_ENABLED(CONFIG_BT_CHANNEL_SOUNDING) &&
+	    BT_FEAT_LE_CHANNEL_SOUNDING(bt_dev.le.features)) {
+		mask |= BT_EVT_MASK_LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE;
+		/* Only set v2 event mask if controller supports it; v1-only CS controllers
+		 * may reject the Set Event Mask command if an unknown bit is set.
+		 */
+		if (bt_dev_cmd_supported(BT_DEV_CMD_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2)) {
+			mask |= BT_EVT_MASK_LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE_V2;
+		}
+		mask |= BT_EVT_MASK_LE_CS_READ_REMOTE_FAE_TABLE_COMPLETE;
+		mask |= BT_EVT_MASK_LE_CS_CONFIG_COMPLETE;
+		mask |= BT_EVT_MASK_LE_CS_SECURITY_ENABLE_COMPLETE;
+		mask |= BT_EVT_MASK_LE_CS_PROCEDURE_ENABLE_COMPLETE;
+		mask |= BT_EVT_MASK_LE_CS_SUBEVENT_RESULT;
+		mask |= BT_EVT_MASK_LE_CS_SUBEVENT_RESULT_CONTINUE;
+		mask |= BT_EVT_MASK_LE_CS_TEST_END_COMPLETE;
 	}
 
 	sys_put_le64(mask, cp_mask->events);
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_EVENT_MASK, buf, NULL);
+	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_EVENT_MASK, net_buf_take_plain(&buf), NULL);
+}
+
+static int le_init_iso(void)
+{
+	int err;
+	struct net_buf *rsp;
+
+	if (IS_ENABLED(CONFIG_BT_ISO_UNICAST)) {
+		/* Set Connected Isochronous Streams - Host support */
+		err = le_set_host_feature(BT_LE_FEAT_BIT_ISO_CHANNELS, 1);
+		if (err) {
+			return err;
+		}
+	}
+
+	if (bt_dev_cmd_supported(BT_DEV_CMD_LE_READ_BUFFER_SIZE_V2)) {
+		/* Read ISO Buffer Size V2 */
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_BUFFER_SIZE_V2,
+					   NULL, &rsp);
+		if (err) {
+			return err;
+		}
+
+		read_buffer_size_v2_complete(rsp);
+
+		net_buf_unref(rsp);
+	} else if (IS_ENABLED(CONFIG_BT_CONN_TX)) {
+		if (IS_ENABLED(CONFIG_BT_ISO_TX)) {
+			LOG_WRN("Read Buffer Size V2 command is not supported. "
+				"No ISO TX buffers will be available");
+		}
+
+		/* Read LE Buffer Size in the case that we support ACL without TX ISO (e.g. if we
+		 * only support ISO sync receiver).
+		 */
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_BUFFER_SIZE,
+					   NULL, &rsp);
+		if (err) {
+			return err;
+		}
+
+		le_read_buffer_size_complete(rsp);
+
+		net_buf_unref(rsp);
+	}
+
+	return 0;
+}
+
+/* Drop what a Controller used before this one reported about LE */
+static void le_caps_clear(void)
+{
+	(void)memset(bt_dev.le.features, 0, sizeof(bt_dev.le.features));
+	bt_dev.le.states = 0U;
+#if defined(CONFIG_BT_CONN)
+	bt_dev.le.acl_mtu = 0U;
+#endif /* CONFIG_BT_CONN */
+#if defined(CONFIG_BT_ISO)
+	bt_dev.le.iso_mtu = 0U;
+	bt_dev.le.iso_limit = 0U;
+#endif /* CONFIG_BT_ISO */
+#if defined(CONFIG_BT_BROADCASTER)
+	bt_dev.le.max_adv_data_len = 0U;
+#endif /* CONFIG_BT_BROADCASTER */
+#if defined(CONFIG_BT_SMP)
+	bt_dev.le.rl_size = 0U;
+#endif /* CONFIG_BT_SMP */
 }
 
 static int le_init(void)
@@ -3890,35 +5854,51 @@ static int le_init(void)
 	struct net_buf *buf, *rsp;
 	int err;
 
-	/* For now we only support LE capable controllers */
-	if (!BT_FEAT_LE(bt_dev.features)) {
-		BT_ERR("Non-LE capable controller detected!");
-		return -ENODEV;
-	}
-
-	/* Read Low Energy Supported Features */
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_LOCAL_FEATURES, NULL,
-				   &rsp);
+	err = read_le_local_supported_features();
 	if (err) {
 		return err;
 	}
-	read_le_features_complete(rsp);
-	net_buf_unref(rsp);
 
-#if defined(CONFIG_BT_CONN)
-	/* Read LE Buffer Size */
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_BUFFER_SIZE,
-				   NULL, &rsp);
-	if (err) {
-		return err;
+	if (IS_ENABLED(CONFIG_BT_ISO) &&
+	    BT_FEAT_LE_ISO(bt_dev.le.features)) {
+		err = le_init_iso();
+		if (err) {
+			return err;
+		}
+	} else if (IS_ENABLED(CONFIG_BT_CONN)) {
+		/* Read LE Buffer Size */
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_BUFFER_SIZE,
+					   NULL, &rsp);
+		if (err) {
+			return err;
+		}
+
+		le_read_buffer_size_complete(rsp);
+
+		net_buf_unref(rsp);
 	}
-	le_read_buffer_size_complete(rsp);
-	net_buf_unref(rsp);
-#endif
+
+#if defined(CONFIG_BT_BROADCASTER)
+	if (IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		/* Read LE Max Adv Data Len */
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_MAX_ADV_DATA_LEN, NULL, &rsp);
+		if (err == 0) {
+			le_read_maximum_adv_data_len_complete(rsp);
+			net_buf_unref(rsp);
+		} else if (err == -EIO) {
+			LOG_WRN("Controller does not support 'LE_READ_MAX_ADV_DATA_LEN'. "
+				"Assuming maximum length is 31 bytes.");
+			bt_dev.le.max_adv_data_len = 31;
+		} else {
+			return err;
+		}
+	} else {
+		bt_dev.le.max_adv_data_len = 31;
+	}
+#endif /* CONFIG_BT_BROADCASTER */
 
 	if (BT_FEAT_BREDR(bt_dev.features)) {
-		buf = bt_hci_cmd_create(BT_HCI_OP_LE_WRITE_LE_HOST_SUPP,
-					sizeof(*cp_le));
+		buf = bt_hci_cmd_alloc(K_FOREVER);
 		if (!buf) {
 			return -ENOBUFS;
 		}
@@ -3928,44 +5908,38 @@ static int le_init(void)
 		/* Explicitly enable LE for dual-mode controllers */
 		cp_le->le = 0x01;
 		cp_le->simul = 0x00;
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_WRITE_LE_HOST_SUPP, buf,
-					   NULL);
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_WRITE_LE_HOST_SUPP,
+					   net_buf_take_plain(&buf), NULL);
 		if (err) {
 			return err;
 		}
 	}
 
 	/* Read LE Supported States */
-	if (BT_CMD_LE_STATES(bt_dev.supported_commands)) {
+	if (bt_dev_cmd_supported(BT_DEV_CMD_LE_READ_SUPP_STATES)) {
 		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_SUPP_STATES, NULL,
 					   &rsp);
 		if (err) {
 			return err;
 		}
+
 		le_read_supp_states_complete(rsp);
 		net_buf_unref(rsp);
 	}
 
 	if (IS_ENABLED(CONFIG_BT_CONN) &&
 	    IS_ENABLED(CONFIG_BT_DATA_LEN_UPDATE) &&
+	    IS_ENABLED(CONFIG_BT_AUTO_DATA_LEN_UPDATE) &&
 	    BT_FEAT_LE_DLE(bt_dev.le.features)) {
 		struct bt_hci_cp_le_write_default_data_len *cp;
-		struct bt_hci_rp_le_read_max_data_len *rp;
-		u16_t tx_octets, tx_time;
+		uint16_t tx_octets, tx_time;
 
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_MAX_DATA_LEN, NULL,
-					   &rsp);
+		err = bt_hci_le_read_max_data_len(&tx_octets, &tx_time);
 		if (err) {
 			return err;
 		}
 
-		rp = (void *)rsp->data;
-		tx_octets = sys_le16_to_cpu(rp->max_tx_octets);
-		tx_time = sys_le16_to_cpu(rp->max_tx_time);
-		net_buf_unref(rsp);
-
-		buf = bt_hci_cmd_create(BT_HCI_OP_LE_WRITE_DEFAULT_DATA_LEN,
-					sizeof(*cp));
+		buf = bt_hci_cmd_alloc(K_FOREVER);
 		if (!buf) {
 			return -ENOBUFS;
 		}
@@ -3975,7 +5949,7 @@ static int le_init(void)
 		cp->max_tx_time = sys_cpu_to_le16(tx_time);
 
 		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_WRITE_DEFAULT_DATA_LEN,
-					   buf, NULL);
+					   net_buf_take_plain(&buf), NULL);
 		if (err) {
 			return err;
 		}
@@ -3983,219 +5957,88 @@ static int le_init(void)
 
 #if defined(CONFIG_BT_SMP)
 	if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
-		struct bt_hci_rp_le_read_rl_size *rp;
+#if defined(CONFIG_BT_PRIVACY)
+		struct bt_hci_cp_le_set_rpa_timeout *cp;
+
+		buf = bt_hci_cmd_alloc(K_FOREVER);
+		if (!buf) {
+			return -ENOBUFS;
+		}
+
+		cp = net_buf_add(buf, sizeof(*cp));
+		cp->rpa_timeout = sys_cpu_to_le16(bt_dev.rpa_timeout);
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_RPA_TIMEOUT, net_buf_take_plain(&buf),
+					   NULL);
+		if (err) {
+			return err;
+		}
+#endif /* defined(CONFIG_BT_PRIVACY) */
 
 		err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_READ_RL_SIZE, NULL,
 					   &rsp);
 		if (err) {
 			return err;
 		}
-
-		rp = (void *)rsp->data;
-
-		BT_DBG("Resolving List size %u", rp->rl_size);
-
-		bt_dev.le.rl_size = rp->rl_size;
-
+		le_read_resolving_list_size_complete(rsp);
 		net_buf_unref(rsp);
 	}
 #endif
 
+#if defined(CONFIG_BT_DF)
+	if (BT_FEAT_LE_CONNECTIONLESS_CTE_TX(bt_dev.le.features) ||
+	    BT_FEAT_LE_CONNECTIONLESS_CTE_RX(bt_dev.le.features) ||
+	    BT_FEAT_LE_RX_CTE(bt_dev.le.features)) {
+		err = le_df_init();
+		if (err) {
+			return err;
+		}
+	}
+#endif /* CONFIG_BT_DF */
+
+	if (IS_ENABLED(CONFIG_BT_SUBRATING) &&
+	    BT_FEAT_LE_CONN_SUBRATING(bt_dev.le.features)) {
+		/* Connection Subrating (Host Support) */
+		err = le_set_host_feature(BT_LE_FEAT_BIT_CONN_SUBRATING_HOST_SUPP, 1);
+		if (err) {
+			return err;
+		}
+	}
+
+	if (IS_ENABLED(CONFIG_BT_CHANNEL_SOUNDING) &&
+	    BT_FEAT_LE_CHANNEL_SOUNDING(bt_dev.le.features)) {
+		err = le_set_host_feature(BT_LE_FEAT_BIT_CHANNEL_SOUNDING_HOST, 1);
+		if (err) {
+			return err;
+		}
+	}
+
+	if (IS_ENABLED(CONFIG_BT_EXT_ADV_CODING_SELECTION) &&
+	    IS_ENABLED(CONFIG_BT_OBSERVER) &&
+	    BT_FEAT_LE_ADV_CODING_SEL(bt_dev.le.features)) {
+		err = le_set_host_feature(BT_LE_FEAT_BIT_ADV_CODING_SEL_HOST, 1);
+		if (err) {
+			return err;
+		}
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SHORTER_CONNECTION_INTERVALS) &&
+	    BT_FEAT_LE_SHORTER_CONN_INTERVALS(bt_dev.le.features)) {
+		err = le_set_host_feature(BT_LE_FEAT_BIT_SHORTER_CONN_INTERVALS_HOST_SUPP, 1);
+		if (err != 0) {
+			return err;
+		}
+	}
+
 	return  le_set_event_mask();
 }
 
-#if defined(CONFIG_BT_BREDR)
-static int read_ext_features(void)
+static int hci_read_buffer_size(void)
 {
-	int i;
-
-	/* Read Local Supported Extended Features */
-	for (i = 1; i < LMP_FEAT_PAGES_COUNT; i++) {
-		struct bt_hci_cp_read_local_ext_features *cp;
-		struct bt_hci_rp_read_local_ext_features *rp;
-		struct net_buf *buf, *rsp;
-		int err;
-
-		buf = bt_hci_cmd_create(BT_HCI_OP_READ_LOCAL_EXT_FEATURES,
-					sizeof(*cp));
-		if (!buf) {
-			return -ENOBUFS;
-		}
-
-		cp = net_buf_add(buf, sizeof(*cp));
-		cp->page = i;
-
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_LOCAL_EXT_FEATURES,
-					   buf, &rsp);
-		if (err) {
-			return err;
-		}
-
-		rp = (void *)rsp->data;
-
-		memcpy(&bt_dev.features[i], rp->ext_features,
-		       sizeof(bt_dev.features[i]));
-
-		if (rp->max_page <= i) {
-			net_buf_unref(rsp);
-			break;
-		}
-
-		net_buf_unref(rsp);
-	}
-
-	return 0;
-}
-
-void device_supported_pkt_type(void)
-{
-	/* Device supported features and sco packet types */
-	if (BT_FEAT_HV2_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_HV2);
-	}
-
-	if (BT_FEAT_HV3_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_HV3);
-	}
-
-	if (BT_FEAT_LMP_ESCO_CAPABLE(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_EV3);
-	}
-
-	if (BT_FEAT_EV4_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_EV4);
-	}
-
-	if (BT_FEAT_EV5_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_EV5);
-	}
-
-	if (BT_FEAT_2EV3_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_2EV3);
-	}
-
-	if (BT_FEAT_3EV3_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_3EV3);
-	}
-
-	if (BT_FEAT_3SLOT_PKT(bt_dev.features)) {
-		bt_dev.br.esco_pkt_type |= (HCI_PKT_TYPE_ESCO_2EV5 |
-					    HCI_PKT_TYPE_ESCO_3EV5);
-	}
-}
-
-static int br_init(void)
-{
-	struct net_buf *buf;
-	struct bt_hci_cp_write_ssp_mode *ssp_cp;
-	struct bt_hci_cp_write_inquiry_mode *inq_cp;
-	struct bt_hci_write_local_name *name_cp;
-	int err;
-
-	/* Read extended local features */
-	if (BT_FEAT_EXT_FEATURES(bt_dev.features)) {
-		err = read_ext_features();
-		if (err) {
-			return err;
-		}
-	}
-
-	/* Add local supported packet types to bt_dev */
-	device_supported_pkt_type();
-
-	/* Get BR/EDR buffer size */
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_BUFFER_SIZE, NULL, &buf);
-	if (err) {
-		return err;
-	}
-
-	read_buffer_size_complete(buf);
-	net_buf_unref(buf);
-
-	/* Set SSP mode */
-	buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_SSP_MODE, sizeof(*ssp_cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	ssp_cp = net_buf_add(buf, sizeof(*ssp_cp));
-	ssp_cp->mode = 0x01;
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_SSP_MODE, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	/* Enable Inquiry results with RSSI or extended Inquiry */
-	buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_INQUIRY_MODE, sizeof(*inq_cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	inq_cp = net_buf_add(buf, sizeof(*inq_cp));
-	inq_cp->mode = 0x02;
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_INQUIRY_MODE, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	/* Set local name */
-	buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_LOCAL_NAME, sizeof(*name_cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	name_cp = net_buf_add(buf, sizeof(*name_cp));
-	strncpy((char *)name_cp->local_name, CONFIG_BT_DEVICE_NAME,
-		sizeof(name_cp->local_name));
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_LOCAL_NAME, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	/* Set page timeout*/
-	buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_PAGE_TIMEOUT, sizeof(u16_t));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	net_buf_add_le16(buf, CONFIG_BT_PAGE_TIMEOUT);
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_PAGE_TIMEOUT, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	/* Enable BR/EDR SC if supported */
-	if (BT_FEAT_SC(bt_dev.features)) {
-		struct bt_hci_cp_write_sc_host_supp *sc_cp;
-
-		buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_SC_HOST_SUPP,
-					sizeof(*sc_cp));
-		if (!buf) {
-			return -ENOBUFS;
-		}
-
-		sc_cp = net_buf_add(buf, sizeof(*sc_cp));
-		sc_cp->sc_support = 0x01;
-
-		err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_SC_HOST_SUPP, buf,
-					   NULL);
-		if (err) {
-			return err;
-		}
-	}
-
-	return 0;
-}
-#else
-static int br_init(void)
-{
-#if defined(CONFIG_BT_CONN)
+#if !defined(CONFIG_BT_CLASSIC) && defined(CONFIG_BT_CONN)
 	struct net_buf *rsp;
 	int err;
 
-	if (bt_dev.le.mtu) {
+	if (bt_dev.le.acl_mtu) {
 		return 0;
 	}
 
@@ -4207,28 +6050,28 @@ static int br_init(void)
 
 	read_buffer_size_complete(rsp);
 	net_buf_unref(rsp);
-#endif /* CONFIG_BT_CONN */
+#endif /* !CONFIG_BT_CLASSIC */
 
 	return 0;
 }
-#endif
 
 static int set_event_mask(void)
 {
 	struct bt_hci_cp_set_event_mask *ev;
 	struct net_buf *buf;
-	u64_t mask = 0U;
+	uint64_t mask = 0U;
+	int err;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_SET_EVENT_MASK, sizeof(*ev));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
 	ev = net_buf_add(buf, sizeof(*ev));
 
-	if (IS_ENABLED(CONFIG_BT_BREDR)) {
-		/* Since we require LE support, we can count on a
-		 * Bluetooth 4.0 feature set
+	if (IS_ENABLED(CONFIG_BT_CLASSIC) && BT_FEAT_BREDR(bt_dev.features)) {
+		/* bt_br_init() enables Secure Simple Pairing and Extended
+		 * Inquiry Response, so a Bluetooth 2.1 feature set is assumed
 		 */
 		mask |= BT_EVT_MASK_INQUIRY_COMPLETE;
 		mask |= BT_EVT_MASK_CONN_COMPLETE;
@@ -4237,6 +6080,11 @@ static int set_event_mask(void)
 		mask |= BT_EVT_MASK_REMOTE_NAME_REQ_COMPLETE;
 		mask |= BT_EVT_MASK_REMOTE_FEATURES;
 		mask |= BT_EVT_MASK_ROLE_CHANGE;
+		mask |= BT_EVT_MASK_MAX_SLOTS_CHANGE;
+		mask |= BT_EVT_MASK_CONN_PKT_TYPE_CHANGED;
+#ifdef CONFIG_BT_POWER_MODE_CONTROL
+		mask |= BT_EVT_MASK_MODE_CHANGE;
+#endif /* CONFIG_BT_POWER_MODE_CONTROL */
 		mask |= BT_EVT_MASK_PIN_CODE_REQ;
 		mask |= BT_EVT_MASK_LINK_KEY_REQ;
 		mask |= BT_EVT_MASK_LINK_KEY_NOTIFY;
@@ -4254,68 +6102,63 @@ static int set_event_mask(void)
 
 	mask |= BT_EVT_MASK_HARDWARE_ERROR;
 	mask |= BT_EVT_MASK_DATA_BUFFER_OVERFLOW;
-	mask |= BT_EVT_MASK_LE_META_EVENT;
+
+	if (bt_dev_le_supported()) {
+		mask |= BT_EVT_MASK_LE_META_EVENT;
+	}
 
 	if (IS_ENABLED(CONFIG_BT_CONN)) {
 		mask |= BT_EVT_MASK_DISCONN_COMPLETE;
 		mask |= BT_EVT_MASK_REMOTE_VERSION_INFO;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_SMP) &&
-	    BT_FEAT_LE_ENCR(bt_dev.le.features)) {
+	if ((IS_ENABLED(CONFIG_BT_LE_ENCRYPTION) && BT_FEAT_LE_ENCR(bt_dev.le.features)) ||
+	    (IS_ENABLED(CONFIG_BT_CLASSIC) && BT_FEAT_BREDR(bt_dev.features))) {
 		mask |= BT_EVT_MASK_ENCRYPT_CHANGE;
 		mask |= BT_EVT_MASK_ENCRYPT_KEY_REFRESH_COMPLETE;
 	}
 
 	sys_put_le64(mask, ev->events);
-	return bt_hci_cmd_send_sync(BT_HCI_OP_SET_EVENT_MASK, buf, NULL);
-}
-
-static inline int create_random_addr(bt_addr_le_t *addr)
-{
-	addr->type = BT_ADDR_LE_RANDOM;
-
-	return bt_rand(addr->a.val, 6);
-}
-
-int bt_addr_le_create_nrpa(bt_addr_le_t *addr)
-{
-	int err;
-
-	err = create_random_addr(addr);
-	if (err) {
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_SET_EVENT_MASK, net_buf_take_plain(&buf), NULL);
+	if (err != 0) {
 		return err;
 	}
 
-	BT_ADDR_SET_NRPA(&addr->a);
+	/* Enable the v3 and v2 encryption events. A Controller that does not support them ignores
+	 * the bits (Core 7.0 Vol 4 Part E 7.3.69). Do not check for LE Enable Encryption [v2]: a
+	 * Peripheral-only Controller may support the events without it.
+	 */
+	if (IS_ENABLED(CONFIG_BT_LE_ENCRYPTION_KEY_SCHEDULE) &&
+	    BT_FEAT_LE_ENCR(bt_dev.le.features) != 0U &&
+	    bt_dev_cmd_supported(BT_DEV_CMD_SET_EVENT_MASK_PAGE_2)) {
+		struct bt_hci_cp_set_event_mask_page_2 *ev2;
+
+		buf = bt_hci_cmd_alloc(K_FOREVER);
+		if (buf == NULL) {
+			return -ENOBUFS;
+		}
+
+		ev2 = net_buf_add(buf, sizeof(*ev2));
+		sys_put_le64(BT_EVT_MASK_ENCRYPT_CHANGE_V3 |
+			     BT_EVT_MASK_ENCRYPT_KEY_REFRESH_COMPLETE_V2,
+			     ev2->events_page_2);
+
+		return bt_hci_cmd_send_sync(BT_HCI_OP_SET_EVENT_MASK_PAGE_2,
+					    net_buf_take_plain(&buf), NULL);
+	}
 
 	return 0;
 }
 
-int bt_addr_le_create_static(bt_addr_le_t *addr)
+const char *bt_hci_get_ver_str(uint8_t core_version)
 {
-	int err;
-
-	err = create_random_addr(addr);
-	if (err) {
-		return err;
-	}
-
-	BT_ADDR_SET_STATIC(&addr->a);
-
-	return 0;
-}
-
-#if defined(CONFIG_BT_DEBUG)
-static const char *ver_str(u8_t ver)
-{
-	const char * const str[] = {
+	static const char * const str[] = {
 		"1.0b", "1.1", "1.2", "2.0", "2.1", "3.0", "4.0", "4.1", "4.2",
-		"5.0", "5.1",
+		"5.0", "5.1", "5.2", "5.3", "5.4", "6.0", "6.1", "6.2", "6.3", "7.0",
 	};
 
-	if (ver < ARRAY_SIZE(str)) {
-		return str[ver];
+	if (core_version < ARRAY_SIZE(str)) {
+		return str[core_version];
 	}
 
 	return "unknown";
@@ -4325,34 +6168,51 @@ static void bt_dev_show_info(void)
 {
 	int i;
 
-	BT_INFO("Identity%s: %s", bt_dev.id_count > 1 ? "[0]" : "",
+	LOG_INF("HCI transport: %s", BT_HCI_NAME);
+	LOG_INF("Identity%s: %s", bt_dev.id_count > 1 ? "[0]" : "",
 		bt_addr_le_str(&bt_dev.id_addr[0]));
 
-	for (i = 1; i < bt_dev.id_count; i++) {
-		BT_INFO("Identity[%d]: %s",
-			i, bt_addr_le_str(&bt_dev.id_addr[i]));
+	if (IS_ENABLED(CONFIG_BT_LOG_SNIFFER_INFO)) {
+#if defined(CONFIG_BT_PRIVACY)
+		uint8_t irk[16];
+
+		sys_memcpy_swap(irk, bt_dev.irk[0], 16);
+		LOG_INF("IRK%s: 0x%s", bt_dev.id_count > 1 ? "[0]" : "", bt_hex(irk, 16));
+#endif
 	}
 
-	BT_INFO("HCI: version %s (0x%02x) revision 0x%04x, manufacturer 0x%04x",
-		ver_str(bt_dev.hci_version), bt_dev.hci_version,
-		bt_dev.hci_revision, bt_dev.manufacturer);
-	BT_INFO("LMP: version %s (0x%02x) subver 0x%04x",
-		ver_str(bt_dev.lmp_version), bt_dev.lmp_version,
-		bt_dev.lmp_subversion);
-}
-#else
-static inline void bt_dev_show_info(void)
-{
-}
-#endif /* CONFIG_BT_DEBUG */
+	for (i = 1; i < bt_dev.id_count; i++) {
+		LOG_INF("Identity[%d]: %s", i, bt_addr_le_str(&bt_dev.id_addr[i]));
 
-#if defined(CONFIG_BT_HCI_VS_EXT)
-#if defined(CONFIG_BT_DEBUG)
-static const char *vs_hw_platform(u16_t platform)
+		if (IS_ENABLED(CONFIG_BT_LOG_SNIFFER_INFO)) {
+#if defined(CONFIG_BT_PRIVACY)
+			uint8_t irk[16];
+
+			sys_memcpy_swap(irk, bt_dev.irk[i], 16);
+			LOG_INF("IRK[%d]: 0x%s", i, bt_hex(irk, 16));
+#endif
+		}
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SMP) &&
+	    IS_ENABLED(CONFIG_BT_LOG_SNIFFER_INFO)) {
+		bt_keys_foreach_type(BT_KEYS_ALL, bt_keys_show_sniffer_info, NULL);
+	}
+
+	LOG_INF("HCI: version %s (0x%02x) revision 0x%04x, manufacturer 0x%04x",
+		bt_hci_get_ver_str(bt_dev.hci_version), bt_dev.hci_version, bt_dev.hci_revision,
+		bt_dev.manufacturer);
+	LOG_INF("LMP: version %s (0x%02x) subver 0x%04x", bt_hci_get_ver_str(bt_dev.lmp_version),
+		bt_dev.lmp_version, bt_dev.lmp_subversion);
+}
+
+#if defined(CONFIG_BT_HCI_VS)
+static const char *vs_hw_platform(uint16_t platform)
 {
 	static const char * const plat_str[] = {
 		"reserved", "Intel Corporation", "Nordic Semiconductor",
-		"NXP Semiconductors" };
+		"NXP Semiconductors", "Espressif Systems"
+	};
 
 	if (platform < ARRAY_SIZE(plat_str)) {
 		return plat_str[platform];
@@ -4361,31 +6221,47 @@ static const char *vs_hw_platform(u16_t platform)
 	return "unknown";
 }
 
-static const char *vs_hw_variant(u16_t platform, u16_t variant)
+static const char *vs_hw_variant(uint16_t platform, uint16_t variant)
 {
+#if defined(CONFIG_SOC_FAMILY_NORDIC_NRF)
 	static const char * const nordic_str[] = {
-		"reserved", "nRF51x", "nRF52x"
+		"reserved", "nRF51x", "nRF52x", "nRF53x", "nRF54Hx", "nRF54Lx", "nRF71x"
 	};
 
-	if (platform != BT_HCI_VS_HW_PLAT_NORDIC) {
-		return "unknown";
-	}
-
-	if (variant < ARRAY_SIZE(nordic_str)) {
+	if (platform == BT_HCI_VS_HW_PLAT_NORDIC && variant < ARRAY_SIZE(nordic_str)) {
 		return nordic_str[variant];
 	}
+#endif
+#if defined(CONFIG_SOC_FAMILY_ESPRESSIF)
+	static const char *const esp32_str[] = {"reserved",  "ESP32",    "ESP32-S3", "ESP32-C2",
+						"ESP32-C3",  "ESP32-C6", "ESP32-H2", "ESP32-C5",
+						"ESP32-C61", "ESP32-S31"};
+
+	if (platform == BT_HCI_VS_HW_PLAT_ESPRESSIF && variant < ARRAY_SIZE(esp32_str)) {
+		return esp32_str[variant];
+	}
+#endif
+	ARG_UNUSED(platform);
+	ARG_UNUSED(variant);
 
 	return "unknown";
 }
 
-static const char *vs_fw_variant(u8_t variant)
+static const char *vs_fw_variant(uint8_t variant)
 {
 	static const char * const var_str[] = {
 		"Standard Bluetooth controller",
-		"Vendor specific controller",
+		"Vendor specific Bluetooth Controller",
 		"Firmware loader",
 		"Rescue image",
 	};
+
+	/* The Zephyr controller responds with the standard variant and The
+	 * Linux Foundation company identifier.
+	 */
+	if (variant == BT_HCI_VS_FW_VAR_STANDARD_CTLR && bt_dev.manufacturer == BT_COMP_ID_LF) {
+		return "Zephyr Bluetooth Controller";
+	}
 
 	if (variant < ARRAY_SIZE(var_str)) {
 		return var_str[variant];
@@ -4393,7 +6269,6 @@ static const char *vs_fw_variant(u8_t variant)
 
 	return "unknown";
 }
-#endif /* CONFIG_BT_DEBUG */
 
 static void hci_vs_init(void)
 {
@@ -4406,105 +6281,166 @@ static void hci_vs_init(void)
 	int err;
 
 	/* If heuristics is enabled, try to guess HCI VS support by looking
-	 * at the HCI version and identity address. We haven't tried to set
-	 * a static random address yet at this point, so the identity will
-	 * either be zeroes or a valid public address.
+	 * at the HCI version and identity address. We haven't set any addresses
+	 * at this point. So we need to read the public address.
 	 */
-	if (IS_ENABLED(CONFIG_BT_HCI_VS_EXT_DETECT) &&
-	    (bt_dev.hci_version < BT_HCI_VERSION_5_0 ||
-	     (!atomic_test_bit(bt_dev.flags, BT_DEV_USER_ID_ADDR) &&
-	      bt_addr_le_cmp(&bt_dev.id_addr[0], BT_ADDR_LE_ANY)))) {
-		BT_WARN("Controller doesn't seem to support Zephyr vendor HCI");
-		return;
+	if (IS_ENABLED(CONFIG_BT_HCI_VS_EXT_DETECT)) {
+		bt_addr_le_t addr;
+
+		if ((bt_dev.hci_version < BT_HCI_VERSION_5_0) ||
+		    bt_id_read_public_addr(&addr)) {
+			LOG_WRN("Controller doesn't seem to support "
+				"Zephyr vendor HCI");
+			return;
+		}
 	}
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_READ_VERSION_INFO, NULL, &rsp);
 	if (err) {
-		BT_WARN("Vendor HCI extensions not available");
+		LOG_WRN("Vendor HCI extensions not available");
 		return;
 	}
 
-#if defined(CONFIG_BT_DEBUG)
+	if (IS_ENABLED(CONFIG_BT_HCI_VS_EXT_DETECT) &&
+	    rsp->len != sizeof(struct bt_hci_rp_vs_read_version_info)) {
+		LOG_WRN("Invalid Vendor HCI extensions");
+		net_buf_unref(rsp);
+		return;
+	}
+
 	rp.info = (void *)rsp->data;
-	BT_INFO("HW Platform: %s (0x%04x)",
-		vs_hw_platform(sys_le16_to_cpu(rp.info->hw_platform)),
+	LOG_INF("HW Platform: %s (0x%04x)", vs_hw_platform(sys_le16_to_cpu(rp.info->hw_platform)),
 		sys_le16_to_cpu(rp.info->hw_platform));
-	BT_INFO("HW Variant: %s (0x%04x)",
+	LOG_INF("HW Variant: %s (0x%04x)",
 		vs_hw_variant(sys_le16_to_cpu(rp.info->hw_platform),
 			      sys_le16_to_cpu(rp.info->hw_variant)),
 		sys_le16_to_cpu(rp.info->hw_variant));
-	BT_INFO("Firmware: %s (0x%02x) Version %u.%u Build %u",
-		vs_fw_variant(rp.info->fw_variant), rp.info->fw_variant,
+	LOG_INF("Controller: %s (0x%02x) manufacturer 0x%04x Version %u.%u Build %u",
+		vs_fw_variant(rp.info->fw_variant), rp.info->fw_variant, bt_dev.manufacturer,
 		rp.info->fw_version, sys_le16_to_cpu(rp.info->fw_revision),
 		sys_le32_to_cpu(rp.info->fw_build));
-#endif /* CONFIG_BT_DEBUG */
 
 	net_buf_unref(rsp);
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_READ_SUPPORTED_COMMANDS,
 				   NULL, &rsp);
 	if (err) {
-		BT_WARN("Failed to read supported vendor features");
+		LOG_WRN("Failed to read supported vendor commands");
+		return;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_HCI_VS_EXT_DETECT) &&
+	    rsp->len != sizeof(struct bt_hci_rp_vs_read_supported_commands)) {
+		LOG_WRN("Invalid Vendor HCI extensions");
+		net_buf_unref(rsp);
 		return;
 	}
 
 	rp.cmds = (void *)rsp->data;
 	memcpy(bt_dev.vs_commands, rp.cmds->commands, BT_DEV_VS_CMDS_MAX);
 	net_buf_unref(rsp);
+}
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_READ_SUPPORTED_FEATURES,
-				   NULL, &rsp);
-	if (err) {
-		BT_WARN("Failed to read supported vendor commands");
-		return;
+static int hci_vs_write_bd_addr(bt_addr_t *bdaddr)
+{
+	struct bt_hci_cp_vs_write_bd_addr *cp;
+	struct net_buf *buf;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (buf == NULL) {
+		return -ENOBUFS;
 	}
 
-	rp.feat = (void *)rsp->data;
-	memcpy(bt_dev.vs_features, rp.feat->features, BT_DEV_VS_FEAT_MAX);
-	net_buf_unref(rsp);
+	cp = net_buf_add(buf, sizeof(*cp));
+	bt_addr_copy(&cp->bdaddr, bdaddr);
+
+	return bt_hci_cmd_send_sync(BT_HCI_OP_VS_WRITE_BD_ADDR, net_buf_take_plain(&buf), NULL);
 }
-#endif /* CONFIG_BT_HCI_VS_EXT */
+#endif /* CONFIG_BT_HCI_VS */
 
 static int hci_init(void)
 {
 	int err;
+
+#if defined(CONFIG_BT_HCI_SETUP)
+	struct bt_hci_setup_params setup_params = { 0 };
+
+	bt_addr_copy(&setup_params.public_addr, BT_ADDR_ANY);
+#if defined(CONFIG_BT_HCI_SET_PUBLIC_ADDR)
+	if (bt_dev.id_count > 0 && bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_PUBLIC) {
+		bt_addr_copy(&setup_params.public_addr, &bt_dev.id_addr[BT_ID_DEFAULT].a);
+	}
+#endif /* defined(CONFIG_BT_HCI_SET_PUBLIC_ADDR) */
+
+	err = bt_hci_setup(bt_dev.hci, &setup_params);
+	if (err && err != -ENOSYS) {
+		return err;
+	}
+#endif /* defined(CONFIG_BT_HCI_SETUP) */
 
 	err = common_init();
 	if (err) {
 		return err;
 	}
 
-	err = le_init();
-	if (err) {
-		return err;
+	if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
+		/* le_init() sets only what the Controller reports. LE-only builds keep their
+		 * size by not clearing the rest.
+		 */
+		le_caps_clear();
+	}
+
+	if (BT_FEAT_LE(bt_dev.features)) {
+		err = le_init();
+		if (err != 0) {
+			return err;
+		}
+	} else if (IS_ENABLED(CONFIG_BT_CLASSIC) && BT_FEAT_BREDR(bt_dev.features)) {
+		/* Controller is BR/EDR-only; skip LE initialization */
+	} else {
+		LOG_ERR("Controller has no usable transport");
+		return -ENODEV;
 	}
 
 	if (BT_FEAT_BREDR(bt_dev.features)) {
-		err = br_init();
+		if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
+			err = bt_br_init();
+		} else if (IS_ENABLED(CONFIG_BT_CONN)) {
+			err = hci_read_buffer_size();
+		}
 		if (err) {
 			return err;
 		}
-	} else if (IS_ENABLED(CONFIG_BT_BREDR)) {
-		BT_ERR("Non-BR/EDR controller detected");
+	}
+#if defined(CONFIG_BT_CONN)
+	else if (!bt_dev.le.acl_mtu) {
+		LOG_ERR("ACL BR/EDR buffers not initialized");
 		return -EIO;
 	}
+#endif
 
 	err = set_event_mask();
 	if (err) {
 		return err;
 	}
 
-#if defined(CONFIG_BT_HCI_VS_EXT)
+#if defined(CONFIG_BT_HCI_VS)
 	hci_vs_init();
-#endif
 
-	if (!IS_ENABLED(CONFIG_BT_SETTINGS) && !bt_dev.id_count) {
-		BT_DBG("No public address. Trying to set static random.");
-		err = bt_setup_id_addr();
-		if (err) {
-			BT_ERR("Unable to set identity address");
-			return err;
+	if (bt_dev.id_count > 0U && bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_PUBLIC) {
+		if (BT_VS_CMD_WRITE_BD_ADDR(bt_dev.vs_commands)) {
+			err = hci_vs_write_bd_addr(&bt_dev.id_addr[BT_ID_DEFAULT].a);
+			if (err != 0) {
+				return err;
+			}
+		} else if (!IS_ENABLED(CONFIG_BT_HCI_SET_PUBLIC_ADDR)) {
+			return -ENOTSUP;
 		}
+	}
+#endif
+	err = bt_id_init();
+	if (err) {
+		return err;
 	}
 
 	return 0;
@@ -4512,45 +6448,64 @@ static int hci_init(void)
 
 int bt_send(struct net_buf *buf)
 {
-	BT_DBG("buf %p len %u type %u", buf, buf->len, bt_buf_get_type(buf));
+	/* Only peek at the type, since it needs to be retained for bt_hci_send() */
+	uint8_t type = buf->data[0];
 
-	bt_monitor_send(bt_monitor_opcode(buf), buf->data, buf->len);
+	LOG_DBG("buf %p len %u type %u", buf, buf->len, type);
 
-	if (IS_ENABLED(CONFIG_BT_TINYCRYPT_ECC)) {
-		return bt_hci_ecc_send(buf);
-	}
-
-	return bt_dev.drv->send(buf);
+	return bt_hci_send(bt_dev.hci, buf);
 }
 
-int bt_recv(struct net_buf *buf)
-{
-	bt_monitor_send(bt_monitor_opcode(buf), buf->data, buf->len);
-
-	BT_DBG("buf %p len %u", buf, buf->len);
-
-	switch (bt_buf_get_type(buf)) {
 #if defined(CONFIG_BT_CONN)
-	case BT_BUF_ACL_IN:
-#if defined(CONFIG_BT_RECV_IS_RX_THREAD)
-		hci_acl(buf);
-#else
-		net_buf_put(&bt_dev.rx_queue, buf);
-#endif
-		return 0;
-#endif /* BT_CONN */
-	case BT_BUF_EVT:
-#if defined(CONFIG_BT_RECV_IS_RX_THREAD)
-		hci_event(buf);
-#else
-		net_buf_put(&bt_dev.rx_queue, buf);
-#endif
-		return 0;
-	default:
-		BT_ERR("Invalid buf type %u", bt_buf_get_type(buf));
-		net_buf_unref(buf);
-		return -EINVAL;
+static void le_conn_complete_prio(uint8_t role)
+{
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) &&
+	    role == BT_HCI_ROLE_PERIPHERAL &&
+	    !(IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+	      BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
+		struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
+		/* Clear advertising even if we are not able to add connection
+		 * object to keep host in sync with controller state.
+		 */
+		atomic_clear_bit(adv->flags, BT_ADV_ENABLED);
+		bt_le_lim_adv_cancel_timeout(adv);
 	}
+}
+
+static void le_legacy_conn_complete_prio(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_conn_complete *evt = (void *)buf->data;
+
+	le_conn_complete_prio(evt->role);
+}
+
+static void le_enh_conn_complete_prio(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_enh_conn_complete *evt =
+		(struct bt_hci_evt_le_enh_conn_complete *)buf->data;
+
+	le_conn_complete_prio(evt->role);
+}
+#endif
+
+static const struct event_handler meta_prio_events[] = {
+#if defined(CONFIG_BT_CONN)
+	EVENT_HANDLER(BT_HCI_EVT_LE_CONN_COMPLETE, le_legacy_conn_complete_prio,
+		      sizeof(struct bt_hci_evt_le_conn_complete)),
+	EVENT_HANDLER(BT_HCI_EVT_LE_ENH_CONN_COMPLETE, le_enh_conn_complete_prio,
+		      sizeof(struct bt_hci_evt_le_enh_conn_complete)),
+#endif /* CONFIG_BT_CONN */
+};
+
+static void hci_le_meta_prio_event(struct net_buf *buf)
+{
+	struct bt_hci_evt_le_meta_event *evt;
+
+	evt = net_buf_pull_mem(buf, sizeof(*evt));
+
+	LOG_DBG("subevent 0x%02x", evt->subevent);
+
+	handle_event(evt->subevent, buf, meta_prio_events, ARRAY_SIZE(meta_prio_events));
 }
 
 static const struct event_handler prio_events[] = {
@@ -4559,80 +6514,201 @@ static const struct event_handler prio_events[] = {
 	EVENT_HANDLER(BT_HCI_EVT_CMD_STATUS, hci_cmd_status,
 		      sizeof(struct bt_hci_evt_cmd_status)),
 #if defined(CONFIG_BT_CONN)
+	EVENT_HANDLER(BT_HCI_EVT_DATA_BUF_OVERFLOW,
+		      hci_data_buf_overflow,
+		      sizeof(struct bt_hci_evt_data_buf_overflow)),
+	EVENT_HANDLER(BT_HCI_EVT_DISCONN_COMPLETE, hci_disconn_complete_prio,
+		      sizeof(struct bt_hci_evt_disconn_complete)),
+#endif /* CONFIG_BT_CONN */
+#if defined(CONFIG_BT_CONN_TX)
 	EVENT_HANDLER(BT_HCI_EVT_NUM_COMPLETED_PACKETS,
 		      hci_num_completed_packets,
 		      sizeof(struct bt_hci_evt_num_completed_packets)),
-#endif /* CONFIG_BT_CONN */
+#endif /* CONFIG_BT_CONN_TX */
+	EVENT_HANDLER(BT_HCI_EVT_LE_META_EVENT, hci_le_meta_prio_event,
+	      sizeof(struct bt_hci_evt_le_meta_event)),
 };
 
-int bt_recv_prio(struct net_buf *buf)
+static void hci_event_prio(struct net_buf *buf)
 {
+	struct net_buf_simple_state state;
 	struct bt_hci_evt_hdr *hdr;
+	uint8_t evt_flags;
 
-	bt_monitor_send(bt_monitor_opcode(buf), buf->data, buf->len);
+	net_buf_simple_save(&buf->b, &state);
 
-	BT_ASSERT(bt_buf_get_type(buf) == BT_BUF_EVT);
-	BT_ASSERT(buf->len >= sizeof(*hdr));
+	/* Remove buffer type byte */
+	net_buf_pull(buf, 1);
 
 	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
-	BT_ASSERT(bt_hci_evt_is_prio(hdr->evt));
+
+	if (hdr->evt == BT_HCI_EVT_LE_META_EVENT) {
+		struct bt_hci_evt_le_meta_event *le_evt;
+
+		le_evt = (struct bt_hci_evt_le_meta_event *)buf->data;
+
+		evt_flags = bt_hci_le_subevent_get_flags(le_evt->subevent);
+	} else {
+		evt_flags = bt_hci_evt_get_flags(hdr->evt);
+	}
+
+	BT_ASSERT(evt_flags & BT_HCI_EVT_FLAG_RECV_PRIO);
 
 	handle_event(hdr->evt, buf, prio_events, ARRAY_SIZE(prio_events));
 
-	net_buf_unref(buf);
-
-	return 0;
-}
-
-int bt_hci_driver_register(const struct bt_hci_driver *drv)
-{
-	if (bt_dev.drv) {
-		return -EALREADY;
-	}
-
-	if (!drv->open || !drv->send) {
-		return -EINVAL;
-	}
-
-	bt_dev.drv = drv;
-
-	BT_DBG("Registered %s", drv->name ? drv->name : "");
-
-	bt_monitor_new_index(BT_MONITOR_TYPE_PRIMARY, drv->bus,
-			     BT_ADDR_ANY, drv->name ? drv->name : "bt0");
-
-	return 0;
-}
-
-#if defined(CONFIG_BT_PRIVACY)
-static int irk_init(void)
-{
-	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
-		BT_DBG("Expecting settings to handle local IRK");
+	if (evt_flags & BT_HCI_EVT_FLAG_RECV) {
+		net_buf_simple_restore(&buf->b, &state);
 	} else {
-		int err;
+		net_buf_unref(buf);
+	}
+}
 
-		err = bt_rand(&bt_dev.irk[0], 16);
-		if (err) {
-			return err;
+/* Whether bt_disable() is tearing down low-priority RX processing, meaning
+ * that RX packets must no longer be queued or dispatched. Not true after a
+ * failed disable, which clears BT_DEV_DISABLING again.
+ */
+static bool rx_teardown_active(void)
+{
+	return atomic_test_bit(bt_dev.flags, BT_DEV_DISABLING) &&
+	       !atomic_test_bit(bt_dev.flags, BT_DEV_READY);
+}
+
+static void rx_queue_put(struct net_buf *buf)
+{
+	if (rx_teardown_active()) {
+		net_buf_unref(buf);
+		return;
+	}
+
+	net_buf_slist_put(&bt_dev.rx_queue, net_buf_take(&buf));
+
+	const int err = bt_work_submit(&rx_work);
+
+	if (err < 0) {
+		LOG_ERR("Could not submit rx_work: %d", err);
+	}
+}
+
+static int bt_recv_unsafe(struct net_buf *buf)
+{
+	/* Don't pull the type, since we still need it in the rx queue */
+	uint8_t type = buf->data[0];
+
+	LOG_DBG("buf %p len %u", buf, buf->len);
+
+	switch (type) {
+#if defined(CONFIG_BT_CONN)
+	case BT_HCI_H4_ACL:
+		rx_queue_put(buf);
+		return 0;
+#endif /* BT_CONN */
+	case BT_HCI_H4_EVT:
+	{
+		struct bt_hci_evt_hdr *hdr;
+		uint8_t evt_flags;
+
+		if (buf->len < sizeof(*hdr) + 1) {
+			LOG_ERR("Invalid HCI event size (%u)", buf->len);
+			net_buf_unref(buf);
+			return 0;
 		}
 
-		BT_WARN("Using temporary IRK");
-	}
+		hdr = (void *)(buf->data + 1);
 
-	return 0;
+		if (hdr->evt == BT_HCI_EVT_LE_META_EVENT) {
+			struct bt_hci_evt_le_meta_event *le_evt;
+
+			if (buf->len < sizeof(*hdr) + 1 + sizeof(*le_evt)) {
+				LOG_ERR("Invalid LE meta event size (%u)", buf->len);
+				net_buf_unref(buf);
+				return 0;
+			}
+
+			le_evt = (struct bt_hci_evt_le_meta_event *)&buf->data[sizeof(*hdr) + 1];
+
+			evt_flags = bt_hci_le_subevent_get_flags(le_evt->subevent);
+		} else {
+			evt_flags = bt_hci_evt_get_flags(hdr->evt);
+		}
+
+		if (evt_flags & BT_HCI_EVT_FLAG_RECV_PRIO) {
+			hci_event_prio(buf);
+		}
+
+		if (evt_flags & BT_HCI_EVT_FLAG_RECV) {
+			rx_queue_put(buf);
+		}
+
+		return 0;
+	}
+#if defined(CONFIG_BT_ISO)
+	case BT_HCI_H4_ISO:
+		rx_queue_put(buf);
+		return 0;
+#endif /* CONFIG_BT_ISO */
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	case BT_HCI_H4_SCO:
+		rx_queue_put(buf);
+		return 0;
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
+	default:
+		LOG_ERR("Invalid buf type %u", type);
+		return -EINVAL;
+	}
 }
-#endif /* CONFIG_BT_PRIVACY */
 
-void bt_finalize_init(void)
+static int bt_recv(const struct device *dev, struct net_buf *buf)
 {
-	atomic_set_bit(bt_dev.flags, BT_DEV_READY);
+	ARG_UNUSED(dev);
+	int err;
 
-	if (IS_ENABLED(CONFIG_BT_OBSERVER)) {
-		bt_le_scan_update(false);
+	/* A driver delivers a packet that lies within its buffer and starts with
+	 * its type. The ACL and ISO reassembly append to the buffer of a first
+	 * fragment and rely on net_buf_tailroom(), which wraps around when len
+	 * exceeds the capacity.
+	 */
+	__ASSERT(net_buf_is_valid(buf) && buf->len > 0U,
+		 "Invalid RX buffer from the HCI driver (len %u size %u)", buf->len, buf->size);
+
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_ENABLING)) {
+		atomic_set_bit(bt_dev.flags, BT_DEV_CTLR_RX);
 	}
 
-	bt_dev_show_info();
+	k_sched_lock();
+	err = bt_recv_unsafe(buf);
+	k_sched_unlock();
+
+	return err;
+}
+
+/* Complete the enable transition started by bt_enable(), whatever its
+ * outcome: BT_DEV_ENABLING is cleared in every case, so that bt_enable()
+ * and bt_disable() can be called again, while the stack is marked ready
+ * only when the initialization succeeded. Called once per transition,
+ * either from bt_init() or, when the identity comes from settings, from
+ * the settings commit handler.
+ */
+void bt_finalize_init(int err)
+{
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_ENABLING)) {
+		return;
+	}
+
+	if (err == 0) {
+		if (IS_ENABLED(CONFIG_BT_OBSERVER)) {
+			bt_scan_reset();
+		}
+
+		bt_dev_show_info();
+
+		/* Publish BT_DEV_READY before clearing BT_DEV_ENABLING, so that
+		 * bt_disable() always finds the stack either still enabling or
+		 * ready, never in between.
+		 */
+		atomic_set_bit(bt_dev.flags, BT_DEV_READY);
+	}
+
+	atomic_clear_bit(bt_dev.flags, BT_DEV_ENABLING);
 }
 
 static int bt_init(void)
@@ -4641,36 +6717,35 @@ static int bt_init(void)
 
 	err = hci_init();
 	if (err) {
-		return err;
+		goto done;
 	}
 
 	if (IS_ENABLED(CONFIG_BT_CONN)) {
 		err = bt_conn_init();
 		if (err) {
-			return err;
+			goto done;
 		}
 	}
 
-#if defined(CONFIG_BT_PRIVACY)
-	err = irk_init();
-	if (err) {
-		return err;
+	if (IS_ENABLED(CONFIG_BT_ISO)) {
+		err = bt_conn_iso_init();
+		if (err) {
+			goto done;
+		}
 	}
-
-	k_delayed_work_init(&bt_dev.rpa_update, rpa_timeout);
-#endif
 
 	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
 		if (!bt_dev.id_count) {
-			BT_WARN("No ID address. App must call settings_load()");
+			LOG_INF("No ID address. App must call settings_load()");
 			return 0;
 		}
 
 		atomic_set_bit(bt_dev.flags, BT_DEV_PRESET_ID);
 	}
 
-	bt_finalize_init();
-	return 0;
+done:
+	bt_finalize_init(err);
+	return err;
 }
 
 static void init_work(struct k_work *work)
@@ -4683,94 +6758,166 @@ static void init_work(struct k_work *work)
 	}
 }
 
-#if !defined(CONFIG_BT_RECV_IS_RX_THREAD)
-static void hci_rx_thread(void)
+static void rx_work_handler(struct k_work *work)
 {
+	uint8_t type;
+	int err;
+
 	struct net_buf *buf;
 
-	BT_DBG("started");
+	LOG_DBG("Getting net_buf from queue");
+	buf = net_buf_slist_get(&bt_dev.rx_queue);
+	if (!buf) {
+		return;
+	}
 
-	while (1) {
-		BT_DBG("calling fifo_get_wait");
-		buf = net_buf_get(&bt_dev.rx_queue, K_FOREVER);
-
-		BT_DBG("buf %p type %u len %u", buf, bt_buf_get_type(buf),
-		       buf->len);
-
-		switch (bt_buf_get_type(buf)) {
-#if defined(CONFIG_BT_CONN)
-		case BT_BUF_ACL_IN:
-			hci_acl(buf);
-			break;
-#endif /* CONFIG_BT_CONN */
-		case BT_BUF_EVT:
-			hci_event(buf);
-			break;
-		default:
-			BT_ERR("Unknown buf type %u", bt_buf_get_type(buf));
-			net_buf_unref(buf);
-			break;
-		}
-
-		/* Make sure we don't hog the CPU if the rx_queue never
-		 * gets empty.
+	if (rx_teardown_active()) {
+		/* Drop the packet rather than dispatch it towards a transport
+		 * that is being torn down. No need to resubmit the work:
+		 * bt_disable() purges whatever remains on the queue.
 		 */
-		k_yield();
+		net_buf_unref(buf);
+		return;
+	}
+
+	type = net_buf_pull_u8(buf);
+
+	LOG_DBG("buf %p type %u len %u", buf, type, buf->len);
+
+	switch (type) {
+#if defined(CONFIG_BT_CONN)
+	case BT_HCI_H4_ACL:
+		hci_acl(buf);
+		break;
+#endif /* CONFIG_BT_CONN */
+#if defined(CONFIG_BT_ISO)
+	case BT_HCI_H4_ISO:
+		hci_iso(buf);
+		break;
+#endif /* CONFIG_BT_ISO */
+#if defined(CONFIG_BT_VOICE_OVER_HCI)
+	case BT_HCI_H4_SCO:
+		hci_sco(buf);
+		break;
+#endif /* CONFIG_BT_VOICE_OVER_HCI */
+	case BT_HCI_H4_EVT:
+		hci_event(buf);
+		break;
+	default:
+		LOG_ERR("Unknown buf type %u", type);
+		net_buf_unref(buf);
+		break;
+	}
+
+	/* Schedule the work handler to be executed again if there are
+	 * additional items in the queue. This allows for other users of the
+	 * work queue to get a chance at running, which wouldn't be possible if
+	 * we used a while() loop with a k_yield() statement.
+	 */
+	if (!sys_slist_is_empty(&bt_dev.rx_queue)) {
+		err = bt_work_submit(&rx_work);
+		if (err < 0) {
+			LOG_ERR("Could not submit rx_work: %d", err);
+		}
 	}
 }
-#endif /* !CONFIG_BT_RECV_IS_RX_THREAD */
+
+#if defined(CONFIG_BT_TESTING) && defined(CONFIG_BT_ISO)
+void bt_testing_set_iso_mtu(uint16_t mtu)
+{
+	bt_dev.le.iso_mtu = mtu;
+}
+#endif /* CONFIG_BT_TESTING && CONFIG_BT_ISO */
 
 int bt_enable(bt_ready_cb_t cb)
 {
 	int err;
 
-	if (!bt_dev.drv) {
-		BT_ERR("No HCI driver registered");
+	if (IS_ENABLED(CONFIG_ZTEST) && bt_dev.hci == NULL) {
+		LOG_ERR("No DT chosen property for HCI");
 		return -ENODEV;
 	}
 
-	if (atomic_test_and_set_bit(bt_dev.flags, BT_DEV_ENABLE)) {
+	if (atomic_test_and_set_bit(bt_dev.flags, BT_DEV_ENABLING)) {
 		return -EALREADY;
 	}
+
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_DISABLING)) {
+		err = -EAGAIN;
+		goto failed;
+	}
+
+	if (!device_is_ready(bt_dev.hci)) {
+		LOG_ERR("HCI driver is not ready");
+		err = -ENODEV;
+		goto failed;
+	}
+
+	bt_monitor_new_index(BT_MONITOR_TYPE_PRIMARY, BT_HCI_BUS, BT_ADDR_ANY, BT_HCI_NAME);
+
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_OPEN)) {
+		err = -EALREADY;
+		goto failed;
+	}
+
+	/* Keep the queue alive across enable/disable cycles because delayable
+	 * host work may outlive an individual cycle.
+	 */
+	bt_workq_start();
 
 	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
 		err = bt_settings_init();
 		if (err) {
-			return err;
+			goto failed;
 		}
-	} else {
-		bt_set_name(CONFIG_BT_DEVICE_NAME);
+	} else if (IS_ENABLED(CONFIG_BT_DEVICE_NAME_DYNAMIC)) {
+		err = bt_set_name(CONFIG_BT_DEVICE_NAME);
+		if (err) {
+			LOG_WRN("Failed to set device name (%d)", err);
+			/* Not a critical error, so continue with initialization. */
+			err = 0;
+		}
 	}
 
 	ready_cb = cb;
 
-	/* TX thread */
-	k_thread_create(&tx_thread_data, tx_thread_stack,
-			K_THREAD_STACK_SIZEOF(tx_thread_stack),
-			hci_tx_thread, NULL, NULL, NULL,
-			K_PRIO_COOP(CONFIG_BT_HCI_TX_PRIO),
-			0, K_NO_WAIT);
-	k_thread_name_set(&tx_thread_data, "BT TX");
+	/* Give cmd_sem allowing to send first HCI_Reset cmd, the only
+	 * exception is if the controller requests to wait for an
+	 * initial Command Complete for NOP.
+	 */
+	if (!IS_ENABLED(CONFIG_BT_WAIT_NOP)) {
+		k_sem_init(&bt_dev.ncmd_sem, 1, 1);
+	} else {
+		k_sem_init(&bt_dev.ncmd_sem, 0, 1);
+	}
+	cmd_allowed = !IS_ENABLED(CONFIG_BT_WAIT_NOP);
+	sys_slist_init(&bt_dev.cmd_tx_queue);
+	cmd_ops_init();
+	atomic_clear_bit(bt_dev.flags, BT_DEV_CMD_FAILED);
 
-#if !defined(CONFIG_BT_RECV_IS_RX_THREAD)
-	/* RX thread */
-	k_thread_create(&rx_thread_data, rx_thread_stack,
-			K_THREAD_STACK_SIZEOF(rx_thread_stack),
-			(k_thread_entry_t)hci_rx_thread, NULL, NULL, NULL,
-			K_PRIO_COOP(CONFIG_BT_RX_PRIO),
-			0, K_NO_WAIT);
-	k_thread_name_set(&rx_thread_data, "BT RX");
-#endif
-
-	if (IS_ENABLED(CONFIG_BT_TINYCRYPT_ECC)) {
-		bt_hci_ecc_init();
+	if (IS_ENABLED(CONFIG_BT_HCI_SET_PUBLIC_ADDR)) {
+		/* Set on every enable, and cleared when there is no public
+		 * identity, so that an address an earlier enable left behind is
+		 * not applied to the controller by this one.
+		 */
+		if (bt_dev.id_count > 0 &&
+		    bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_PUBLIC) {
+			bt_hci_set_public_addr(bt_dev.hci, &bt_dev.id_addr[BT_ID_DEFAULT].a);
+		} else {
+			bt_hci_set_public_addr(bt_dev.hci, BT_ADDR_ANY);
+		}
 	}
 
-	err = bt_dev.drv->open();
+	/* Cleared before the open, as the Controller may send right after it. */
+	atomic_clear_bit(bt_dev.flags, BT_DEV_CTLR_RX);
+
+	err = bt_hci_open(bt_dev.hci, bt_recv);
 	if (err) {
-		BT_ERR("HCI driver open failed (%d)", err);
-		return err;
+		LOG_ERR("HCI driver open failed (%d)", err);
+		goto failed;
 	}
+
+	atomic_set_bit(bt_dev.flags, BT_DEV_OPEN);
 
 	bt_monitor_send(BT_MONITOR_OPEN_INDEX, NULL, 0);
 
@@ -4780,57 +6927,214 @@ int bt_enable(bt_ready_cb_t cb)
 
 	k_work_submit(&bt_dev.init);
 	return 0;
+
+failed:
+	atomic_clear_bit(bt_dev.flags, BT_DEV_ENABLING);
+	return err;
 }
 
-struct bt_ad {
-	const struct bt_data *data;
-	size_t len;
-};
-
-static int set_ad(u16_t hci_op, const struct bt_ad *ad, size_t ad_len)
+int bt_disable(void)
 {
-	struct bt_hci_cp_le_set_adv_data *set_data;
-	struct net_buf *buf;
-	int c, i;
+	bool was_ready;
+	int err;
 
-	buf = bt_hci_cmd_create(hci_op, sizeof(*set_data));
-	if (!buf) {
-		return -ENOBUFS;
+	if (atomic_test_and_set_bit(bt_dev.flags, BT_DEV_DISABLING)) {
+		return -EALREADY;
 	}
 
-	set_data = net_buf_add(buf, sizeof(*set_data));
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_ENABLING)) {
+		atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
+		return -EAGAIN;
+	}
 
-	(void)memset(set_data, 0, sizeof(*set_data));
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_OPEN)) {
+		atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
+		return -EALREADY;
+	}
 
-	for (c = 0; c < ad_len; c++) {
-		const struct bt_data *data = ad[c].data;
+	/* A driver without a close() op cannot be disabled. Find that out
+	 * before anything is torn down, none of which can be undone.
+	 */
+	if (!bt_hci_can_close(bt_dev.hci)) {
+		atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
+		return -ENOSYS;
+	}
 
-		for (i = 0; i < ad[c].len; i++) {
-			int len = data[i].data_len;
-			u8_t type = data[i].type;
+	/* Clear BT_DEV_READY before disabling HCI link. It is not set if
+	 * bt_enable() failed after opening the transport, in which case a
+	 * failed disable must not set it either.
+	 *
+	 * The TX processor holds the host lock for a whole pass, so with the
+	 * lock held here no pass is under way in another thread when the
+	 * flag changes: what a pass has picked up has been sent, and every
+	 * later one holds back what is queued for the connections.
+	 */
+	bt_dev_lock();
+	was_ready = atomic_test_and_clear_bit(bt_dev.flags, BT_DEV_READY);
+	bt_dev_unlock();
 
-			/* Check if ad fit in the remaining buffer */
-			if (set_data->len + len + 2 > 31) {
-				len = 31 - (set_data->len + 2);
-				if (type != BT_DATA_NAME_COMPLETE || !len) {
-					net_buf_unref(buf);
-					BT_ERR("Too big advertising data");
-					return -EINVAL;
-				}
-				type = BT_DATA_NAME_SHORTENED;
+#if defined(CONFIG_BT_BROADCASTER)
+	bt_adv_reset_adv_pool();
+#endif /* CONFIG_BT_BROADCASTER */
+
+#if defined(CONFIG_BT_PRIVACY)
+	k_work_cancel_delayable(&bt_dev.rpa_update);
+#endif /* CONFIG_BT_PRIVACY */
+
+#if defined(CONFIG_BT_PER_ADV_SYNC)
+	bt_periodic_sync_disable();
+#endif /* CONFIG_BT_PER_ADV_SYNC */
+
+	/* Stop low-priority RX processing before resetting and closing the
+	 * transport: new packets are no longer queued (see
+	 * rx_teardown_active()), already-queued ones are discarded here, and
+	 * an in-flight RX work item is waited for while the transport is
+	 * still able to serve any HCI commands it may issue. High-priority
+	 * (RECV_PRIO) events are unaffected, as the HCI Reset below relies on
+	 * them. The workqueue itself is kept running, since delayable host
+	 * work may remain scheduled across an enable/disable cycle.
+	 */
+	net_buf_slist_purge(&bt_dev.rx_queue);
+
+	if (bt_is_work_thread()) {
+		(void)k_work_cancel(&rx_work);
+	} else {
+		struct k_work_sync sync;
+
+		(void)k_work_cancel_sync(&rx_work, &sync);
+	}
+
+	/* Like the RX work item, the work items that complete pairings store
+	 * keys, which are reset below.
+	 */
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		bt_smp_cancel_sent_work_sync();
+	}
+
+#if defined(CONFIG_BT_CONN) && (CONFIG_BT_EXT_ADV_MAX_ADV_SET > 1)
+	/* The advertising set terminated events that these wait for are gone */
+	(void)memset(bt_dev.cached_conn_complete, 0, sizeof(bt_dev.cached_conn_complete));
+#endif
+
+	/* Reset the Controller, unless it has stopped responding to commands.
+	 * In that case the reset is left to the next bt_enable().
+	 */
+	if (!drv_quirk_no_reset() && !atomic_test_bit(bt_dev.flags, BT_DEV_CMD_FAILED)) {
+
+		err = bt_hci_cmd_send_sync(BT_HCI_OP_RESET, NULL, NULL);
+		if (err) {
+			LOG_ERR("Failed to reset BLE controller");
+			if (was_ready) {
+				atomic_set_bit(bt_dev.flags, BT_DEV_READY);
+				/* Resume sending the data that was held back */
+				bt_tx_irq_raise();
 			}
-
-			set_data->data[set_data->len++] = len + 1;
-			set_data->data[set_data->len++] = type;
-
-			memcpy(&set_data->data[set_data->len], data[i].data,
-			       len);
-			set_data->len += len;
+			atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
+			return err;
 		}
+
+		hci_reset_complete();
 	}
 
-	return bt_hci_cmd_send_sync(hci_op, buf, NULL);
+	/* Tear down the connections only after the controller has been reset:
+	 * until then it still owns the packets in flight and reports their
+	 * completion, which must find the TX bookkeeping intact. What is left
+	 * afterwards is completed by the host with an error. Neither the ISO
+	 * nor the connection cleanup sends HCI commands.
+	 */
+	if (IS_ENABLED(CONFIG_BT_ISO)) {
+		bt_iso_reset();
+	}
+
+#if defined(CONFIG_BT_CONN)
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		bt_pub_key_hci_disrupted();
+	}
+	bt_conn_cleanup_all();
+#endif /* CONFIG_BT_CONN */
+
+	/* Mark the transport closed before purging the command queue: a
+	 * command is refused after this point (see bt_hci_cmd_send()), so
+	 * nothing is left behind for the next enable.
+	 *
+	 * The TX processor holds the host lock from taking a command off the
+	 * queue until the driver's send() has returned. It also holds it while
+	 * it encodes an operation, which is then in no queue where the purge
+	 * could find it. With the lock held here, the TX processor is neither
+	 * sending a command nor encoding an operation when the transport is
+	 * closed, and the next time it runs it finds the transport closed.
+	 * Without the lock, a command could reach the driver while the
+	 * transport is being closed, or after the next bt_enable() has opened
+	 * it again.
+	 */
+	bt_dev_lock();
+	atomic_clear_bit(bt_dev.flags, BT_DEV_OPEN);
+	hci_cmd_queue_purge(-EHOSTDOWN);
+	bt_dev_unlock();
+
+	err = bt_hci_close(bt_dev.hci);
+	if (err) {
+		/* The transport is still open, but what has been torn down
+		 * cannot be brought back: the connections are gone, and the
+		 * controller has been reset unless the driver has the
+		 * no-reset quirk. So the stack is left not ready, where all
+		 * that can be done is to try the disable again.
+		 */
+		atomic_set_bit(bt_dev.flags, BT_DEV_OPEN);
+		atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
+		return err;
+	}
+
+	hci_cmd_sent_purge();
+
+#if defined(CONFIG_BT_CONN)
+	/* A controller that has not been reset can report a disconnection
+	 * until the transport is closed. A connection after the next
+	 * bt_enable() would take its record.
+	 */
+	disconnected_handles_reset();
+#endif /* CONFIG_BT_CONN */
+
+	/* Some functions rely on checking this bitfield */
+	ARRAY_FOR_EACH(bt_dev.supported_commands, i) {
+		atomic_clear(&bt_dev.supported_commands[i]);
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
+		bt_settings_flush();
+	}
+
+	/* Reset IDs and corresponding keys. */
+	bt_dev.id_count = 0;
+#if defined(CONFIG_BT_SETTINGS) && defined(CONFIG_BT_PRIVACY)
+	(void)memset(bt_dev.irk, 0, sizeof(bt_dev.irk));
+#endif
+#if defined(CONFIG_BT_SMP)
+	bt_dev.le.rl_entries = 0;
+	bt_keys_reset();
+#endif
+
+	/* If random address was set up - clear it */
+	bt_addr_copy(&bt_dev.random_addr, BT_ADDR_ANY);
+
+	bt_monitor_send(BT_MONITOR_CLOSE_INDEX, NULL, 0);
+
+	atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
+
+	return 0;
 }
+
+bool bt_is_ready(void)
+{
+	return atomic_test_bit(bt_dev.flags, BT_DEV_READY);
+}
+
+#define DEVICE_NAME_LEN (sizeof(CONFIG_BT_DEVICE_NAME) - 1)
+#if defined(CONFIG_BT_DEVICE_NAME_DYNAMIC)
+BUILD_ASSERT(DEVICE_NAME_LEN < CONFIG_BT_DEVICE_NAME_MAX);
+#else
+BUILD_ASSERT(DEVICE_NAME_LEN < 248);
+#endif
 
 int bt_set_name(const char *name)
 {
@@ -4838,7 +7142,7 @@ int bt_set_name(const char *name)
 	size_t len = strlen(name);
 	int err;
 
-	if (len >= sizeof(bt_dev.name)) {
+	if (len > CONFIG_BT_DEVICE_NAME_MAX) {
 		return -ENOMEM;
 	}
 
@@ -4846,27 +7150,22 @@ int bt_set_name(const char *name)
 		return 0;
 	}
 
-	strncpy(bt_dev.name, name, sizeof(bt_dev.name));
-
-	/* Update advertising name if in use */
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING_NAME)) {
-		struct bt_data data[] = { BT_DATA(BT_DATA_NAME_COMPLETE, name,
-						strlen(name)) };
-		struct bt_ad sd = { data, ARRAY_SIZE(data) };
-
-		set_ad(BT_HCI_OP_LE_SET_SCAN_RSP_DATA, &sd, 1);
-
-		/* Make sure the new name is set */
-		if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-			set_advertise_enable(false);
-			set_advertise_enable(true);
+	if (IS_ENABLED(CONFIG_BT_CLASSIC) && BT_FEAT_BREDR(bt_dev.features) &&
+	    atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
+		err = bt_br_write_local_name(name);
+		if (err != 0) {
+			LOG_ERR("Unable to set local name %d", err);
+			return err;
 		}
 	}
 
+	memcpy(bt_dev.name, name, len);
+	bt_dev.name[len] = '\0';
+
 	if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
-		err = settings_save_one("bt/name", bt_dev.name, len);
+		err = bt_settings_store_name(bt_dev.name, len);
 		if (err) {
-			BT_WARN("Unable to store name");
+			LOG_WRN("Unable to store name");
 		}
 	}
 
@@ -4885,258 +7184,62 @@ const char *bt_get_name(void)
 #endif
 }
 
-int bt_set_id_addr(const bt_addr_le_t *addr)
+uint16_t bt_get_appearance(void)
 {
-	bt_addr_le_t non_const_addr;
-
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
-		BT_ERR("Setting identity not allowed after bt_enable()");
-		return -EBUSY;
-	}
-
-	bt_addr_le_copy(&non_const_addr, addr);
-
-	return bt_id_create(&non_const_addr, NULL);
+#if defined(CONFIG_BT_DEVICE_APPEARANCE_DYNAMIC)
+	return bt_dev.appearance;
+#else
+	return CONFIG_BT_DEVICE_APPEARANCE;
+#endif
 }
 
-void bt_id_get(bt_addr_le_t *addrs, size_t *count)
+#if defined(CONFIG_BT_DEVICE_APPEARANCE_DYNAMIC)
+int bt_set_appearance(uint16_t appearance)
 {
-	size_t to_copy = MIN(*count, bt_dev.id_count);
-
-	memcpy(addrs, bt_dev.id_addr, to_copy * sizeof(bt_addr_le_t));
-	*count = to_copy;
-}
-
-static int id_find(const bt_addr_le_t *addr)
-{
-	u8_t id;
-
-	for (id = 0U; id < bt_dev.id_count; id++) {
-		if (!bt_addr_le_cmp(addr, &bt_dev.id_addr[id])) {
-			return id;
-		}
-	}
-
-	return -ENOENT;
-}
-
-static void id_create(u8_t id, bt_addr_le_t *addr, u8_t *irk)
-{
-	if (addr && bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
-		bt_addr_le_copy(&bt_dev.id_addr[id], addr);
-	} else {
-		bt_addr_le_t new_addr;
-
-		do {
-			bt_addr_le_create_static(&new_addr);
-			/* Make sure we didn't generate a duplicate */
-		} while (id_find(&new_addr) >= 0);
-
-		bt_addr_le_copy(&bt_dev.id_addr[id], &new_addr);
-
-		if (addr) {
-			bt_addr_le_copy(addr, &bt_dev.id_addr[id]);
-		}
-	}
-
-#if defined(CONFIG_BT_PRIVACY)
-	{
-		u8_t zero_irk[16] = { 0 };
-
-		if (irk && memcmp(irk, zero_irk, 16)) {
-			memcpy(&bt_dev.irk[id], irk, 16);
-		} else {
-			bt_rand(&bt_dev.irk[id], 16);
-			if (irk) {
-				memcpy(irk, &bt_dev.irk[id], 16);
+	if (bt_dev.appearance != appearance) {
+		if (IS_ENABLED(CONFIG_BT_SETTINGS)) {
+			int err = bt_settings_store_appearance(&appearance, sizeof(appearance));
+			if (err) {
+				LOG_ERR("Unable to save setting 'bt/appearance' (err %d).", err);
+				return err;
 			}
 		}
-	}
-#endif
-	/* Only store if stack was already initialized. Before initialization
-	 * we don't know the flash content, so it's potentially harmful to
-	 * try to write anything there.
-	 */
-	if (IS_ENABLED(CONFIG_BT_SETTINGS) &&
-	    atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
-		bt_settings_save_id();
-	}
-}
 
-int bt_id_create(bt_addr_le_t *addr, u8_t *irk)
-{
-	int new_id;
-
-	if (addr && bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
-		if (addr->type != BT_ADDR_LE_RANDOM ||
-		    !BT_ADDR_IS_STATIC(&addr->a)) {
-			BT_ERR("Only static random identity address supported");
-			return -EINVAL;
-		}
-
-		if (id_find(addr) >= 0) {
-			return -EALREADY;
-		}
-	}
-
-	if (!IS_ENABLED(CONFIG_BT_PRIVACY) && irk) {
-		return -EINVAL;
-	}
-
-	if (bt_dev.id_count == ARRAY_SIZE(bt_dev.id_addr)) {
-		return -ENOMEM;
-	}
-
-	new_id = bt_dev.id_count++;
-	if (new_id == BT_ID_DEFAULT &&
-	    !atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_USER_ID_ADDR);
-	}
-
-	id_create(new_id, addr, irk);
-
-	return new_id;
-}
-
-int bt_id_reset(u8_t id, bt_addr_le_t *addr, u8_t *irk)
-{
-	if (addr && bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
-		if (addr->type != BT_ADDR_LE_RANDOM ||
-		    !BT_ADDR_IS_STATIC(&addr->a)) {
-			BT_ERR("Only static random identity address supported");
-			return -EINVAL;
-		}
-
-		if (id_find(addr) >= 0) {
-			return -EALREADY;
-		}
-	}
-
-	if (!IS_ENABLED(CONFIG_BT_PRIVACY) && irk) {
-		return -EINVAL;
-	}
-
-	if (id == BT_ID_DEFAULT || id >= bt_dev.id_count) {
-		return -EINVAL;
-	}
-
-	if (id == bt_dev.adv_id && atomic_test_bit(bt_dev.flags,
-						   BT_DEV_ADVERTISING)) {
-		return -EBUSY;
-	}
-
-	if (bt_addr_le_cmp(&bt_dev.id_addr[id], BT_ADDR_LE_ANY)) {
-		int err;
-
-		err = bt_unpair(id, NULL);
-		if (err) {
-			return err;
-		}
-	}
-
-	id_create(id, addr, irk);
-
-	return id;
-}
-
-int bt_id_delete(u8_t id)
-{
-	int err;
-
-	if (id == BT_ID_DEFAULT || id >= bt_dev.id_count) {
-		return -EINVAL;
-	}
-
-	if (!bt_addr_le_cmp(&bt_dev.id_addr[id], BT_ADDR_LE_ANY)) {
-		return -EALREADY;
-	}
-
-	if (id == bt_dev.adv_id && atomic_test_bit(bt_dev.flags,
-						   BT_DEV_ADVERTISING)) {
-		return -EBUSY;
-	}
-
-	err = bt_unpair(id, NULL);
-	if (err) {
-		return err;
-	}
-
-#if defined(CONFIG_BT_PRIVACY)
-	(void)memset(bt_dev.irk[id], 0, 16);
-#endif
-	bt_addr_le_copy(&bt_dev.id_addr[id], BT_ADDR_LE_ANY);
-
-	if (id == bt_dev.id_count - 1) {
-		bt_dev.id_count--;
-	}
-
-	if (IS_ENABLED(CONFIG_BT_SETTINGS) &&
-	    atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
-		bt_settings_save_id();
+		bt_dev.appearance = appearance;
 	}
 
 	return 0;
 }
-
-#if defined(CONFIG_BT_HCI_VS_EXT)
-static uint8_t bt_read_static_addr(bt_addr_le_t *addr)
-{
-	struct bt_hci_rp_vs_read_static_addrs *rp;
-	struct net_buf *rsp;
-	int err, i;
-	u8_t cnt;
-	if (!(bt_dev.vs_commands[1] & BIT(0))) {
-		BT_WARN("Read Static Addresses command not available");
-		return 0;
-	}
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_READ_STATIC_ADDRS, NULL, &rsp);
-	if (err) {
-		BT_WARN("Failed to read static addresses");
-		return 0;
-	}
-	rp = (void *)rsp->data;
-	cnt = MIN(rp->num_addrs, CONFIG_BT_ID_MAX);
-
-	for (i = 0; i < cnt; i++) {
-		addr[i].type = BT_ADDR_LE_RANDOM;
-		bt_addr_copy(&addr[i].a, &rp->a[i].bdaddr);
-	}
-	net_buf_unref(rsp);
-	if (!cnt) {
-		BT_WARN("No static addresses stored in controller");
-	}
-	return cnt;
-}
-#elif defined(CONFIG_BT_CTLR)
-uint8_t bt_read_static_addr(bt_addr_le_t *addr);
-#endif /* CONFIG_BT_HCI_VS_EXT */
-
-int bt_setup_id_addr(void)
-{
-#if defined(CONFIG_BT_HCI_VS_EXT) || defined(CONFIG_BT_CTLR)
-	/* Only read the addresses if the user has not already configured one or
-	 * more identities (!bt_dev.id_count).
-	 */
-	if (!bt_dev.id_count) {
-		bt_addr_le_t addrs[CONFIG_BT_ID_MAX];
-
-		bt_dev.id_count = bt_read_static_addr(addrs);
-		if (bt_dev.id_count) {
-			int i;
-
-			for (i = 0; i < bt_dev.id_count; i++) {
-				id_create(i, &addrs[i], NULL);
-			}
-
-			return set_random_address(&bt_dev.id_addr[0].a);
-		}
-	}
 #endif
-	return bt_id_create(NULL, NULL);
+
+int bt_le_get_local_features(struct bt_le_local_features *remote_info)
+{
+	if (remote_info == NULL) {
+		return -EINVAL;
+	}
+
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
+		return -EAGAIN;
+	}
+
+	memcpy(remote_info->features, bt_dev.le.features, sizeof(remote_info->features));
+	remote_info->states = bt_dev.le.states;
+	remote_info->acl_mtu = COND_CODE_1(CONFIG_BT_CONN, (bt_dev.le.acl_mtu), (0));
+	remote_info->acl_pkts = COND_CODE_1(CONFIG_BT_CONN, (bt_dev.le.acl_pkts.limit), (0));
+	if (IS_ENABLED(CONFIG_BT_CLASSIC) && remote_info->acl_mtu == 0U) {
+		/* Without LE buffers the semaphore keeps the limit of a previous Controller */
+		remote_info->acl_pkts = 0U;
+	}
+	remote_info->iso_mtu = COND_CODE_1(CONFIG_BT_ISO, (bt_dev.le.iso_mtu), (0));
+	remote_info->iso_pkts = COND_CODE_1(CONFIG_BT_ISO, (bt_dev.le.iso_limit), (0));
+	remote_info->rl_size = COND_CODE_1(CONFIG_BT_SMP, (bt_dev.le.rl_size), (0));
+	remote_info->max_adv_data_len =
+		COND_CODE_1(CONFIG_BT_BROADCASTER, (bt_dev.le.max_adv_data_len), (0));
+
+	return 0;
 }
 
-bool bt_addr_le_is_bonded(u8_t id, const bt_addr_le_t *addr)
+bool bt_le_bond_exists(uint8_t id, const bt_addr_le_t *addr)
 {
 	if (IS_ENABLED(CONFIG_BT_SMP)) {
 		struct bt_keys *keys = bt_keys_find_addr(id, addr);
@@ -5148,340 +7251,71 @@ bool bt_addr_le_is_bonded(u8_t id, const bt_addr_le_t *addr)
 	}
 }
 
-static bool valid_adv_param(const struct bt_le_adv_param *param, bool dir_adv)
+#if defined(CONFIG_BT_FILTER_ACCEPT_LIST)
+int bt_le_filter_accept_list_add(const bt_addr_le_t *addr)
 {
-	if (param->id >= bt_dev.id_count ||
-	    !bt_addr_le_cmp(&bt_dev.id_addr[param->id], BT_ADDR_LE_ANY)) {
-		return false;
-	}
-
-	if (!(param->options & BT_LE_ADV_OPT_CONNECTABLE)) {
-		/*
-		 * BT Core 4.2 [Vol 2, Part E, 7.8.5]
-		 * The Advertising_Interval_Min and Advertising_Interval_Max
-		 * shall not be set to less than 0x00A0 (100 ms) if the
-		 * Advertising_Type is set to ADV_SCAN_IND or ADV_NONCONN_IND.
-		 */
-		if (bt_dev.hci_version < BT_HCI_VERSION_5_0 &&
-		    param->interval_min < 0x00a0) {
-			return false;
-		}
-	}
-
-	if ((param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) || !dir_adv) {
-		if (param->interval_min > param->interval_max ||
-		    param->interval_min < 0x0020 ||
-		    param->interval_max > 0x4000) {
-			return false;
-		}
-	}
-
-	return true;
-}
-
-static inline bool ad_has_name(const struct bt_data *ad, size_t ad_len)
-{
-	int i;
-
-	for (i = 0; i < ad_len; i++) {
-		if (ad[i].type == BT_DATA_NAME_COMPLETE ||
-		    ad[i].type == BT_DATA_NAME_SHORTENED) {
-			return true;
-		}
-	}
-
-	return false;
-}
-
-static int le_adv_update(const struct bt_data *ad, size_t ad_len,
-			 const struct bt_data *sd, size_t sd_len,
-			 bool connectable, bool use_name)
-{
-	struct bt_ad d[2] = {};
-	int err;
-
-	d[0].data = ad;
-	d[0].len = ad_len;
-
-	err = set_ad(BT_HCI_OP_LE_SET_ADV_DATA, d, 1);
-	if (err) {
-		return err;
-	}
-
-	d[0].data = sd;
-	d[0].len = sd_len;
-
-	if (use_name) {
-		const char *name;
-
-		if (sd) {
-			/* Cannot use name if name is already set */
-			if (ad_has_name(sd, sd_len)) {
-				return -EINVAL;
-			}
-		}
-
-		name = bt_get_name();
-
-		d[1].data = (&(struct bt_data)BT_DATA(
-					BT_DATA_NAME_COMPLETE,
-					name, strlen(name)));
-		d[1].len = 1;
-	}
-
-	/*
-	 * We need to set SCAN_RSP when enabling advertising type that
-	 * allows for Scan Requests.
-	 *
-	 * If any data was not provided but we enable connectable
-	 * undirected advertising sd needs to be cleared from values set
-	 * by previous calls.
-	 * Clearing sd is done by calling set_ad() with NULL data and
-	 * zero len.
-	 * So following condition check is unusual but correct.
-	 */
-	if (d[0].data || d[1].data || connectable) {
-		err = set_ad(BT_HCI_OP_LE_SET_SCAN_RSP_DATA, d, 2);
-		if (err) {
-			return err;
-		}
-	}
-
-	return 0;
-}
-
-int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len,
-			  const struct bt_data *sd, size_t sd_len)
-{
-	bool connectable, use_name;
-
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-		return -EAGAIN;
-	}
-
-	connectable = atomic_test_bit(bt_dev.flags,
-				      BT_DEV_ADVERTISING_CONNECTABLE);
-	use_name = atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING_NAME);
-
-	return le_adv_update(ad, ad_len, sd, sd_len, connectable, use_name);
-}
-
-int bt_le_adv_start_internal(const struct bt_le_adv_param *param,
-			     const struct bt_data *ad, size_t ad_len,
-			     const struct bt_data *sd, size_t sd_len,
-			     const bt_addr_le_t *peer)
-{
-	struct bt_hci_cp_le_set_adv_param set_param;
-	const bt_addr_le_t *id_addr;
+	struct bt_hci_cp_le_add_dev_to_fal *cp;
 	struct net_buf *buf;
-	bool dir_adv = (peer != NULL);
-	int err = 0;
+	int err;
 
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
 		return -EAGAIN;
 	}
 
-	if (!valid_adv_param(param, dir_adv)) {
-		return -EINVAL;
+	if (!bt_dev_le_supported()) {
+		return -ENOTSUP;
 	}
 
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-		return -EALREADY;
-	}
-
-	if (!dir_adv) {
-		err = le_adv_update(ad, ad_len, sd, sd_len,
-				    param->options & BT_LE_ADV_OPT_CONNECTABLE,
-				    param->options & BT_LE_ADV_OPT_USE_NAME);
-		if (err) {
-			return err;
-		}
-	}
-
-	(void)memset(&set_param, 0, sizeof(set_param));
-
-	set_param.min_interval = sys_cpu_to_le16(param->interval_min);
-	set_param.max_interval = sys_cpu_to_le16(param->interval_max);
-	set_param.channel_map  = 0x07;
-
-	/* Set which local identity address we're advertising with */
-	bt_dev.adv_id = param->id;
-	id_addr = &bt_dev.id_addr[param->id];
-
-	if (param->options & BT_LE_ADV_OPT_CONNECTABLE) {
-		if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
-		    !(param->options & BT_LE_ADV_OPT_USE_IDENTITY)) {
-			err = le_set_private_addr(param->id);
-			if (err) {
-				return err;
-			}
-
-			if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
-				set_param.own_addr_type =
-					BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
-			} else {
-				set_param.own_addr_type = BT_ADDR_LE_RANDOM;
-			}
-		} else {
-			/*
-			 * If Static Random address is used as Identity
-			 * address we need to restore it before advertising
-			 * is enabled. Otherwise NRPA used for active scan
-			 * could be used for advertising.
-			 */
-			if (id_addr->type == BT_ADDR_LE_RANDOM) {
-				set_random_address(&id_addr->a);
-			}
-
-			set_param.own_addr_type = id_addr->type;
-		}
-
-		if (dir_adv) {
-			if (param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) {
-				set_param.type = BT_LE_ADV_DIRECT_IND_LOW_DUTY;
-			} else {
-				set_param.type = BT_LE_ADV_DIRECT_IND;
-			}
-
-			bt_addr_le_copy(&set_param.direct_addr, peer);
-
-			if (IS_ENABLED(CONFIG_BT_SMP) &&
-			    !IS_ENABLED(CONFIG_BT_PRIVACY) &&
-			    BT_FEAT_LE_PRIVACY(bt_dev.le.features) &&
-			    (param->options & BT_LE_ADV_OPT_DIR_ADDR_RPA)) {
-				/* This will not use RPA for our own address
-				 * since we have set zeroed out the local IRK.
-				 */
-				set_param.own_addr_type |=
-					BT_HCI_OWN_ADDR_RPA_MASK;
-			}
-		} else {
-			set_param.type = BT_LE_ADV_IND;
-		}
-	} else {
-		if (param->options & BT_LE_ADV_OPT_USE_IDENTITY) {
-			if (id_addr->type == BT_ADDR_LE_RANDOM) {
-				err = set_random_address(&id_addr->a);
-			}
-
-			set_param.own_addr_type = id_addr->type;
-		} else {
-			err = le_set_private_addr(param->id);
-			set_param.own_addr_type = BT_ADDR_LE_RANDOM;
-		}
-
-		if (err) {
-			return err;
-		}
-
-		if (sd) {
-			set_param.type = BT_LE_ADV_SCAN_IND;
-		} else {
-			set_param.type = BT_LE_ADV_NONCONN_IND;
-		}
-	}
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_ADV_PARAM, sizeof(set_param));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
-	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+	cp = net_buf_add(buf, sizeof(*cp));
+	bt_addr_le_copy(&cp->addr, addr);
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_PARAM, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_ADD_DEV_TO_FAL, net_buf_take_plain(&buf), NULL);
 	if (err) {
+		LOG_ERR("Failed to add device to filter accept list");
+
 		return err;
-	}
-
-	err = set_advertise_enable(true);
-	if (err) {
-		return err;
-	}
-
-	if (!(param->options & BT_LE_ADV_OPT_ONE_TIME)) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_KEEP_ADVERTISING);
-	}
-
-	if (param->options & BT_LE_ADV_OPT_USE_NAME) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_ADVERTISING_NAME);
-	}
-
-	if (param->options & BT_LE_ADV_OPT_CONNECTABLE) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_ADVERTISING_CONNECTABLE);
 	}
 
 	return 0;
 }
 
-int bt_le_adv_start(const struct bt_le_adv_param *param,
-		    const struct bt_data *ad, size_t ad_len,
-		    const struct bt_data *sd, size_t sd_len)
+int bt_le_filter_accept_list_remove(const bt_addr_le_t *addr)
 {
-	if (param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) {
-		return -EINVAL;
-	}
-
-	return bt_le_adv_start_internal(param, ad, ad_len, sd, sd_len, NULL);
-}
-
-int bt_le_adv_stop(void)
-{
+	struct bt_hci_cp_le_rem_dev_from_fal *cp;
+	struct net_buf *buf;
 	int err;
 
-	/* Make sure advertising is not re-enabled later even if it's not
-	 * currently enabled (i.e. BT_DEV_ADVERTISING is not set).
-	 */
-	atomic_clear_bit(bt_dev.flags, BT_DEV_KEEP_ADVERTISING);
-
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
-		return 0;
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
+		return -EAGAIN;
 	}
 
-	err = set_advertise_enable(false);
+	if (!bt_dev_le_supported()) {
+		return -ENOTSUP;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	bt_addr_le_copy(&cp->addr, addr);
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_REM_DEV_FROM_FAL, net_buf_take_plain(&buf), NULL);
 	if (err) {
+		LOG_ERR("Failed to remove device from filter accept list");
 		return err;
-	}
-
-	if (!IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		/* If active scan is ongoing set NRPA */
-		if (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING) &&
-		    atomic_test_bit(bt_dev.flags, BT_DEV_ACTIVE_SCAN)) {
-			le_set_private_addr(bt_dev.adv_id);
-		}
 	}
 
 	return 0;
 }
 
-#if defined(CONFIG_BT_OBSERVER)
-static bool valid_le_scan_param(const struct bt_le_scan_param *param)
-{
-	if (param->type != BT_HCI_LE_SCAN_PASSIVE &&
-	    param->type != BT_HCI_LE_SCAN_ACTIVE) {
-		return false;
-	}
-
-	if (param->filter_dup != BT_HCI_LE_SCAN_FILTER_DUP_DISABLE &&
-	    param->filter_dup != BT_HCI_LE_SCAN_FILTER_DUP_ENABLE) {
-		return false;
-	}
-
-	if (param->interval < 0x0004 || param->interval > 0x4000) {
-		return false;
-	}
-
-	if (param->window < 0x0004 || param->window > 0x4000) {
-		return false;
-	}
-
-	if (param->window > param->interval) {
-		return false;
-	}
-
-	return true;
-}
-
-int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
+int bt_le_filter_accept_list_clear(void)
 {
 	int err;
 
@@ -5489,68 +7323,36 @@ int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
 		return -EAGAIN;
 	}
 
-	/* Check that the parameters have valid values */
-	if (!valid_le_scan_param(param)) {
-		return -EINVAL;
+	if (!bt_dev_le_supported()) {
+		return -ENOTSUP;
 	}
 
-	/* Return if active scan is already enabled */
-	if (atomic_test_and_set_bit(bt_dev.flags, BT_DEV_EXPLICIT_SCAN)) {
-		return -EALREADY;
-	}
-
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING)) {
-		err = set_le_scan_enable(BT_HCI_LE_SCAN_DISABLE);
-		if (err) {
-			atomic_clear_bit(bt_dev.flags, BT_DEV_EXPLICIT_SCAN);
-			return err;
-		}
-	}
-
-	atomic_set_bit_to(bt_dev.flags, BT_DEV_SCAN_FILTER_DUP,
-			  param->filter_dup);
-
-	err = start_le_scan(param->type, param->interval, param->window);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CLEAR_FAL, NULL, NULL);
 	if (err) {
-		atomic_clear_bit(bt_dev.flags, BT_DEV_EXPLICIT_SCAN);
+		LOG_ERR("Failed to clear filter accept list");
 		return err;
 	}
 
-	scan_dev_found_cb = cb;
-
 	return 0;
 }
+#endif /* defined(CONFIG_BT_FILTER_ACCEPT_LIST) */
 
-int bt_le_scan_stop(void)
-{
-	/* Return if active scanning is already disabled */
-	if (!atomic_test_and_clear_bit(bt_dev.flags, BT_DEV_EXPLICIT_SCAN)) {
-		return -EALREADY;
-	}
-
-	scan_dev_found_cb = NULL;
-
-	return bt_le_scan_update(false);
-}
-#endif /* CONFIG_BT_OBSERVER */
-
-int bt_le_set_chan_map(u8_t chan_map[5])
+int bt_le_set_chan_map(uint8_t chan_map[5])
 {
 	struct bt_hci_cp_le_set_host_chan_classif *cp;
 	struct net_buf *buf;
 
-	if (!IS_ENABLED(CONFIG_BT_CENTRAL)) {
+	if (!(IS_ENABLED(CONFIG_BT_CENTRAL) || IS_ENABLED(CONFIG_BT_BROADCASTER))) {
 		return -ENOTSUP;
 	}
 
-	if (!BT_CMD_TEST(bt_dev.supported_commands, 27, 3)) {
-		BT_WARN("Set Host Channel Classification command is "
+	if (!bt_dev_cmd_supported(BT_DEV_CMD_LE_SET_HOST_CHAN_CLASSIF)) {
+		LOG_WRN("Set Host Channel Classification command is "
 			"not supported");
 		return -ENOTSUP;
 	}
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_SET_HOST_CHAN_CLASSIF,
-				sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -5561,367 +7363,192 @@ int bt_le_set_chan_map(u8_t chan_map[5])
 	cp->ch_map[4] = chan_map[4] & BIT_MASK(5);
 
 	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_HOST_CHAN_CLASSIF,
-				    buf, NULL);
+				    net_buf_take_plain(&buf), NULL);
 }
 
-struct net_buf *bt_buf_get_rx(enum bt_buf_type type, s32_t timeout)
+#if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
+int bt_le_set_rpa_timeout(uint16_t new_rpa_timeout)
 {
-	struct net_buf *buf;
-
-	__ASSERT(type == BT_BUF_EVT || type == BT_BUF_ACL_IN,
-		 "Invalid buffer type requested");
-
-#if defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL)
-	if (type == BT_BUF_EVT) {
-		buf = net_buf_alloc(&hci_rx_pool, timeout);
-	} else {
-		buf = net_buf_alloc(&acl_in_pool, timeout);
-	}
-#else
-	buf = net_buf_alloc(&hci_rx_pool, timeout);
-#endif
-
-	if (buf) {
-		net_buf_reserve(buf, CONFIG_BT_HCI_RESERVE);
-		bt_buf_set_type(buf, type);
-	}
-
-	return buf;
-}
-
-struct net_buf *bt_buf_get_cmd_complete(s32_t timeout)
-{
-	struct net_buf *buf;
-	unsigned int key;
-
-	key = irq_lock();
-	buf = bt_dev.sent_cmd;
-	bt_dev.sent_cmd = NULL;
-	irq_unlock(key);
-
-	BT_DBG("sent_cmd %p", buf);
-
-	if (buf) {
-		bt_buf_set_type(buf, BT_BUF_EVT);
-		buf->len = 0U;
-		net_buf_reserve(buf, CONFIG_BT_HCI_RESERVE);
-
-		return buf;
-	}
-
-	return bt_buf_get_rx(BT_BUF_EVT, timeout);
-}
-
-#if defined(CONFIG_BT_BREDR)
-static int br_start_inquiry(const struct bt_br_discovery_param *param)
-{
-	const u8_t iac[3] = { 0x33, 0x8b, 0x9e };
-	struct bt_hci_op_inquiry *cp;
-	struct net_buf *buf;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_INQUIRY, sizeof(*cp));
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-
-	cp->length = param->length;
-	cp->num_rsp = 0xff; /* we limit discovery only by time */
-
-	memcpy(cp->lap, iac, 3);
-	if (param->limited) {
-		cp->lap[0] = 0x00;
-	}
-
-	return bt_hci_cmd_send_sync(BT_HCI_OP_INQUIRY, buf, NULL);
-}
-
-static bool valid_br_discov_param(const struct bt_br_discovery_param *param,
-				  size_t num_results)
-{
-	if (!num_results || num_results > 255) {
-		return false;
-	}
-
-	if (!param->length || param->length > 0x30) {
-		return false;
-	}
-
-	return true;
-}
-
-int bt_br_discovery_start(const struct bt_br_discovery_param *param,
-			  struct bt_br_discovery_result *results, size_t cnt,
-			  bt_br_discovery_cb_t cb)
-{
-	int err;
-
-	BT_DBG("");
-
-	if (!valid_br_discov_param(param, cnt)) {
+	if ((new_rpa_timeout == 0) || (new_rpa_timeout > 3600)) {
 		return -EINVAL;
 	}
 
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
-		return -EALREADY;
-	}
-
-	err = br_start_inquiry(param);
-	if (err) {
-		return err;
-	}
-
-	atomic_set_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	(void)memset(results, 0, sizeof(*results) * cnt);
-
-	discovery_cb = cb;
-	discovery_results = results;
-	discovery_results_size = cnt;
-	discovery_results_count = 0;
-
-	return 0;
-}
-
-int bt_br_discovery_stop(void)
-{
-	int err;
-	int i;
-
-	BT_DBG("");
-
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
-		return -EALREADY;
-	}
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_INQUIRY_CANCEL, NULL, NULL);
-	if (err) {
-		return err;
-	}
-
-	for (i = 0; i < discovery_results_count; i++) {
-		struct discovery_priv *priv;
-		struct bt_hci_cp_remote_name_cancel *cp;
-		struct net_buf *buf;
-
-		priv = (struct discovery_priv *)&discovery_results[i]._priv;
-
-		if (!priv->resolving) {
-			continue;
-		}
-
-		buf = bt_hci_cmd_create(BT_HCI_OP_REMOTE_NAME_CANCEL,
-					sizeof(*cp));
-		if (!buf) {
-			continue;
-		}
-
-		cp = net_buf_add(buf, sizeof(*cp));
-		bt_addr_copy(&cp->bdaddr, &discovery_results[i].addr);
-
-		bt_hci_cmd_send_sync(BT_HCI_OP_REMOTE_NAME_CANCEL, buf, NULL);
-	}
-
-	atomic_clear_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
-
-	return 0;
-}
-
-static int write_scan_enable(u8_t scan)
-{
-	struct net_buf *buf;
-	int err;
-
-	BT_DBG("type %u", scan);
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_SCAN_ENABLE, 1);
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
-	net_buf_add_u8(buf, scan);
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_SCAN_ENABLE, buf, NULL);
-	if (err) {
-		return err;
-	}
-
-	atomic_set_bit_to(bt_dev.flags, BT_DEV_ISCAN,
-			  (scan & BT_BREDR_SCAN_INQUIRY));
-	atomic_set_bit_to(bt_dev.flags, BT_DEV_PSCAN,
-			  (scan & BT_BREDR_SCAN_PAGE));
-
-	return 0;
-}
-
-int bt_br_set_connectable(bool enable)
-{
-	if (enable) {
-		if (atomic_test_bit(bt_dev.flags, BT_DEV_PSCAN)) {
-			return -EALREADY;
-		} else {
-			return write_scan_enable(BT_BREDR_SCAN_PAGE);
-		}
-	} else {
-		if (!atomic_test_bit(bt_dev.flags, BT_DEV_PSCAN)) {
-			return -EALREADY;
-		} else {
-			return write_scan_enable(BT_BREDR_SCAN_DISABLED);
-		}
-	}
-}
-
-int bt_br_set_discoverable(bool enable)
-{
-	if (enable) {
-		if (atomic_test_bit(bt_dev.flags, BT_DEV_ISCAN)) {
-			return -EALREADY;
-		}
-
-		if (!atomic_test_bit(bt_dev.flags, BT_DEV_PSCAN)) {
-			return -EPERM;
-		}
-
-		return write_scan_enable(BT_BREDR_SCAN_INQUIRY |
-					 BT_BREDR_SCAN_PAGE);
-	} else {
-		if (!atomic_test_bit(bt_dev.flags, BT_DEV_ISCAN)) {
-			return -EALREADY;
-		}
-
-		return write_scan_enable(BT_BREDR_SCAN_PAGE);
-	}
-}
-#endif /* CONFIG_BT_BREDR */
-
-u16_t bt_hci_get_cmd_opcode(struct net_buf *buf)
-{
-	return cmd(buf)->opcode;
-}
-
-#if defined(CONFIG_BT_ECC)
-int bt_pub_key_gen(struct bt_pub_key_cb *new_cb)
-{
-	struct bt_pub_key_cb *cb;
-	int err;
-
-	/*
-	 * We check for both "LE Read Local P-256 Public Key" and
-	 * "LE Generate DH Key" support here since both commands are needed for
-	 * ECC support. If "LE Generate DH Key" is not supported then there
-	 * is no point in reading local public key.
-	 */
-	if (!BT_CMD_TEST(bt_dev.supported_commands, 34, 1) ||
-	    !BT_CMD_TEST(bt_dev.supported_commands, 34, 2)) {
-		BT_WARN("ECC HCI commands not available");
-		return -ENOTSUP;
-	}
-
-	new_cb->_next = pub_key_cb;
-	pub_key_cb = new_cb;
-
-	if (atomic_test_and_set_bit(bt_dev.flags, BT_DEV_PUB_KEY_BUSY)) {
+	if (new_rpa_timeout == bt_dev.rpa_timeout) {
 		return 0;
 	}
 
-	atomic_clear_bit(bt_dev.flags, BT_DEV_HAS_PUB_KEY);
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_P256_PUBLIC_KEY, NULL, NULL);
-	if (err) {
-		BT_ERR("Sending LE P256 Public Key command failed");
-		atomic_clear_bit(bt_dev.flags, BT_DEV_PUB_KEY_BUSY);
-		pub_key_cb = NULL;
-		return err;
-	}
-
-	for (cb = pub_key_cb; cb; cb = cb->_next) {
-		if (cb != new_cb) {
-			cb->func(NULL);
-		}
-	}
+	bt_dev.rpa_timeout = new_rpa_timeout;
+	atomic_set_bit(bt_dev.flags, BT_DEV_RPA_TIMEOUT_CHANGED);
 
 	return 0;
 }
+#endif
 
-const u8_t *bt_pub_key_get(void)
+int bt_configure_data_path(uint8_t dir, uint8_t id, uint8_t vs_config_len,
+			   const uint8_t *vs_config)
 {
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_HAS_PUB_KEY)) {
-		return pub_key;
-	}
-
-	return NULL;
-}
-
-int bt_dh_key_gen(const u8_t remote_pk[64], bt_dh_key_cb_t cb)
-{
-	struct bt_hci_cp_le_generate_dhkey *cp;
+	struct bt_hci_rp_configure_data_path *rp;
+	struct bt_hci_cp_configure_data_path *cp;
+	struct net_buf *rsp;
 	struct net_buf *buf;
 	int err;
 
-	if (dh_key_cb || atomic_test_bit(bt_dev.flags, BT_DEV_PUB_KEY_BUSY)) {
-		return -EBUSY;
-	}
-
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_HAS_PUB_KEY)) {
-		return -EADDRNOTAVAIL;
-	}
-
-	dh_key_cb = cb;
-
-	buf = bt_hci_cmd_create(BT_HCI_OP_LE_GENERATE_DHKEY, sizeof(*cp));
+	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
-		dh_key_cb = NULL;
 		return -ENOBUFS;
 	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
-	memcpy(cp->key, remote_pk, sizeof(cp->key));
+	cp->data_path_dir = dir;
+	cp->data_path_id  = id;
+	cp->vs_config_len = vs_config_len;
+	if (vs_config_len) {
+		(void)memcpy(cp->vs_config, vs_config, vs_config_len);
+	}
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_GENERATE_DHKEY, buf, NULL);
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_CONFIGURE_DATA_PATH, net_buf_take_plain(&buf), &rsp);
 	if (err) {
-		dh_key_cb = NULL;
 		return err;
 	}
 
-	return 0;
+	rp = (void *)rsp->data;
+	if (rp->status) {
+		err = -EIO;
+	}
+	net_buf_unref(rsp);
+
+	return err;
 }
-#endif /* CONFIG_BT_ECC */
 
-#if defined(CONFIG_BT_BREDR)
-int bt_br_oob_get_local(struct bt_br_oob *oob)
+/* Return `true` if a command was processed/sent */
+static bool process_pending_cmd(k_timeout_t timeout)
 {
-	bt_addr_copy(&oob->addr, &bt_dev.id_addr[0].a);
-
-	return 0;
-}
-#endif /* CONFIG_BT_BREDR */
-
-int bt_le_oob_get_local(u8_t id, struct bt_le_oob *oob)
-{
-	if (id >= CONFIG_BT_ID_MAX) {
-		return -EINVAL;
+	if (!cmd_admission_open()) {
+		hci_cmd_queue_purge(-EHOSTDOWN);
+		return false;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		int err;
-
-		/* Invalidate RPA so a new one is generated */
-		atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
-
-		err = le_set_private_addr(id);
-		if (err) {
-			return err;
+	if (!sys_slist_is_empty(&bt_dev.cmd_tx_queue)) {
+		if (k_sem_take(&bt_dev.ncmd_sem, timeout) == 0) {
+			return hci_core_send_cmd();
 		}
-
-		bt_addr_le_copy(&oob->addr, &bt_dev.random_addr);
-	} else {
-		bt_addr_le_copy(&oob->addr, &bt_dev.id_addr[id]);
 	}
 
+	return false;
+}
+
+static void tx_processor(struct k_work *item)
+{
+	LOG_DBG("TX process start");
+
+	/* The whole TX processing pass (command and data processors) runs
+	 * under the host lock, which replaces the historical reliance on
+	 * cooperative scheduling (k_sched_lock). This serializes it against
+	 * bt_conn_data_ready()/l2cap raise/cancel_data_ready() and the other
+	 * host-lock sections.
+	 *
+	 * Ordering rule: no code may wait, while holding the host lock,
+	 * on anything produced by the HCI prio path (ncmd_sem, command
+	 * completion). All resource acquisitions on this path are K_NO_WAIT.
+	 * Note that the HCI driver's send() is called with the lock held;
+	 * drivers that deliver events synchronously from send() (e.g. the
+	 * native controller) re-enter bt_recv() on this thread, which is
+	 * fine since the lock is recursive.
+	 */
+	bt_dev_lock();
+
+	/* The operations get their buffers with the host lock held, which
+	 * their encoders rely on. This happens here and in
+	 * bt_hci_cmd_op_wait(), but not in a synchronous sender that drains
+	 * the command queue from the system workqueue, as that sender does
+	 * not hold the lock.
+	 */
+	cmd_ops_dispatch();
+
+	if (process_pending_cmd(K_NO_WAIT)) {
+		/* If we processed a command, let the scheduler run before
+		 * processing another command (or data).
+		 */
+		bt_tx_irq_raise();
+		goto exit;
+	}
+
+	/* Hand over control to conn to process pending data */
+	if (IS_ENABLED(CONFIG_BT_CONN_TX)) {
+		bt_conn_tx_processor();
+	}
+
+exit:
+	bt_dev_unlock();
+}
+
+/**
+ * This work item shall never be cancelled.
+ */
+static K_WORK_DEFINE(tx_work, tx_processor);
+
+#if defined(CONFIG_BT_TX_PROCESSOR_THREAD)
+static K_KERNEL_STACK_DEFINE(bt_tx_processor_stack, CONFIG_BT_TX_PROCESSOR_STACK_SIZE);
+
+/**
+ * This work queue shall never be stopped, drained or plugged.
+ */
+static struct k_work_q bt_tx_processor_workq;
+
+static int bt_tx_processor_init(void)
+{
+	struct k_work_queue_config cfg = {};
+
+	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
+		cfg.name = "bt_tx_processor";
+	}
+
+	k_work_queue_start(&bt_tx_processor_workq, bt_tx_processor_stack,
+			   K_KERNEL_STACK_SIZEOF(bt_tx_processor_stack),
+			   CONFIG_BT_TX_PROCESSOR_THREAD_PRIO, &cfg);
+
 	return 0;
+}
+
+/* Priority 999 is the last to run in POST_KERNEL. We don't actually
+ * care when it runs, so long as it's before APPLICATION, when
+ * `bt_enable()` can be called. Running it last will allow more urgent
+ * initializations competing for CPU time to complete first.
+ */
+SYS_INIT(bt_tx_processor_init, POST_KERNEL, 999);
+#endif /* CONFIG_BT_TX_PROCESSOR_THREAD */
+
+/**
+ * This function shall not be called before init level APPLICATION.
+ */
+void bt_tx_irq_raise(void)
+{
+	int __maybe_unused err;
+	LOG_DBG("kick TX");
+#if defined(CONFIG_BT_TX_PROCESSOR_THREAD)
+	err = k_work_submit_to_queue(&bt_tx_processor_workq, &tx_work);
+	__ASSERT(err >= 0, "%d", err);
+	/* Assertions:
+	 *
+	 * EBUSY shall not occur because `bt_tx_processor_workq` shall
+	 * never be draining or plugged, and `tx_work` shall never be
+	 * cancelled.
+	 *
+	 * EINVAL is not possible because taking address of variable
+	 * cannot result in the null pointer.
+	 *
+	 * ENODEV shall not occur because `bt_tx_processor_workq` shall
+	 * never be stopped, is started before init level APPLICATION,
+	 * and this function shall not be called before init level
+	 * APPLICATION.
+	 *
+	 * The above is an exhaustive list of the API errors.
+	 *
+	 * Defensive coding: If any error occurs and asserts are
+	 * disabled, the program will recover if bt_tx_irq_raise is
+	 * called again and is successful. No cleanup is needed.
+	 */
+#else
+	k_work_submit(&tx_work);
+#endif
 }

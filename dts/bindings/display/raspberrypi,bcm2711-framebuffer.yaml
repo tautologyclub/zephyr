@@ -1,0 +1,39 @@
+# Copyright (c) 2026 Muhammad Waleed Badar
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+    Raspberry Pi BCM2711 framebuffer display device.
+
+    Note:
+      For HDMI output configuration and related framebuffer settings, see:
+      https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html
+
+compatible: "raspberrypi,bcm2711-framebuffer"
+
+include: simple-framebuffer.yaml
+
+properties:
+  firmware:
+    required: true
+
+  pixel-format:
+    type: string
+    required: true
+    description: |
+      Initial Pixel format of this controller's output data.
+    enum:
+      - "bgra32"
+      - "rgba32"
+
+  red-blue-swap:
+    type: boolean
+    description: |
+      Flip RGB color channels order for compatibility with VideoCore firmware.
+
+examples:
+  - |
+    fb0: framebuffer {
+      /* ... */
+
+      pixel-format = "rgba32";
+    };

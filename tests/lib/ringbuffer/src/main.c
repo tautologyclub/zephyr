@@ -1,416 +1,384 @@
 /*
- * Copyright (c) 2016 Intel Corporation
+ * Copyright (c) 2026 Zephyr Project Contributors
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <ztest.h>
-#include <irq_offload.h>
-#include <ring_buffer.h>
+#include <zephyr/ztest.h>
+#include <zephyr/sys/ring_buffer.h>
 
-#include <logging/log.h>
-LOG_MODULE_REGISTER(test);
+#define BUF_SIZE 16
+#define DATA_SIZE 12
+#define HALF_DATA_SIZE (DATA_SIZE / 2)
 
-/**
- * @addtogroup t_ringbuffer
- * @{
- * @defgroup t_ringbuffer_api test_ringbuffer_api
- * @brief TestPurpose: verify zephyr ring buffer API functionality
- * - API coverage
- *   -# RING_BUF_ITEM_DECLARE_POW2
- *   -# RING_BUF_ITEM_DECLARE_SIZE
- *   -# ring_buf_init
- *   -# ring_buf_is_empty
- *   -# ring_buf_space_get
- *   -# ring_buf_item_put
- *   -# ring_buf_item_get
- * @}
- */
-
-RING_BUF_ITEM_DECLARE_POW2(ring_buf1, 8);
-
-#define TYPE    1
-#define VALUE   2
-#define INITIAL_SIZE    2
-
-
-#define RINGBUFFER_SIZE 5
-#define DATA_MAX_SIZE 3
-#define POW 2
-
-
-void test_ring_buffer_main(void)
+ZTEST(ringbuffer_api, test_ringbuffer_copy_api)
 {
-	int ret, put_count, i;
-	u32_t getdata[6];
-	u8_t getsize, getval;
-	u16_t gettype;
-	int dsize = INITIAL_SIZE;
-	char rb_data[] = "ABCDEFGHIJKLMNOPQRSTUVWX";
-	put_count = 0;
+	uint8_t ring_storage[BUF_SIZE];
+	uint8_t input_data[DATA_SIZE];
+	uint8_t output_data[BUF_SIZE] = {0};
+	struct ring_buf rb;
 
-	while (1) {
-		ret = ring_buf_item_put(&ring_buf1, TYPE, VALUE,
-				       (u32_t *)rb_data, dsize);
-		if (ret == -EMSGSIZE) {
-			LOG_DBG("ring buffer is full");
-			break;
-		}
-		LOG_DBG("inserted %d chunks, %d remaining", dsize,
-			    ring_buf_space_get(&ring_buf1));
-		dsize = (dsize + 1) % SIZE32_OF(rb_data);
-		put_count++;
+	for (uint8_t i = 0; i < DATA_SIZE; i++) {
+		input_data[i] = i;
 	}
 
-	getsize = INITIAL_SIZE - 1;
-	ret = ring_buf_item_get(&ring_buf1, &gettype, &getval,
-				getdata, &getsize);
-	if (ret != -EMSGSIZE) {
-		LOG_DBG("Allowed retreival with insufficient "
-			"destination buffer space");
-		zassert_true((getsize == INITIAL_SIZE),
-			     "Correct size wasn't reported back to the caller");
+	ring_buf_init(&rb, sizeof(ring_storage), ring_storage);
+
+	zassert_equal(ring_buf_get(&rb, output_data, sizeof(output_data)), 0,
+		      "Reading from an empty buffer should return 0 bytes");
+
+	zassert_equal(ring_buf_put(&rb, input_data, DATA_SIZE), DATA_SIZE,
+		      "Failed to write full input payload");
+
+	zassert_equal(ring_buf_get(&rb, output_data, HALF_DATA_SIZE), HALF_DATA_SIZE,
+		      "Failed to read first chunk");
+	zassert_mem_equal(output_data, input_data, HALF_DATA_SIZE,
+			  "First data chunk corrupted");
+
+	zassert_equal(ring_buf_get(&rb, output_data, HALF_DATA_SIZE), HALF_DATA_SIZE,
+		      "Failed to read remaining chunk");
+	zassert_mem_equal(output_data, &input_data[HALF_DATA_SIZE], HALF_DATA_SIZE,
+			  "Remaining data chunk corrupted");
+
+	zassert_equal(ring_buf_get(&rb, output_data, 1), 0,
+		      "Buffer should be empty after reading all contents");
+
+	zassert_equal(ring_buf_put(&rb, input_data, 8), 8, "Failed to write data");
+	zassert_equal(ring_buf_get(&rb, output_data, 8), 8, "Failed to flush data");
+
+	zassert_equal(ring_buf_put(&rb, input_data, DATA_SIZE), DATA_SIZE,
+		      "Failed to write data during wrap-around state");
+	zassert_equal(ring_buf_get(&rb, output_data, DATA_SIZE), DATA_SIZE,
+		      "Failed to read data during wrap-around state");
+	zassert_mem_equal(output_data, input_data, DATA_SIZE,
+			  "Data corrupted during wrap-around copy handling");
+
+	ring_buf_reset(&rb);
+	zassert_equal(ring_buf_get(&rb, output_data, 1), 0,
+		      "Buffer should return 0 bytes immediately after reset");
+
+	zassert_equal(ring_buf_put(&rb, output_data, BUF_SIZE), BUF_SIZE,
+		      "Buffer capacity was not fully recovered after reset");
+}
+
+ZTEST(ringbuffer_api, test_ringbuffer_zero_copy)
+{
+	uint8_t *ref, *ref2;
+	size_t read_sz;
+	size_t write_sz;
+	uint8_t buf[16];
+	uint8_t input[12];
+	struct ring_buf rb;
+
+	for (uint8_t i = 0; i < sizeof(input); i++) {
+		input[i] = i;
 	}
 
-	for (i = 0; i < put_count; i++) {
-		getsize = SIZE32_OF(getdata);
-		ret = ring_buf_item_get(&ring_buf1, &gettype, &getval, getdata,
-				       &getsize);
-		zassert_true((ret == 0), "Couldn't retrieve a stored value");
-		LOG_DBG("got %u chunks of type %u and val %u, %u remaining",
-			    getsize, gettype, getval,
-			    ring_buf_space_get(&ring_buf1));
+	ring_buf_init(&rb, sizeof(buf), buf);
 
-		zassert_true((memcmp((char *)getdata, rb_data, getsize * sizeof(u32_t)) == 0),
-			     "data corrupted");
-		zassert_true((gettype == TYPE), "type information corrupted");
-		zassert_true((getval == VALUE), "value information corrupted");
+	ring_buf_put(&rb, input, sizeof(input));
+
+	ref = NULL;
+	read_sz = ring_buf_get_ptr(&rb, &ref, 0);
+	zassert_equal(read_sz, sizeof(input), "Unexpected read size");
+	zassert_true(memcmp(ref, input, read_sz) == 0, "Data corrupted after get_ptr");
+	zassert_equal(ring_buf_size_get(&rb), read_sz, "Size calculation incorrect after get_ptr");
+	zassert_equal(ring_buf_capacity_get(&rb), sizeof(buf), "Capacity changed after get_ptr");
+	zassert_equal(ring_buf_space_get(&rb), sizeof(buf) - read_sz,
+			"Space calculation incorrect after get_ptr");
+
+	zassert_equal(ring_buf_get_ptr(&rb, &ref2, 0), read_sz,
+			"Subsequent get_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent get_ptr calls returned different pointers");
+
+	ring_buf_consume(&rb, read_sz);
+	zassert_equal(ring_buf_size_get(&rb), 0, "Size not zero after consuming all data");
+	zassert_equal(ring_buf_capacity_get(&rb), sizeof(buf), "Capacity changed after consume");
+	zassert_equal(ring_buf_space_get(&rb), sizeof(buf),
+			"Space not fully restored after consuming all data");
+	zassert_equal(ring_buf_get_ptr(&rb, &ref, 0), 0,
+			"Data still available after consuming all data");
+
+	write_sz = ring_buf_put_ptr(&rb, &ref, 0);
+	zassert_equal(write_sz, sizeof(buf) - sizeof(input),
+			"Unexpected write size");
+	zassert_equal(ring_buf_size_get(&rb), 0, "Change in data without commit");
+	zassert_equal(ring_buf_capacity_get(&rb), sizeof(buf), "Capacity changed after put_ptr");
+	zassert_equal(ring_buf_space_get(&rb), sizeof(buf), "Space changed after put_ptr");
+
+	zassert_equal(ring_buf_put_ptr(&rb, &ref2, 0), write_sz,
+			"Subsequent put_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent put_ptr calls returned different pointers");
+
+	memcpy(ref, &input[0], write_sz);
+	ring_buf_commit(&rb, write_sz);
+	zassert_equal(ring_buf_size_get(&rb), write_sz,
+			"Size not updated after commit");
+
+	zassert_equal(ring_buf_get_ptr(&rb, &ref, 0), write_sz, "Data size incorrect after commit");
+	zassert_true(memcmp(ref, &input[0], write_sz) == 0, "Data corrupted after commit");
+	ring_buf_consume(&rb, write_sz);
+
+	write_sz = ring_buf_put_ptr(&rb, &ref, 0);
+	zassert_equal(ref, buf, "Data pointer incorrect after buffer empty");
+	zassert_equal(write_sz, sizeof(buf),
+			"Unexpected write size after buffer empty");
+	memcpy(ref, input, sizeof(buf) / 2);
+	ring_buf_commit(&rb, sizeof(buf) / 2);
+
+	zassert_equal(ring_buf_size_get(&rb), sizeof(buf) / 2,
+			"Size not updated after partial commit");
+	zassert_equal(ring_buf_space_get(&rb), sizeof(buf) / 2,
+			"Space not updated after partial commit");
+	zassert_equal(ring_buf_get_ptr(&rb, &ref, 0), sizeof(buf) / 2,
+			"Data size incorrect after partial commit");
+	zassert_equal(ref, buf, "Data pointer incorrect after partial commit");
+}
+
+
+ZTEST(ringbuffer_api, test_ringbuffer_put_ptr)
+{
+	uint8_t *ref, *ref2;
+	size_t write_sz, write_sz2;
+	uint8_t buf[16];
+	uint8_t tmp[16];
+	uint8_t input[13];
+	struct ring_buf rb;
+
+	for (uint8_t i = 0; i < sizeof(input); i++) {
+		input[i] = i;
 	}
 
-	getsize = SIZE32_OF(getdata);
-	ret = ring_buf_item_get(&ring_buf1, &gettype, &getval, getdata,
-			       &getsize);
-	zassert_true((ret == -EAGAIN), "Got data out of an empty buffer");
+	ring_buf_init(&rb, sizeof(buf), buf);
+
+	write_sz = ring_buf_put_ptr(&rb, &ref, 0);
+	zassert_equal(write_sz, sizeof(buf), "Unexpected write size");
+	write_sz2 = ring_buf_put_ptr(&rb, &ref2, 0);
+	zassert_equal(write_sz2, write_sz, "Subsequent put_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent put_ptr calls returned different pointers");
+
+	memcpy(ref, input, sizeof(input));
+	ring_buf_commit(&rb, sizeof(input));
+
+	/* clearing start of buffer to test wrap-around */
+	zassert_equal(sizeof(input) - 3, ring_buf_get(&rb, tmp, sizeof(input) - 3),
+			"Unexpected read size");
+	zassert_true(memcmp(tmp, input, sizeof(input) - 3) == 0, "Data corrupted after get");
+
+	write_sz = ring_buf_put_ptr(&rb, &ref, 0);
+	zassert_equal(write_sz, sizeof(buf) - sizeof(input),
+			"Unexpected write size, should be able to write up to buffer end");
+	zassert_equal(ref, &buf[sizeof(buf) - write_sz],
+			"Data pointer incorrect after wrap-around put_ptr");
+
+	write_sz2 = ring_buf_put_ptr(&rb, &ref2, 0);
+	zassert_equal(write_sz2, write_sz, "Subsequent put_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent put_ptr calls returned different pointers");
+
+	memcpy(ref, &input[0], write_sz);
+	ring_buf_commit(&rb, write_sz);
+
+	write_sz = ring_buf_put_ptr(&rb, &ref, 0);
+	zassert_equal(write_sz, sizeof(input) - 3,
+			"Unexpected write size, should be able to write until data start");
+	zassert_equal(ref, buf, "Data pointer incorrect after full buffer wrap-around put_ptr");
+	write_sz2 = ring_buf_put_ptr(&rb, &ref2, 0);
+	zassert_equal(write_sz2, write_sz, "Subsequent put_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent put_ptr calls returned different pointers");
+	memcpy(ref, &input[0], write_sz);
+	ring_buf_commit(&rb, write_sz);
+	zassert_equal(ring_buf_size_get(&rb), sizeof(buf), "buffer should be full now");
+	zassert_equal(ring_buf_space_get(&rb), 0, "no space should be left in buffer");
 }
 
-/**TESTPOINT: init via RING_BUF_ITEM_DECLARE_POW2*/
-RING_BUF_ITEM_DECLARE_POW2(ringbuf_pow2, POW);
 
-/**TESTPOINT: init via RING_BUF_ITEM_DECLARE_SIZE*/
-RING_BUF_ITEM_DECLARE_SIZE(ringbuf_size, RINGBUFFER_SIZE);
-
-RING_BUF_DECLARE(ringbuf_raw, RINGBUFFER_SIZE);
-
-static struct ring_buf ringbuf, *pbuf;
-
-static u32_t buffer[RINGBUFFER_SIZE];
-
-static struct {
-	u8_t length;
-	u8_t value;
-	u16_t type;
-	u32_t buffer[DATA_MAX_SIZE];
-} data[] = {
-	{ 0, 32, 1, {} },
-	{ 1, 76, 54, { 0x89ab } },
-	{ 3, 0xff, 0xffff, { 0x0f0f, 0xf0f0, 0xff00 } }
-};
-
-/*entry of contexts*/
-static void tringbuf_put(void *p)
+ZTEST(ringbuffer_api, test_ringbuffer_get_ptr)
 {
-	int index = (int)p;
-	/**TESTPOINT: ring buffer put*/
-	int ret = ring_buf_item_put(pbuf, data[index].type, data[index].value,
-				   data[index].buffer, data[index].length);
+	uint8_t *ref, *ref2;
+	size_t read_sz;
+	uint8_t buf[16];
+	uint8_t input[13];
+	struct ring_buf rb;
 
-	zassert_equal(ret, 0, NULL);
-}
-
-static void tringbuf_get(void *p)
-{
-	u16_t type;
-	u8_t value, size32 = DATA_MAX_SIZE;
-	u32_t rx_data[DATA_MAX_SIZE];
-	int ret, index = (int)p;
-
-	/**TESTPOINT: ring buffer get*/
-	ret = ring_buf_item_get(pbuf, &type, &value, rx_data, &size32);
-	zassert_equal(ret, 0, NULL);
-	zassert_equal(type, data[index].type, NULL);
-	zassert_equal(value, data[index].value, NULL);
-	zassert_equal(size32, data[index].length, NULL);
-	zassert_equal(memcmp(rx_data, data[index].buffer, size32), 0, NULL);
-}
-
-/*test cases*/
-void test_ringbuffer_init(void)
-{
-	/**TESTPOINT: init via ring_buf_init*/
-	ring_buf_init(&ringbuf, RINGBUFFER_SIZE, buffer);
-	zassert_true(ring_buf_is_empty(&ringbuf), NULL);
-	zassert_equal(ring_buf_space_get(&ringbuf), RINGBUFFER_SIZE - 1, NULL);
-}
-
-void test_ringbuffer_declare_pow2(void)
-{
-	zassert_true(ring_buf_is_empty(&ringbuf_pow2), NULL);
-	zassert_equal(ring_buf_space_get(&ringbuf_pow2), (1 << POW) - 1, NULL);
-}
-
-void test_ringbuffer_declare_size(void)
-{
-	zassert_true(ring_buf_is_empty(&ringbuf_size), NULL);
-	zassert_equal(ring_buf_space_get(&ringbuf_size), RINGBUFFER_SIZE - 1,
-		      NULL);
-}
-
-void test_ringbuffer_put_get_thread(void)
-{
-	pbuf = &ringbuf;
-	tringbuf_put((void *)0);
-	tringbuf_put((void *)1);
-	tringbuf_get((void *)0);
-	tringbuf_get((void *)1);
-	tringbuf_put((void *)2);
-	zassert_false(ring_buf_is_empty(pbuf), NULL);
-	tringbuf_get((void *)2);
-	zassert_true(ring_buf_is_empty(pbuf), NULL);
-}
-
-void test_ringbuffer_put_get_isr(void)
-{
-	pbuf = &ringbuf;
-	irq_offload(tringbuf_put, (void *)0);
-	irq_offload(tringbuf_put, (void *)1);
-	irq_offload(tringbuf_get, (void *)0);
-	irq_offload(tringbuf_get, (void *)1);
-	irq_offload(tringbuf_put, (void *)2);
-	zassert_false(ring_buf_is_empty(pbuf), NULL);
-	irq_offload(tringbuf_get, (void *)2);
-	zassert_true(ring_buf_is_empty(pbuf), NULL);
-}
-
-void test_ringbuffer_put_get_thread_isr(void)
-{
-	pbuf = &ringbuf;
-	tringbuf_put((void *)0);
-	irq_offload(tringbuf_put, (void *)1);
-	tringbuf_get((void *)0);
-	irq_offload(tringbuf_get, (void *)1);
-	tringbuf_put((void *)2);
-	irq_offload(tringbuf_get, (void *)2);
-}
-
-void test_ringbuffer_pow2_put_get_thread_isr(void)
-{
-	pbuf = &ringbuf_pow2;
-	tringbuf_put((void *)0);
-	irq_offload(tringbuf_put, (void *)1);
-	tringbuf_get((void *)0);
-	irq_offload(tringbuf_get, (void *)1);
-	tringbuf_put((void *)1);
-	irq_offload(tringbuf_get, (void *)1);
-}
-
-void test_ringbuffer_size_put_get_thread_isr(void)
-{
-	pbuf = &ringbuf_size;
-	tringbuf_put((void *)0);
-	irq_offload(tringbuf_put, (void *)1);
-	tringbuf_get((void *)0);
-	irq_offload(tringbuf_get, (void *)1);
-	tringbuf_put((void *)2);
-	irq_offload(tringbuf_get, (void *)2);
-}
-
-void test_ringbuffer_raw(void)
-{
-	int i;
-	u8_t inbuf[RINGBUFFER_SIZE];
-	u8_t outbuf[RINGBUFFER_SIZE];
-	size_t in_size;
-	size_t out_size;
-
-	/* Initialize test buffer. */
-	for (i = 0; i < RINGBUFFER_SIZE; i++) {
-		inbuf[i] = i;
+	for (uint8_t i = 0; i < sizeof(input); i++) {
+		input[i] = i;
 	}
 
-	for (i = 0; i < 10; i++) {
-		memset(outbuf, 0, sizeof(outbuf));
-		in_size = ring_buf_put(&ringbuf_raw, inbuf,
-					       RINGBUFFER_SIZE - 2);
-		out_size = ring_buf_get(&ringbuf_raw, outbuf,
-						RINGBUFFER_SIZE - 2);
+	ring_buf_init(&rb, sizeof(buf), buf);
 
-		zassert_true(in_size == RINGBUFFER_SIZE - 2, NULL);
-		zassert_true(in_size == out_size, NULL);
-		zassert_true(memcmp(inbuf, outbuf, RINGBUFFER_SIZE - 2) == 0,
-			     NULL);
+	zassert_equal(0, ring_buf_get_ptr(&rb, &ref, 0), "get_ptr on empty buffer should return 0");
+	zassert_equal(sizeof(input), ring_buf_put(&rb, input, sizeof(input)),
+			"Unexpected write size");
+
+	read_sz = ring_buf_get_ptr(&rb, &ref, 0);
+	zassert_equal(read_sz, sizeof(input), "Unexpected read size");
+	zassert_true(memcmp(ref, input, read_sz) == 0, "Data corrupted after get_ptr");
+	zassert_equal(ring_buf_size_get(&rb), read_sz, "Size calculation incorrect after get_ptr");
+	zassert_equal(ring_buf_get_ptr(&rb, &ref2, 0), read_sz,
+			"Subsequent get_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent get_ptr calls returned different pointers");
+	ring_buf_consume(&rb, read_sz);
+	zassert_equal(0, ring_buf_get_ptr(&rb, &ref, 0),
+			"get_ptr on empty buffer should return 0 after consume");
+
+	zassert_equal(sizeof(input), ring_buf_put(&rb, input, sizeof(input)),
+			"Unexpected write size");
+
+	read_sz = ring_buf_get_ptr(&rb, &ref, 0);
+	zassert_equal(sizeof(buf) - sizeof(input), read_sz,
+			"get_ptr should return data up to buffer end on wrap-around");
+	zassert_equal(ring_buf_get_ptr(&rb, &ref2, 0), read_sz,
+			"Subsequent get_ptr calls returned different sizes");
+	zassert_equal(ref, ref2, "Subsequent get_ptr calls returned different pointers");
+	zassert_true(memcmp(ref, input, read_sz) == 0,
+			"Data corrupted after get_ptr on wrap-around");
+	ring_buf_consume(&rb, read_sz);
+
+	read_sz = ring_buf_get_ptr(&rb, &ref, 0);
+	zassert_equal(ref, buf, "Data pointer incorrect after wrap-around get_ptr");
+	zassert_equal(read_sz, sizeof(input) - (sizeof(buf) - sizeof(input)),
+			"get_ptr should return remaining data after wrap-around");
+	zassert_true(memcmp(ref, &input[sizeof(buf) - sizeof(input)], read_sz) == 0,
+			"Data corrupted after get_ptr on wrap-around");
+	ring_buf_consume(&rb, read_sz);
+	zassert_equal(0, ring_buf_get_ptr(&rb, &ref, 0),
+			"get_ptr on empty buffer should return 0 after consuming all data");
+
+	ring_buf_reset(&rb);
+	zassert_equal(0, ring_buf_get_ptr(&rb, &ref, 0),
+			"get_ptr on empty buffer should return 0 after reset");
+	ring_buf_put(&rb, input, sizeof(input));
+	zassert_equal(sizeof(input), ring_buf_get(&rb, input, sizeof(input)),
+		"Unexpected read size");
+}
+
+ZTEST(ringbuffer_api, test_ringbuffer_put_ptr_offset)
+{
+	uint8_t *ref;
+	uint32_t avail;
+	uint8_t buf[16];
+	struct ring_buf rb;
+
+	ring_buf_init(&rb, sizeof(buf), buf);
+
+	avail = ring_buf_put_ptr(&rb, &ref, 0);
+	zassert_equal(avail, sizeof(buf), "offset 0 should expose full buffer");
+	zassert_equal(ref, buf, "offset 0 should point at buffer start");
+
+	avail = ring_buf_put_ptr(&rb, &ref, 4);
+	zassert_equal(ref, &buf[4], "offset should advance the pointer");
+	zassert_equal(avail, sizeof(buf) - 4, "offset should shrink available space");
+	zassert_equal(ring_buf_size_get(&rb), 0, "offset must not mutate the buffer");
+	zassert_equal(ring_buf_space_get(&rb), sizeof(buf), "offset must not consume space");
+
+	avail = ring_buf_put_ptr(&rb, &ref, sizeof(buf));
+	zassert_equal(ref, buf, "offset at capacity should wrap to start");
+	zassert_equal(avail, 0, "no free space remains past a full reservation");
+}
+
+ZTEST(ringbuffer_api, test_ringbuffer_get_ptr_offset)
+{
+	uint8_t *ref;
+	uint32_t avail;
+	uint8_t buf[16];
+	uint8_t input[16];
+	struct ring_buf rb;
+
+	for (uint8_t i = 0; i < sizeof(input); i++) {
+		input[i] = i;
 	}
 
-	in_size = ring_buf_put(&ringbuf_raw, inbuf,
-				       RINGBUFFER_SIZE);
-	zassert_equal(in_size, RINGBUFFER_SIZE - 1, NULL);
+	ring_buf_init(&rb, sizeof(buf), buf);
+	ring_buf_put(&rb, input, sizeof(input));
+	zassert_equal(8, ring_buf_get(&rb, input, 8), "Unexpected read size");
+	zassert_equal(8, ring_buf_put(&rb, input, 8), "Unexpected write size");
 
-	in_size = ring_buf_put(&ringbuf_raw, inbuf,
-				       1);
-	zassert_equal(in_size, 0, NULL);
+	avail = ring_buf_get_ptr(&rb, &ref, 0);
+	zassert_equal(avail, sizeof(buf) - 8, "offset 0 should reach buffer end");
+	zassert_equal(ref, &buf[8], "offset 0 should point at read index");
 
-	out_size = ring_buf_get(&ringbuf_raw, outbuf,
-					RINGBUFFER_SIZE);
+	avail = ring_buf_get_ptr(&rb, &ref, 4);
+	zassert_equal(ref, &buf[12], "offset should advance the read pointer");
+	zassert_equal(avail, sizeof(buf) - 12, "offset should shrink available data");
 
-	zassert_true(out_size == RINGBUFFER_SIZE - 1, NULL);
+	avail = ring_buf_get_ptr(&rb, &ref, sizeof(buf) - 8);
+	zassert_equal(ref, buf, "offset across wrap should point at start");
+	zassert_equal(avail, 8, "remaining data after wrap");
 
-	out_size = ring_buf_get(&ringbuf_raw, outbuf,
-					RINGBUFFER_SIZE + 1);
-	zassert_true(out_size == 0, NULL);
-
-
+	zassert_equal(ring_buf_size_get(&rb), sizeof(buf), "offset must not consume data");
 }
 
-void test_ringbuffer_alloc_put(void)
+static void check_peek(struct ring_buf *rb, const uint8_t *expected, uint32_t len)
 {
-	u8_t outputbuf[RINGBUFFER_SIZE];
-	u8_t inputbuf[] = {1, 2, 3, 4};
-	u32_t read_size;
-	u32_t allocated;
-	u32_t sum_allocated;
-	u8_t *data;
-	int err;
+	uint8_t output[BUF_SIZE + 1];
 
-	ring_buf_init(&ringbuf_raw, RINGBUFFER_SIZE, ringbuf_raw.buf.buf8);
+	zassert_true(len < sizeof(output), "Test setup error: output buffer too small");
 
-	allocated = ring_buf_put_claim(&ringbuf_raw, &data, 1);
-	sum_allocated = allocated;
-	zassert_true(allocated == 1U, NULL);
+	memset(output, 0xff, sizeof(output));
+	zassert_equal(ring_buf_peek(rb, output, HALF_DATA_SIZE), HALF_DATA_SIZE,
+		      "Partial peek should return the requested size");
+	zassert_mem_equal(output, expected, HALF_DATA_SIZE, "Partial peek returned corrupted data");
 
+	memset(output, 0xff, sizeof(output));
+	zassert_equal(ring_buf_peek(rb, output, sizeof(output)), len,
+		      "Peek larger than available should return only available bytes");
+	zassert_mem_equal(output, expected, len, "Peek returned corrupted data");
+	zassert_equal(output[len], 0xff, "Peek wrote past the available bytes");
 
-	allocated = ring_buf_put_claim(&ringbuf_raw, &data,
-					   RINGBUFFER_SIZE - 1);
-	sum_allocated += allocated;
-	zassert_true(allocated == RINGBUFFER_SIZE - 2, NULL);
+	memset(output, 0xff, sizeof(output));
+	zassert_equal(ring_buf_peek(rb, output, len), len,
+		      "Repeated peek returned a different size");
+	zassert_mem_equal(output, expected, len, "Repeated peek returned different data");
 
-	/* Putting too much returns error */
-	err = ring_buf_put_finish(&ringbuf_raw, RINGBUFFER_SIZE);
-	zassert_true(err != 0, NULL);
+	zassert_equal(ring_buf_size_get(rb), len, "Peek must not consume data");
 
-	err = ring_buf_put_finish(&ringbuf_raw, 1);
-	zassert_true(err == 0, NULL);
+	zassert_equal(ring_buf_get(rb, output, len), len,
+		      "Peeked data should still be retrievable");
+	zassert_mem_equal(output, expected, len, "Get after peek returned corrupted data");
+	zassert_equal(ring_buf_size_get(rb), 0, "Buffer should be empty after get");
+}
 
-	err = ring_buf_put_finish(&ringbuf_raw, RINGBUFFER_SIZE - 2);
-	zassert_true(err == 0, NULL);
+ZTEST(ringbuffer_api, test_ringbuffer_peek)
+{
+	uint8_t ring_storage[BUF_SIZE];
+	uint8_t input_data[DATA_SIZE];
+	struct ring_buf rb;
 
-	read_size = ring_buf_get(&ringbuf_raw, outputbuf,
-					     RINGBUFFER_SIZE - 1);
-	zassert_true(read_size == (RINGBUFFER_SIZE - 1), NULL);
-
-	for (int i = 0; i < 10; i++) {
-		allocated = ring_buf_put_claim(&ringbuf_raw, &data, 2);
-		if (allocated == 2U) {
-			data[0] = inputbuf[0];
-			data[1] = inputbuf[1];
-		} else {
-			data[0] = inputbuf[0];
-			ring_buf_put_claim(&ringbuf_raw, &data, 1);
-			data[0] = inputbuf[1];
-		}
-
-		allocated = ring_buf_put_claim(&ringbuf_raw, &data, 2);
-		if (allocated == 2U) {
-			data[0] = inputbuf[2];
-			data[1] = inputbuf[3];
-		} else {
-			data[0] = inputbuf[2];
-			ring_buf_put_claim(&ringbuf_raw, &data, 1);
-			data[0] = inputbuf[3];
-		}
-
-		err = ring_buf_put_finish(&ringbuf_raw, 4);
-		zassert_true(err == 0, NULL);
-
-		read_size = ring_buf_get(&ringbuf_raw,
-						     outputbuf, 4);
-		zassert_true(read_size == 4U, NULL);
-
-		zassert_true(memcmp(outputbuf, inputbuf, 4) == 0, NULL);
+	for (uint8_t i = 0; i < DATA_SIZE; i++) {
+		input_data[i] = i;
 	}
+
+	ring_buf_init(&rb, sizeof(ring_storage), ring_storage);
+	zassert_equal(ring_buf_put(&rb, input_data, DATA_SIZE), DATA_SIZE,
+		      "Failed to write input payload");
+
+	check_peek(&rb, input_data, DATA_SIZE);
 }
 
-void test_byte_put_free(void)
+ZTEST(ringbuffer_api, test_ringbuffer_peek_wrap)
 {
-	u8_t indata[] = {1, 2, 3, 4, 5};
-	int err;
-	u32_t granted;
-	u8_t *data;
+	uint8_t ring_storage[BUF_SIZE];
+	uint8_t input_data[DATA_SIZE];
+	uint8_t scratch[DATA_SIZE];
+	struct ring_buf rb;
 
-	ring_buf_init(&ringbuf_raw, RINGBUFFER_SIZE, ringbuf_raw.buf.buf8);
+	BUILD_ASSERT(DATA_SIZE < BUF_SIZE && 2 * DATA_SIZE > BUF_SIZE,
+		     "Setup relies on the payload straddling the physical buffer end");
 
-	/* Ring buffer is empty */
-	granted = ring_buf_get_claim(&ringbuf_raw, &data, RINGBUFFER_SIZE);
-	zassert_true(granted == 0U, NULL);
-
-	for (int i = 0; i < 10; i++) {
-		ring_buf_put(&ringbuf_raw, indata,
-					 RINGBUFFER_SIZE-2);
-
-		granted = ring_buf_get_claim(&ringbuf_raw, &data,
-					       RINGBUFFER_SIZE);
-
-		if (granted == (RINGBUFFER_SIZE-2)) {
-			zassert_true(memcmp(indata, data, granted) == 0, NULL);
-		} else if (granted < (RINGBUFFER_SIZE-2)) {
-			/* When buffer wraps, operation is split. */
-			u32_t granted_1 = granted;
-
-			zassert_true(memcmp(indata, data, granted) == 0, NULL);
-			granted = ring_buf_get_claim(&ringbuf_raw, &data,
-						       RINGBUFFER_SIZE);
-
-			zassert_true((granted + granted_1) ==
-					RINGBUFFER_SIZE - 2, NULL);
-			zassert_true(memcmp(&indata[granted_1], data, granted)
-					== 0, NULL);
-		} else {
-			zassert_true(false, NULL);
-		}
-
-		/* Freeing more than possible case. */
-		err = ring_buf_get_finish(&ringbuf_raw, RINGBUFFER_SIZE-1);
-		zassert_true(err != 0, NULL);
-
-		err = ring_buf_get_finish(&ringbuf_raw, RINGBUFFER_SIZE-2);
-		zassert_true(err == 0, NULL);
+	for (uint8_t i = 0; i < DATA_SIZE; i++) {
+		input_data[i] = i;
 	}
+
+	ring_buf_init(&rb, sizeof(ring_storage), ring_storage);
+
+	/* prime ring_buffer to produce wrap case for peek */
+	zassert_equal(ring_buf_put(&rb, input_data, DATA_SIZE), DATA_SIZE,
+		      "Failed to prime buffer");
+	zassert_equal(ring_buf_get(&rb, scratch, DATA_SIZE), DATA_SIZE, "Failed to drain buffer");
+	zassert_equal(ring_buf_put(&rb, input_data, DATA_SIZE), DATA_SIZE,
+		      "Failed to write input payload");
+
+	check_peek(&rb, input_data, DATA_SIZE);
 }
 
-/*test case main entry*/
-void test_main(void)
-{
-	ztest_test_suite(test_ringbuffer_api,
-			 ztest_unit_test(test_ringbuffer_init),/*keep init first!*/
-			 ztest_unit_test(test_ringbuffer_declare_pow2),
-			 ztest_unit_test(test_ringbuffer_declare_size),
-			 ztest_unit_test(test_ringbuffer_put_get_thread),
-			 ztest_unit_test(test_ringbuffer_put_get_isr),
-			 ztest_unit_test(test_ringbuffer_put_get_thread_isr),
-			 ztest_unit_test(test_ringbuffer_pow2_put_get_thread_isr),
-			 ztest_unit_test(test_ringbuffer_size_put_get_thread_isr),
-			 ztest_unit_test(test_ring_buffer_main),
-			 ztest_unit_test(test_ringbuffer_raw),
-			 ztest_unit_test(test_ringbuffer_alloc_put),
-			 ztest_unit_test(test_byte_put_free)
-			 );
-	ztest_run_test_suite(test_ringbuffer_api);
-}
+ZTEST_SUITE(ringbuffer_api, NULL, NULL, NULL, NULL, NULL);

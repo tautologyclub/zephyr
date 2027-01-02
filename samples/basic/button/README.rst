@@ -1,29 +1,26 @@
-.. _button-sample:
+.. zephyr:code-sample:: button
+   :name: Button
+   :relevant-api: input_interface
 
-Button demo
-###########
+   Handle GPIO button inputs using the input subsystem.
 
 Overview
 ********
 
-A simple button demo showcasing the use of GPIO input with interrupts.
+A simple button demo showcasing the use of buttons with the :ref:`input` APIs.
+The sample prints a message to the console each time a button is pressed.
 
 Requirements
 ************
 
-The demo assumes that a push button is connected to one of GPIO lines. The
-sample code is configured to work on boards with user defined buttons and that
-have defined the SW0_* variables.
+The board hardware must have a device node capable of generating input KEY
+events, typically a push button connected via a GPIO pin and defined in a
+"gpio-keys" node. These are called "User buttons" on many of Zephyr's
+:ref:`boards`.
 
-To use this sample, you will require a board that defines the user switch in its
-header file. The :file:`board.h` must define the following variables:
-
-- SW0_GPIO_NAME (or SW0_GPIO_CONTROLLER)
-- SW0_GPIO_PIN
-
-Alternatively, this could also be done by defining 'sw0' alias in the board
-device tree description file.
-
+The sample additionally supports an optional ``led0`` devicetree alias. If this
+is provided, the LED will be turned on when the button is pressed, and turned
+off when it is released.
 
 Building and Running
 ********************
@@ -36,9 +33,3 @@ for the nucleo_f103rb board:
    :board: nucleo_f103rb
    :goals: build
    :compact:
-
-After startup, the program looks up a predefined GPIO device, and configures the
-pin in input mode, enabling interrupt generation on falling edge. During each
-iteration of the main loop, the state of GPIO line is monitored and printed to
-the serial console. When the input button gets pressed, the interrupt handler
-will print an information about this event along with its timestamp.

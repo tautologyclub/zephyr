@@ -1,15 +1,23 @@
-# Kconfig - STM32 UART configuration
-#
-# Copyright (c) 2016 Open-RnD Sp. z o.o.
-#
-# SPDX-License-Identifier: Apache-2.0
-#
+# STM32 UART configuration
 
-menuconfig UART_STM32
+# Copyright (c) 2016 Open-RnD Sp. z o.o.
+# SPDX-License-Identifier: Apache-2.0
+
+config UART_STM32
 	bool "STM32 MCU serial driver"
+	default y
+	depends on DT_HAS_ST_STM32_UART_ENABLED
 	select SERIAL_HAS_DRIVER
 	select SERIAL_SUPPORT_INTERRUPT
-	depends on SOC_FAMILY_STM32
+	# the ASYNC implementation requires a DMA controller
+	select SERIAL_SUPPORT_ASYNC \
+		if DT_HAS_ST_STM32_DMA_V1_ENABLED || \
+		   DT_HAS_ST_STM32_DMA_V2_ENABLED || \
+		   DT_HAS_ST_STM32_DMA_V2BIS_ENABLED || \
+		   DT_HAS_ST_STM32U5_DMA_ENABLED
+	select DMA if UART_ASYNC_API
+	select RESET
+	select PINCTRL
 	help
 	  This option enables the UART driver for STM32 family of
 	  processors.
@@ -17,96 +25,71 @@ menuconfig UART_STM32
 
 if UART_STM32
 
-# --- port 1 ---
+# Workaround for not being able to have commas in macro arguments
+DT_ST_SW_RTS_GPIOS := st,sw-rts-gpios
 
-config UART_1
-	bool "Enable STM32 USART1 Port"
+config UART_STM32_ABNORMAL_RTS_ERRATUM_WORKAROUND
+	bool "Workaround for nRTS driven abnormally low after protocol violation"
+	default y if $(dt_compat_any_has_prop,$(DT_COMPAT_ST_STM32_UART),$(DT_ST_SW_RTS_GPIOS))
+	select GPIO
 	help
-	  Enable support for USART1 port in the driver.
-	  Say y here if you want to use USART1 device.
+	  Enable software RTS flow control via GPIO on STM32 UART
+	  peripherals when hardware flow control (hw-flow-control) is enabled.
+	  This works around the erratum "nRTS driven abnormally low after
+	  protocol violation" on affected STM32 devices by managing RTS
+	  in software while keeping hardware CTS active.
 
-# --- port 2 ---
-
-config UART_2
-	bool "Enable STM32 USART2 Port"
+config UART_STM32_SUSPEND_TIMEOUT_US
+	int "Wait for the USART to go idle before suspending (us)"
+	range 0 1000000
+	default 100000
+	depends on PM_DEVICE
 	help
-	  Enable support for USART2 port in the driver.
-	  Say y here if you want to use USART2 device.
+	  Longest wait for each of reception, transmission and receive enable
+	  to settle before a suspend, so a suspend waits at most three times
+	  this value. The suspend fails with -EBUSY when a wait expires.
 
-# --- port 3 ---
-
-config UART_3
-	bool "Enable STM32 USART3 Port"
+config UART_STM32U5_ERRATA_DMAT_AFFECTED
+	bool
+	default y
+	depends on SOC_STM32H503XX || \
+		SOC_STM32H523XX || SOC_STM32H533XX || \
+		SOC_STM32H562XX || SOC_STM32H563XX || SOC_STM32H573XX || \
+		SOC_STM32U575XX || SOC_STM32U585XX
 	help
-	  Enable support for USART3 port in the driver.
-	  Say y here if you want to use USART3 device.
+	  Affected by the DMAT errata. See UART_STM32U5_ERRATA_DMAT.
 
-# --- port 4 ---
+if UART_STM32U5_ERRATA_DMAT_AFFECTED
 
-config UART_4
-	bool "Enable STM32 U(S)ART4 Port"
+choice UART_STM32U5_ERRATA_DMAT
+	prompt "Workaround for DMAT errata on selected devices"
+	default UART_STM32U5_ERRATA_DMAT_NOCLEAR if !PM
+	default UART_STM32U5_ERRATA_DMAT_LOWPOWER
 	help
-	  Enable support for U(S)ART4 port in the driver.
-	  Say y here if you want to use U(S)ART4 device.
+	  Handles erratum "USART does not generate DMA requests after
+	  setting/clearing DMAT bit" as described in the errata sheets:
 
-# --- port 5 ---
+	  - STM32H503xx: ES0561 rev. 4, sections 2.11.2 and 2.12.1
+	  - STM32H523xx/H533xx: ES0621 rev. 2, sections 2.14.2 and 2.15.1
+	  - STM32H562xx/H563xx/H573xx: ES0565 rev. 7, sections 2.16.2 and 2.17.1
+	  - STM32U575xx/U585xx: ES0499 rev. 10, sections 2.21.2 and 2.22.1
 
-config UART_5
-	bool "Enable STM32 U(S)ART5 Port"
+config UART_STM32U5_ERRATA_DMAT_LOWPOWER
+	bool "Send first byte by polling"
 	help
-	  Enable support for U(S)ART5 port in the driver.
-	  Say y here if you want to use U(S)ART5 device.
+	  This option sends first byte via software polling and
+	  rest of the buffer is sent via DMA. This option is suitable
+	  for STOP low-power modes.
 
-# --- port 6 ---
-
-config UART_6
-	bool "Enable STM32 USART6 Port"
+config UART_STM32U5_ERRATA_DMAT_NOCLEAR
+	bool "Do not clear DMAT"
+	depends on !POWEROFF # DMAT must be clear to enter LL_PWR_SHUTDOWN_MODE
 	help
-	  Enable support for USART6 port in the driver.
-	  Say y here if you want to use USART6 device.
+	  This option keeps DMAT bit set. This may cause additional power
+	  consumption in STOP low-power modes.
 
-# --- port 7 ---
+endchoice # UART_STM32U5_ERRATA_DMAT
 
-config UART_7
-	bool "Enable STM32 U(S)ART7 Port"
-	help
-	  Enable support for U(S)ART7 port in the driver.
-	  Say y here if you want to use U(S)ART7 device.
-
-# --- port 8 ---
-
-config UART_8
-	bool "Enable STM32 U(S)ART8 Port"
-	help
-	  Enable support for U(S)ART8 port in the driver.
-	  Say y here if you want to use U(S)ART8 device.
-
-# --- port 9 ---
-
-config UART_9
-	bool "Enable STM32 UART9 Port"
-	help
-	  Enable support for UART9 port in the driver.
-	  Say y here if you want to use UART9 device.
-
-# --- port 10 ---
-
-config UART_10
-	bool "Enable STM32 UART10 Port"
-	help
-	  Enable support for UART10 port in the driver.
-	  Say y here if you want to use UART10 device.
-
-if SOC_SERIES_STM32L0X || SOC_SERIES_STM32L4X
-
-# --- low power port 1 ---
-
-config LPUART_1
-	bool "Enable STM32 LPUART1 Port"
-	help
-	  Enable support for LPUART1 port in the driver.
-	  Say y here if you want to use LPUART1 device.
-
-endif # SOC_SERIES_STM32L0X || SOC_SERIES_STM32L4X
+endif # UART_STM32U5_ERRATA_DMAT_AFFECTED
 
 endif # UART_STM32

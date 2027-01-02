@@ -1,0 +1,62 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <hexagon/qemu/virt.dtsi>
+
+/ {
+	compatible = "qemu,hexagon-virt";
+	model = "hexagon-virt,qemu";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	cpus {
+		power-states {
+			idle: idle {
+				compatible = "zephyr,power-state";
+				power-state-name = "suspend-to-idle";
+				min-residency-us = <1000>;
+			};
+		};
+	};
+
+	chosen {
+		stdout-path = &uart0;
+		zephyr,sram = &sram0;
+		zephyr,flash = &sram0;
+		zephyr,console = &uart0;
+		zephyr,shell-uart = &uart0;
+	};
+
+	reserved-memory {
+		ranges;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* HVM's own image, mapped guest-only by the arch MMU code */
+		hvm_kernel: hvm-kernel@9b800000 {
+			reg = <0x9b800000 DT_SIZE_M(8)>;
+		};
+	};
+
+	sram0: memory@a0000000 {
+		compatible = "mmio-sram";
+		reg = <0xa0000000 DT_SIZE_M(16)>;
+		device_type = "memory";
+	};
+};
+
+&uart0 {
+	current-speed = <115200>;
+	status = "okay";
+};
+
+&cpu0 {
+	cpu-power-states = <&idle>;
+};

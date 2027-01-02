@@ -1,7 +1,8 @@
-.. _sockets-http-get:
+.. zephyr:code-sample:: sockets-http-get
+   :name: HTTP GET using plain sockets
+   :relevant-api: bsd_sockets tls_credentials secure_sockets_options
 
-Socket HTTP GET Example
-#######################
+   Implement an HTTP(S) client using plain BSD sockets.
 
 Overview
 ********
@@ -34,32 +35,30 @@ Build the Zephyr version of the application like this:
    :goals: build
    :compact:
 
-``board_to_use`` defaults to ``qemu_x86``. In this case, you can run the
-application in QEMU using ``make run``. If you used another BOARD, you
-will need to consult its documentation for application deployment
-instructions. You can read about Zephyr support for specific boards in
-the documentation at :ref:`boards`.
-
 After the sample starts, it issues HTTP GET request to "google.com:80"
 and dumps the response. You can edit the source code to issue a request
 to any other site on the Internet (or on the local network, in which
 case no NAT/routing setup is needed).
+Exit QEMU by pressing :kbd:`CTRL+A` :kbd:`x`.
 
 Enabling TLS support
 =================================
 
 Enable TLS support in the sample by building the project with the
-``overlay-tls.conf`` overlay file enabled, for example, using these commands:
+``tls.conf`` extra config file enabled, for example, using these commands:
 
 .. zephyr-app-commands::
    :zephyr-app: samples/net/sockets/http_get
    :board: qemu_x86
-   :conf: "prj.conf overlay-tls.conf"
+   :conf: "prj.conf tls.conf"
    :goals: build
    :compact:
 
-An alternative way is to specify ``-DOVERLAY_CONFIG=overlay-tls.conf`` when
-running cmake.
+An alternative way is to specify ``-DEXTRA_CONF_FILE=tls.conf`` when
+running ``west build`` or ``cmake``.
+
+For boards that support TLS offloading (e.g. TI's cc3220sf_launchxl), use
+``tls-offload.conf`` instead of ``tls.conf``.
 
 The certificate used by the sample can be found in the sample's ``src``
 directory. The certificate was selected to enable access to the default website
@@ -70,6 +69,29 @@ Note, that TLS support in the sample depends on non-posix, TLS socket
 functionality. Therefore, it is only possible to run TLS in this sample
 on Zephyr.
 
+Enabling TLS Session Cache
+==========================
+
+To enable persistent TLS session caching, use the
+``tls-session-cache.conf`` extra config file on top of the TLS one:
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/net/sockets/http_get
+   :board: <board_to_use>
+   :conf: "prj.conf tls.conf tls-session-cache.conf"
+   :goals: build
+   :compact:
+
+This extra config file enables persistent session caching via the settings subsystem.
+Sessions are saved after each successful TLS handshake and restored on boot,
+allowing session resumption across device reboots without a full handshake.
+
+Wi-Fi
+=====
+
+The IPv4 Wi-Fi support can be enabled in the sample with
+:ref:`Wi-Fi snippet <snippet-wifi-ipv4>`.
+
 Running application on POSIX Host
 =================================
 
@@ -77,11 +99,11 @@ The same application source code can be built for a POSIX system, e.g.
 Linux. (Note: if you look at the source, you will see that the code is
 the same except the header files are different for Zephyr vs POSIX.)
 
-To build for a host POSIX OS:
+To build:
 
 .. code-block:: console
 
-    $ make -f Makefile.posix
+    $ make -f Makefile.host
 
 To run:
 

@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <zephyr/irq_offload.h>
+
 #include "test_sched.h"
 #define THREADS_NUM     3
-#define DURATION	1
+#define DURATION	K_MSEC(1)
 
 BUILD_ASSERT(THREADS_NUM <= MAX_NUM_THREAD);
 
@@ -18,17 +20,17 @@ struct k_thread t;
 
 K_SEM_DEFINE(pend_sema, 0, 1);
 K_SEM_DEFINE(timer_sema, 0, 1);
-struct k_timer timer;
+struct k_timer th_wakeup_timer;
 
 static void thread_entry(void *p1, void *p2, void *p3)
 {
-	int sleep_ms = (int)p2;
+	int sleep_ms = POINTER_TO_INT(p2);
 
 	if (sleep_ms > 0) {
-		k_sleep(sleep_ms);
+		k_msleep(sleep_ms);
 	}
 
-	int tnum = (int)p1;
+	int tnum = POINTER_TO_INT(p1);
 
 	tdata[tnum].executed = 1;
 }
@@ -52,13 +54,15 @@ static void setup_threads(void)
 	k_thread_priority_set(k_current_get(), init_prio);
 }
 
-static void spawn_threads(int sleep_sec)
+static void spawn_threads(int sleep_msec)
 {
 	for (int i = 0; i < THREADS_NUM; i++) {
 		tdata[i].tid = k_thread_create(&tthread[i], tstacks[i],
 					       STACK_SIZE, thread_entry,
-					       (void *)i, (void *)sleep_sec,
-					       NULL, tdata[i].priority, 0, 0);
+					       INT_TO_POINTER(i),
+					       INT_TO_POINTER(sleep_msec),
+					       NULL, tdata[i].priority, 0,
+					       K_NO_WAIT);
 	}
 }
 
@@ -78,23 +82,23 @@ static void timer_handler(struct k_timer *timer)
 
 static void thread_handler(void *p1, void *p2, void *p3)
 {
-	k_timer_init(&timer, timer_handler, NULL);
-	k_timer_start(&timer, DURATION, 0);
+	k_timer_init(&th_wakeup_timer, timer_handler, NULL);
+	k_timer_start(&th_wakeup_timer, DURATION, K_NO_WAIT);
 }
 
-/*test cases*/
+/* test cases */
 
 /**
  * @brief Validate the behavior of cooperative thread
  * when it yields
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  *
  * @details Create 3 threads of priority -2, -1 and 0.
  * Yield the main thread which is cooperative. Check
  * if all the threads gets executed.
  */
-void test_yield_cooperative(void)
+ZTEST(threads_scheduling, test_yield_cooperative)
 {
 
 	/* set current thread to a cooperative priority */
@@ -104,10 +108,10 @@ void test_yield_cooperative(void)
 	spawn_threads(0);
 	/* checkpoint: only higher priority thread get executed when yield */
 	k_yield();
-	zassert_true(tdata[0].executed == 1, NULL);
-	zassert_true(tdata[1].executed == 1, NULL);
+	zassert_true(tdata[0].executed == 1);
+	zassert_true(tdata[1].executed == 1);
 	for (int i = 2; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
+		zassert_true(tdata[i].executed == 0);
 	}
 	/* restore environment */
 	teardown_threads();
@@ -119,9 +123,9 @@ void test_yield_cooperative(void)
  * thread in timeout queue by calling k_sleep() which is cooperative.
  * Check if all the threads gets executed.
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_sleep_cooperative(void)
+ZTEST(threads_scheduling, test_sleep_cooperative)
 {
 	/* set current thread to a cooperative priority */
 	init_prio = -1;
@@ -129,18 +133,38 @@ void test_sleep_cooperative(void)
 
 	spawn_threads(0);
 	/* checkpoint: all ready threads get executed when k_sleep */
-	k_sleep(100);
+	k_sleep(K_MSEC(100));
 	for (int i = 0; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 1, NULL);
+		zassert_true(tdata[i].executed == 1);
 	}
 
 	/* restore environment */
 	teardown_threads();
 }
 
-void test_busy_wait_cooperative(void)
+/**
+ * @brief Verify k_busy_wait() in a cooperative thread blocks other threads.
+ *
+ * @details
+ * k_busy_wait() spins without yielding the CPU. From a cooperative thread (which
+ * is never preempted), no other ready thread may run for the whole busy-wait
+ * duration, unlike k_sleep() which would let them execute.
+ *
+ * Test steps:
+ * - Set the current thread to a cooperative priority and spawn worker threads.
+ * - Call k_busy_wait() for 100 ms.
+ * - Verify none of the workers executed during the busy-wait.
+ *
+ * Expected result:
+ * - No other thread runs while the cooperative thread busy-waits.
+ *
+ * @ingroup tests_kernel_sched
+ *
+ * @see k_busy_wait()
+ */
+ZTEST(threads_scheduling, test_busy_wait_cooperative)
 {
-	/* set current thread to a preemptible priority */
+	/* set current thread to a cooperative priority */
 	init_prio = -1;
 	setup_threads();
 
@@ -148,7 +172,7 @@ void test_busy_wait_cooperative(void)
 	k_busy_wait(100000); /* 100 ms */
 	/* checkpoint: No other threads get executed */
 	for (int i = 0; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
+		zassert_true(tdata[i].executed == 0);
 	}
 	/* restore environment */
 	teardown_threads();
@@ -165,9 +189,9 @@ void test_busy_wait_cooperative(void)
  *
  * @see k_wakeup()
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_sleep_wakeup_preemptible(void)
+ZTEST(threads_scheduling, test_sleep_wakeup_preemptible)
 {
 	/* set current thread to a preemptible priority */
 	init_prio = 0;
@@ -176,10 +200,10 @@ void test_sleep_wakeup_preemptible(void)
 	spawn_threads(10 * 1000); /* 10 second */
 	/* checkpoint: lower threads not executed, high threads are in sleep */
 	for (int i = 0; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
+		zassert_true(tdata[i].executed == 0);
 	}
 	k_wakeup(tdata[0].tid);
-	zassert_true(tdata[0].executed == 1, NULL);
+	zassert_true(tdata[0].executed == 1);
 	/* restore environment */
 	teardown_threads();
 }
@@ -187,7 +211,11 @@ void test_sleep_wakeup_preemptible(void)
 static int executed;
 static void coop_thread(void *p1, void *p2, void *p3)
 {
-	k_sem_take(&pend_sema, 100);
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_sem_take(&pend_sema, K_MSEC(100));
 	executed = 1;
 }
 
@@ -200,18 +228,18 @@ static void coop_thread(void *p1, void *p2, void *p3)
  *
  * @see k_wakeup()
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_pending_thread_wakeup(void)
+ZTEST(threads_scheduling, test_pending_thread_wakeup)
 {
 	/* Make current thread preemptible */
 	k_thread_priority_set(k_current_get(), K_PRIO_PREEMPT(1));
 
 	/* Create a thread which waits for semaphore */
 	k_tid_t tid = k_thread_create(&t, tstack, STACK_SIZE,
-				      (k_thread_entry_t)coop_thread,
+				      coop_thread,
 				      NULL, NULL, NULL,
-				      K_PRIO_COOP(1), 0, 0);
+				      K_PRIO_COOP(1), 0, K_NO_WAIT);
 
 	zassert_false(executed == 1, "The thread didn't wait"
 		      " for semaphore acquisition");
@@ -235,10 +263,11 @@ void test_pending_thread_wakeup(void)
  * time slice for threads with priority 0. Make sure the threads
  * with equal priorities are executed in time slice.
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_time_slicing_preemptible(void)
+ZTEST(threads_scheduling, test_time_slicing_preemptible)
 {
+#ifdef CONFIG_TIMESLICING
 	/* set current thread to a preemptible priority */
 	init_prio = 0;
 	setup_threads();
@@ -246,17 +275,20 @@ void test_time_slicing_preemptible(void)
 	k_sched_time_slice_set(200, 0); /* 200 ms */
 	spawn_threads(0);
 	/* checkpoint: higher priority threads get executed immediately */
-	zassert_true(tdata[0].executed == 1, NULL);
+	zassert_true(tdata[0].executed == 1);
 	k_busy_wait(500000); /* 500 ms */
 	/* checkpoint: equal priority threads get executed every time slice */
-	zassert_true(tdata[1].executed == 1, NULL);
+	zassert_true(tdata[1].executed == 1);
 	for (int i = 2; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
+		zassert_true(tdata[i].executed == 0);
 	}
 
 	/* restore environment */
 	k_sched_time_slice_set(0, 0); /* disable time slice */
 	teardown_threads();
+#else /* CONFIG_TIMESLICING */
+	ztest_test_skip();
+#endif /* CONFIG_TIMESLICING */
 }
 
 /**
@@ -270,25 +302,30 @@ void test_time_slicing_preemptible(void)
  *
  * @see k_busy_wait()
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_time_slicing_disable_preemptible(void)
+ZTEST(threads_scheduling, test_time_slicing_disable_preemptible)
 {
+#ifdef CONFIG_TIMESLICING
 	/* set current thread to a preemptible priority */
 	init_prio = 0;
 	setup_threads();
+	k_sched_time_slice_set(0, 0); /* disable time slice */
 
 	spawn_threads(0);
 	/* checkpoint: higher priority threads get executed immediately */
-	zassert_true(tdata[0].executed == 1, NULL);
+	zassert_true(tdata[0].executed == 1);
 	k_busy_wait(500000); /* 500 ms */
 	/* checkpoint: equal priority threads get executed every time slice */
-	zassert_true(tdata[1].executed == 0, NULL);
+	zassert_true(tdata[1].executed == 0);
 	for (int i = 2; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
+		zassert_true(tdata[i].executed == 0);
 	}
 	/* restore environment */
 	teardown_threads();
+#else /* CONFIG_TIMESLICING */
+	ztest_test_skip();
+#endif /* CONFIG_TIMESLICING */
 }
 
 /**
@@ -298,9 +335,9 @@ void test_time_slicing_disable_preemptible(void)
  * threads are not executed. Call k_sleep() and check if the threads
  * have executed.
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_lock_preemptible(void)
+ZTEST(threads_scheduling, test_lock_preemptible)
 {
 	/* set current thread to a preemptible priority */
 	init_prio = 0;
@@ -312,14 +349,61 @@ void test_lock_preemptible(void)
 	k_busy_wait(100000);
 	/* checkpoint: all other threads not been executed */
 	for (int i = 0; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
+		zassert_true(tdata[i].executed == 0);
 	}
 	/* make current thread unready */
-	k_sleep(100);
+	k_sleep(K_MSEC(100));
 	/* checkpoint: all other threads get executed */
 	for (int i = 0; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 1, NULL);
+		zassert_true(tdata[i].executed == 1);
 	}
+	/* restore environment */
+	teardown_threads();
+}
+
+/**
+ * @brief Verify the scheduler lock survives the thread becoming unready.
+ *
+ * @details A thread that locked the scheduler sleeps, so other threads
+ * may run while it is unready. Once it resumes, the lock must still be
+ * in effect: newly spawned higher- and equal-priority threads must
+ * not run until the thread unlocks the scheduler.
+ *
+ * @see k_sched_lock()
+ * @see k_sched_unlock()
+ *
+ * @ingroup tests_kernel_sched
+ */
+ZTEST(threads_scheduling, test_lock_resumed_preemptible)
+{
+	/* set current thread to a preemptible priority */
+	init_prio = 0;
+	setup_threads();
+
+	k_sched_lock();
+
+	/* become unready while holding the scheduler lock */
+	k_sleep(K_MSEC(100));
+
+	/* resumed: the scheduler lock must still be in effect */
+	spawn_threads(0);
+	k_busy_wait(100000);
+
+	/* checkpoint: no threads get executed */
+	for (int i = 0; i < THREADS_NUM; i++) {
+		zassert_true(tdata[i].executed == 0);
+	}
+
+	k_sched_unlock();
+
+	/* ensure threads of equal priority can run */
+	k_yield();
+
+	/* checkpoint: higher and equal threads get executed */
+	zassert_true(tdata[0].executed == 1);
+	zassert_true(tdata[1].executed == 1);
+	zassert_true(tdata[2].executed == 0);
+
 	/* restore environment */
 	teardown_threads();
 }
@@ -333,9 +417,9 @@ void test_lock_preemptible(void)
  *
  * @see k_sched_lock(), k_sched_unlock()
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_unlock_preemptible(void)
+ZTEST(threads_scheduling, test_unlock_preemptible)
 {
 	/* set current thread to a preemptible priority */
 	init_prio = 0;
@@ -347,13 +431,263 @@ void test_unlock_preemptible(void)
 	k_busy_wait(100000);
 
 	k_sched_unlock();
-	/* checkpoint: higher threads get executed */
-	zassert_true(tdata[0].executed == 1, NULL);
-	for (int i = 1; i < THREADS_NUM; i++) {
-		zassert_true(tdata[i].executed == 0, NULL);
-	}
+
+	/* ensure threads of equal priority can run */
+	k_yield();
+
+	/* checkpoint: higher and equal threads get executed */
+	zassert_true(tdata[0].executed == 1);
+	zassert_true(tdata[1].executed == 1);
+	zassert_true(tdata[2].executed == 0);
+
 	/* restore environment */
 	teardown_threads();
+}
+
+/**
+ * @brief Validate nested k_sched_lock() and k_sched_unlock()
+ *
+ * @details In a preemptive thread, lock the scheduler twice and
+ * create a cooperative thread.  Call k_sched_unlock() and check the
+ * cooperative thread haven't executed.  Unlock it again to see the
+ * thread have executed this time.
+ *
+ * @see k_sched_lock(), k_sched_unlock()
+ *
+ * @ingroup tests_kernel_sched
+ */
+ZTEST(threads_scheduling, test_unlock_nested_sched_lock)
+{
+	/* set current thread to a preemptible priority */
+	init_prio = 0;
+	setup_threads();
+
+	/* take the scheduler lock twice */
+	k_sched_lock();
+	k_sched_lock();
+
+	/* spawn threads without wait */
+	spawn_threads(0);
+
+	/* do critical thing */
+	k_busy_wait(100000);
+
+	/* unlock once; this shouldn't let other threads to run */
+	k_sched_unlock();
+
+	/* checkpoint: no threads get executed */
+	for (int i = 0; i < THREADS_NUM; i++) {
+		zassert_true(tdata[i].executed == 0);
+	}
+
+	/* unlock another; this let the higher thread to run */
+	k_sched_unlock();
+
+	/* Ensure threads of equal priority run */
+	k_yield();
+
+	/* checkpoint: higher threads NOT get executed */
+	zassert_true(tdata[0].executed == 1);
+	zassert_true(tdata[1].executed == 1);
+	zassert_true(tdata[2].executed == 0);
+
+	/* restore environment */
+	teardown_threads();
+}
+
+static void halt_waiter_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p3);
+
+	(void)k_sem_take(p1, K_FOREVER);
+	*(bool *)p2 = true;
+}
+
+static void halt_bystander_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_sleep(K_FOREVER);
+}
+
+static void halt_interrupt(const void *arg)
+{
+	ARG_UNUSED(arg);
+}
+
+/* A thread that the scheduler must not switch out makes a higher priority
+ * thread ready, halts a third thread and is interrupted. The higher priority
+ * thread runs only once the caller lets it.
+ */
+static void check_halt_keeps_cpu(bool lock, bool abort)
+{
+	static struct k_sem sem;
+	static bool waiter_ran;
+	int prio = lock ? K_PRIO_PREEMPT(5) : K_PRIO_COOP(5);
+	bool preempted;
+	bool released;
+
+	old_prio = k_thread_priority_get(k_current_get());
+	k_thread_priority_set(k_current_get(), prio);
+	k_sem_init(&sem, 0, 1);
+	waiter_ran = false;
+
+	k_thread_create(&tthread[0], tstacks[0], STACK_SIZE, halt_waiter_entry, &sem, &waiter_ran,
+			NULL, prio - 1, 0, K_NO_WAIT);
+	k_thread_create(&tthread[1], tstacks[1], STACK_SIZE, halt_bystander_entry, NULL, NULL, NULL,
+			prio + 1, 0, K_NO_WAIT);
+	/* let both threads block */
+	k_msleep(10);
+
+	if (lock) {
+		k_sched_lock();
+	}
+	k_sem_give(&sem);
+
+	if (abort) {
+		k_thread_abort(&tthread[1]);
+	} else {
+		k_thread_suspend(&tthread[1]);
+	}
+	/* an interrupt ends with a pass through the scheduler */
+	irq_offload(halt_interrupt, NULL);
+	preempted = waiter_ran;
+
+	if (lock) {
+		k_sched_unlock();
+	} else {
+		k_yield();
+	}
+	released = waiter_ran;
+
+	/* restore environment */
+	k_thread_abort(&tthread[0]);
+	k_thread_abort(&tthread[1]);
+	k_thread_priority_set(k_current_get(), old_prio);
+
+	zassert_false(preempted, "a higher priority thread ran after %s",
+		      abort ? "k_thread_abort()" : "k_thread_suspend()");
+	zassert_true(released, "the higher priority thread did not run");
+}
+
+/**
+ * @brief Verify that suspending another thread keeps the scheduler locked.
+ *
+ * @details
+ * A thread that holds the scheduler lock keeps its CPU when a higher
+ * priority thread becomes ready. Suspending a third thread must not end that:
+ * the lock still applies at the next interrupt.
+ *
+ * Test steps:
+ * - Create a higher priority thread that waits for a semaphore, and a lower
+ *   priority thread.
+ * - Lock the scheduler and give the semaphore.
+ * - Suspend the lower priority thread and take an interrupt.
+ * - Unlock the scheduler.
+ *
+ * Expected result:
+ * - The higher priority thread does not run before k_sched_unlock(), and runs
+ *   after it.
+ *
+ * @see k_sched_lock()
+ * @see k_sched_unlock()
+ * @see k_thread_suspend()
+ *
+ * @ingroup tests_kernel_sched
+ */
+ZTEST(threads_scheduling_1cpu, test_sched_lock_kept_on_suspend_other_thread)
+{
+	check_halt_keeps_cpu(true, false);
+}
+
+/**
+ * @brief Verify that aborting another thread keeps the scheduler locked.
+ *
+ * @details
+ * A thread that holds the scheduler lock keeps its CPU when a higher
+ * priority thread becomes ready. Aborting a third thread must not end that:
+ * the lock still applies at the next interrupt.
+ *
+ * Test steps:
+ * - Create a higher priority thread that waits for a semaphore, and a lower
+ *   priority thread.
+ * - Lock the scheduler and give the semaphore.
+ * - Abort the lower priority thread and take an interrupt.
+ * - Unlock the scheduler.
+ *
+ * Expected result:
+ * - The higher priority thread does not run before k_sched_unlock(), and runs
+ *   after it.
+ *
+ * @see k_sched_lock()
+ * @see k_sched_unlock()
+ * @see k_thread_abort()
+ *
+ * @ingroup tests_kernel_sched
+ */
+ZTEST(threads_scheduling_1cpu, test_sched_lock_kept_on_abort_other_thread)
+{
+	check_halt_keeps_cpu(true, true);
+}
+
+/**
+ * @brief Verify that suspending another thread does not preempt a cooperative thread.
+ *
+ * @details
+ * A cooperative thread keeps its CPU when a higher priority thread becomes
+ * ready. Suspending a third thread must not end that: the thread is not
+ * switched out at the next interrupt.
+ *
+ * Test steps:
+ * - Create a higher priority thread that waits for a semaphore, and a lower
+ *   priority thread.
+ * - Give the semaphore from a cooperative thread.
+ * - Suspend the lower priority thread and take an interrupt.
+ * - Yield.
+ *
+ * Expected result:
+ * - The higher priority thread does not run before k_yield(), and runs
+ *   after it.
+ *
+ * @see k_thread_suspend()
+ * @see k_yield()
+ *
+ * @ingroup tests_kernel_sched
+ */
+ZTEST(threads_scheduling_1cpu, test_sched_coop_kept_on_suspend_other_thread)
+{
+	check_halt_keeps_cpu(false, false);
+}
+
+/**
+ * @brief Verify that aborting another thread does not preempt a cooperative thread.
+ *
+ * @details
+ * A cooperative thread keeps its CPU when a higher priority thread becomes
+ * ready. Aborting a third thread must not end that: the thread is not
+ * switched out at the next interrupt.
+ *
+ * Test steps:
+ * - Create a higher priority thread that waits for a semaphore, and a lower
+ *   priority thread.
+ * - Give the semaphore from a cooperative thread.
+ * - Abort the lower priority thread and take an interrupt.
+ * - Yield.
+ *
+ * Expected result:
+ * - The higher priority thread does not run before k_yield(), and runs
+ *   after it.
+ *
+ * @see k_thread_abort()
+ * @see k_yield()
+ *
+ * @ingroup tests_kernel_sched
+ */
+ZTEST(threads_scheduling_1cpu, test_sched_coop_kept_on_abort_other_thread)
+{
+	check_halt_keeps_cpu(false, true);
 }
 
 /**
@@ -364,13 +698,13 @@ void test_unlock_preemptible(void)
  *
  * @see k_wakeup()
  *
- * @ingroup kernel_sched_tests
+ * @ingroup tests_kernel_sched
  */
-void test_wakeup_expired_timer_thread(void)
+ZTEST(threads_scheduling, test_wakeup_expired_timer_thread)
 {
 	k_tid_t tid = k_thread_create(&tthread[0], tstack, STACK_SIZE,
 					thread_handler, NULL, NULL, NULL,
-					K_PRIO_PREEMPT(0), 0, 0);
+					K_PRIO_PREEMPT(0), 0, K_NO_WAIT);
 	k_sem_take(&timer_sema, K_FOREVER);
 	/* wakeup a thread if the timer is expired */
 	k_wakeup(tid);

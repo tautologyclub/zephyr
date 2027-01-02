@@ -1,512 +1,768 @@
 /*
- * Copyright (c) 2018, Nordic Semiconductor ASA
+ * Copyright (c) 2021, Nordic Semiconductor ASA
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <gpio.h>
-#include <hal/nrf_gpio.h>
-#include <hal/nrf_gpiote.h>
+#define DT_DRV_COMPAT nordic_nrf_gpio
 
-#include "gpio_utils.h"
+#include <nrfx_gpiote.h>
+#include <gpiote_nrfx.h>
+#include <string.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/gpio/gpio_nrf.h>
+#include <zephyr/dt-bindings/gpio/nordic-nrf-gpio.h>
+#include <zephyr/irq.h>
+#include <zephyr/pm/device.h>
+#include <soc.h>
+
+#include <zephyr/drivers/gpio/gpio_utils.h>
+
+#if DT_ANY_INST_HAS_BOOL_STATUS_OKAY(hspadctrl_supported)
+#define HSPADCTRL_SUPPORTED 1
+#endif
+
+#if HSPADCTRL_SUPPORTED
+#include <hal/nrf_gpiohspadctrl.h>
+#endif
+
+#define GPIOTE_PHANDLE(id) DT_INST_PHANDLE(id, gpiote_instance)
+#define GPIOTE_PROP(idx, prop)     DT_PROP(GPIOTE(idx), prop)
+
+#define IS_NO_PORT_INSTANCE(id) DT_PROP_OR(GPIOTE_PHANDLE(id), no_port_event, 0) ||
+#define IS_FIXED_CH_INSTANCE(id) DT_PROP_OR(GPIOTE_PHANDLE(id), fixed_channels_supported, 0) ||
+
+#if DT_INST_FOREACH_STATUS_OKAY(IS_NO_PORT_INSTANCE) 0
+#define GPIOTE_NO_PORT_EVT_SUPPORT 1
+#endif
+
+#if DT_INST_FOREACH_STATUS_OKAY(IS_FIXED_CH_INSTANCE) 0
+#define GPIOTE_FIXED_CH_SUPPORT 1
+#endif
+
+#if defined(GPIOTE_NO_PORT_EVT_SUPPORT) || defined(GPIOTE_FIXED_CH_SUPPORT)
+#define GPIOTE_FEATURE_FLAG 1
+#define GPIOTE_FLAG_NO_PORT_EVT BIT(0)
+#define GPIOTE_FLAG_FIXED_CHAN  BIT(1)
+#endif
 
 struct gpio_nrfx_data {
+	/* gpio_driver_data needs to be first */
+	struct gpio_driver_data common;
 	sys_slist_t callbacks;
-
-	/* Mask holding information about which pins have been configured to
-	 * trigger interrupts using gpio_nrfx_config function.
-	 */
-	u32_t pin_int_en;
-
-	/* Mask holding information about which pins have enabled callbacks
-	 * using gpio_nrfx_enable_callback function.
-	 */
-	u32_t int_en;
-
-	u32_t active_level;
-	u32_t trig_edge;
-	u32_t double_edge;
-	u32_t inverted;
 };
 
 struct gpio_nrfx_cfg {
+	/* gpio_driver_config needs to be first */
+	struct gpio_driver_config common;
 	NRF_GPIO_Type *port;
-	u8_t port_num;
+	nrfx_gpiote_t *gpiote;
+	uint32_t edge_sense;
+	uint8_t port_num;
+#if NRF_GPIO_HAS_DETECT_MODE
+	bool latch_detect;
+#endif
+#if defined(GPIOTE_FEATURE_FLAG)
+	uint32_t flags;
+#endif
+#if HSPADCTRL_SUPPORTED
+	uint8_t has_hs_bias : 1;
+	uint8_t hs_bias : 4;
+#endif
 };
 
-static inline struct gpio_nrfx_data *get_port_data(struct device *port)
+static inline struct gpio_nrfx_data *get_port_data(const struct device *port)
 {
-	return port->driver_data;
+	return port->data;
 }
 
-static inline const struct gpio_nrfx_cfg *get_port_cfg(struct device *port)
+static inline const struct gpio_nrfx_cfg *get_port_cfg(const struct device *port)
 {
-	return port->config->config_info;
+	return port->config;
 }
 
-static int gpiote_channel_alloc(u32_t abs_pin, nrf_gpiote_polarity_t polarity)
+void *gpio_nrf_gpiote_by_port_get(const struct device *port)
 {
-	for (u8_t channel = 0; channel < GPIOTE_CH_NUM; ++channel) {
-		if (!nrf_gpiote_te_is_enabled(channel)) {
-			nrf_gpiote_events_t evt =
-				offsetof(NRF_GPIOTE_Type, EVENTS_IN[channel]);
-
-			nrf_gpiote_event_configure(channel, abs_pin, polarity);
-			nrf_gpiote_event_clear(evt);
-			nrf_gpiote_event_enable(channel);
-			nrf_gpiote_int_enable(BIT(channel));
-			return 0;
-		}
-	}
-
-	return -ENODEV;
-}
-
-static void gpiote_channel_free(u32_t abs_pin)
-{
-	u32_t intenset = nrf_gpiote_int_is_enabled(NRF_GPIOTE_INT_IN_MASK);
-
-	for (size_t i = 0; i < GPIOTE_CH_NUM; i++) {
-		if ((nrf_gpiote_event_pin_get(i) == abs_pin)
-		    && (intenset & BIT(i))) {
-			nrf_gpiote_event_disable(i);
-			nrf_gpiote_int_disable(BIT(i));
-			return;
-		}
-	}
-}
-
-static inline u32_t sense_for_pin(const struct gpio_nrfx_data *data,
-				  u32_t pin)
-{
-	if ((BIT(pin) & (data->active_level ^ data->inverted)) != 0) {
-		return NRF_GPIO_PIN_SENSE_HIGH;
-	}
-	return NRF_GPIO_PIN_SENSE_LOW;
-}
-
-static int gpiote_pin_int_cfg(struct device *port, u32_t pin)
-{
-	struct gpio_nrfx_data *data = get_port_data(port);
 	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
-	u32_t abs_pin = NRF_GPIO_PIN_MAP(cfg->port_num, pin);
-	int res = 0;
 
-	gpiote_channel_free(abs_pin);
-	nrf_gpio_cfg_sense_set(abs_pin, NRF_GPIO_PIN_NOSENSE);
-
-	/* Pins trigger interrupts only if pin has been configured to do so
-	 * and callback has been enabled for that pin.
-	 */
-	if ((data->pin_int_en & BIT(pin)) && (data->int_en & BIT(pin))) {
-		if (data->trig_edge & BIT(pin)) {
-		/* For edge triggering we use GPIOTE channels. */
-			nrf_gpiote_polarity_t pol;
-
-			if (data->double_edge & BIT(pin)) {
-				pol = NRF_GPIOTE_POLARITY_TOGGLE;
-			} else if (((data->active_level & BIT(pin)) != 0U)
-				   ^ ((BIT(pin) & data->inverted) != 0)) {
-				pol = NRF_GPIOTE_POLARITY_LOTOHI;
-			} else {
-				pol = NRF_GPIOTE_POLARITY_HITOLO;
-			}
-
-			res = gpiote_channel_alloc(abs_pin, pol);
-		} else {
-		/* For level triggering we use sense mechanism. */
-			u32_t sense = sense_for_pin(data, pin);
-
-			nrf_gpio_cfg_sense_set(abs_pin, sense);
-		}
-	}
-	return res;
+	return cfg->gpiote;
 }
 
-static int gpio_nrfx_config(struct device *port, int access_op,
-			    u32_t pin, int flags)
+static bool use_gpiote(const struct gpio_nrfx_cfg *cfg)
 {
-	struct gpio_nrfx_data *data = get_port_data(port);
-	nrf_gpio_pin_pull_t pull;
-	nrf_gpio_pin_drive_t drive;
-	nrf_gpio_pin_dir_t dir;
-	nrf_gpio_pin_input_t input;
-	u8_t from_pin;
-	u8_t to_pin;
+	return IS_ENABLED(CONFIG_GPIO_NRFX_INTERRUPT) && (cfg->gpiote != NULL);
+}
 
-	switch (flags & (GPIO_DS_LOW_MASK | GPIO_DS_HIGH_MASK)) {
-	case GPIO_DS_DFLT_LOW | GPIO_DS_DFLT_HIGH:
+#if NRF_GPIO_HAS_RETENTION_SETCLEAR
+
+static void port_retain_set(const struct gpio_nrfx_cfg *cfg, uint32_t mask)
+{
+	nrf_gpio_port_retain_enable(cfg->port, mask);
+}
+
+static void port_retain_clear(const struct gpio_nrfx_cfg *cfg, uint32_t mask)
+{
+	nrf_gpio_port_retain_disable(cfg->port, mask);
+}
+
+#else
+
+static void port_retain_set(const struct gpio_nrfx_cfg *cfg, uint32_t mask)
+{
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(mask);
+}
+
+static void port_retain_clear(const struct gpio_nrfx_cfg *cfg, uint32_t mask)
+{
+	ARG_UNUSED(cfg);
+	ARG_UNUSED(mask);
+}
+
+#endif
+
+static nrf_gpio_pin_pull_t get_pull(gpio_flags_t flags)
+{
+	if (flags & GPIO_PULL_UP) {
+		return NRF_GPIO_PIN_PULLUP;
+	} else if (flags & GPIO_PULL_DOWN) {
+		return NRF_GPIO_PIN_PULLDOWN;
+	}
+
+	return NRF_GPIO_PIN_NOPULL;
+}
+
+static int gpio_nrfx_pin_configure(const struct device *port, gpio_pin_t pin,
+				   gpio_flags_t flags)
+{
+	int ret = 0;
+	int err = 0;
+	uint8_t ch;
+	bool free_ch = false;
+	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
+	nrfx_gpiote_pin_t abs_pin = NRF_GPIO_PIN_MAP(cfg->port_num, pin);
+	nrf_gpio_pin_pull_t pull = get_pull(flags);
+	nrf_gpio_pin_drive_t drive;
+
+	switch (flags & (NRF_GPIO_DRIVE_MSK | GPIO_OPEN_DRAIN)) {
+	case NRF_GPIO_DRIVE_S0S1:
 		drive = NRF_GPIO_PIN_S0S1;
 		break;
-	case GPIO_DS_DFLT_LOW | GPIO_DS_ALT_HIGH:
+	case NRF_GPIO_DRIVE_S0H1:
 		drive = NRF_GPIO_PIN_S0H1;
 		break;
-	case GPIO_DS_DFLT_LOW | GPIO_DS_DISCONNECT_HIGH:
-		drive = NRF_GPIO_PIN_S0D1;
-		break;
-
-	case GPIO_DS_ALT_LOW | GPIO_DS_DFLT_HIGH:
+	case NRF_GPIO_DRIVE_H0S1:
 		drive = NRF_GPIO_PIN_H0S1;
 		break;
-	case GPIO_DS_ALT_LOW | GPIO_DS_ALT_HIGH:
+	case NRF_GPIO_DRIVE_H0H1:
 		drive = NRF_GPIO_PIN_H0H1;
 		break;
-	case GPIO_DS_ALT_LOW | GPIO_DS_DISCONNECT_HIGH:
+	case NRF_GPIO_DRIVE_S0 | GPIO_OPEN_DRAIN:
+		drive = NRF_GPIO_PIN_S0D1;
+		break;
+	case NRF_GPIO_DRIVE_H0 | GPIO_OPEN_DRAIN:
 		drive = NRF_GPIO_PIN_H0D1;
 		break;
-
-	case GPIO_DS_DISCONNECT_LOW | GPIO_DS_DFLT_HIGH:
+	case NRF_GPIO_DRIVE_S1 | GPIO_OPEN_SOURCE:
 		drive = NRF_GPIO_PIN_D0S1;
 		break;
-	case GPIO_DS_DISCONNECT_LOW | GPIO_DS_ALT_HIGH:
+	case NRF_GPIO_DRIVE_H1 | GPIO_OPEN_SOURCE:
 		drive = NRF_GPIO_PIN_D0H1;
 		break;
-
 	default:
 		return -EINVAL;
 	}
 
-	if ((flags & GPIO_PUD_MASK) == GPIO_PUD_PULL_UP) {
-		pull = NRF_GPIO_PIN_PULLUP;
-	} else if ((flags & GPIO_PUD_MASK) == GPIO_PUD_PULL_DOWN) {
-		pull = NRF_GPIO_PIN_PULLDOWN;
-	} else {
-		pull = NRF_GPIO_PIN_NOPULL;
+	port_retain_clear(cfg, BIT(pin));
+
+	if (flags & GPIO_OUTPUT_INIT_HIGH) {
+		nrf_gpio_port_out_set(cfg->port, BIT(pin));
+	} else if (flags & GPIO_OUTPUT_INIT_LOW) {
+		nrf_gpio_port_out_clear(cfg->port, BIT(pin));
 	}
 
-	dir = ((flags & GPIO_DIR_MASK) == GPIO_DIR_OUT)
-	      ? NRF_GPIO_PIN_DIR_OUTPUT
-	      : NRF_GPIO_PIN_DIR_INPUT;
+	if (!use_gpiote(cfg)) {
+		nrf_gpio_pin_dir_t dir = (flags & GPIO_OUTPUT)
+				       ? NRF_GPIO_PIN_DIR_OUTPUT
+				       : NRF_GPIO_PIN_DIR_INPUT;
+		nrf_gpio_pin_input_t input = (flags & GPIO_INPUT)
+					   ? NRF_GPIO_PIN_INPUT_CONNECT
+					   : NRF_GPIO_PIN_INPUT_DISCONNECT;
 
-	input = (dir == NRF_GPIO_PIN_DIR_INPUT)
-		? NRF_GPIO_PIN_INPUT_CONNECT
-		: NRF_GPIO_PIN_INPUT_DISCONNECT;
+		nrf_gpio_reconfigure(abs_pin, &dir, &input, &pull, &drive, NULL);
 
-	if (access_op == GPIO_ACCESS_BY_PORT) {
-		from_pin = 0U;
-		to_pin   = 31U;
-	} else {
-		from_pin = pin;
-		to_pin   = pin;
+		goto end;
 	}
 
-	for (u8_t curr_pin = from_pin; curr_pin <= to_pin; ++curr_pin) {
-		int res;
+	/* Get the GPIOTE channel associated with this pin, if any. It needs
+	 * to be freed when the pin is reconfigured or disconnected.
+	 */
+	if (IS_ENABLED(CONFIG_GPIO_NRFX_INTERRUPT)) {
+		err = nrfx_gpiote_channel_get(cfg->gpiote, abs_pin, &ch);
+		free_ch = (err == 0);
+	}
 
-		nrf_gpio_cfg(NRF_GPIO_PIN_MAP(get_port_cfg(port)->port_num,
-					      curr_pin),
-			     dir, input, pull, drive, NRF_GPIO_PIN_NOSENSE);
+	if ((flags & (GPIO_INPUT | GPIO_OUTPUT)) == GPIO_DISCONNECTED) {
+		/* Ignore the error code. The pin may not have been used. */
+		(void)nrfx_gpiote_pin_uninit(cfg->gpiote, abs_pin);
+	} else {
+		/* Remove previously configured trigger when pin is reconfigured. */
+		if (IS_ENABLED(CONFIG_GPIO_NRFX_INTERRUPT)) {
+			nrfx_gpiote_trigger_config_t trigger_config = {
+				.trigger = NRFX_GPIOTE_TRIGGER_NONE,
+			};
+			nrfx_gpiote_input_pin_config_t input_pin_config = {
+				.p_trigger_config = &trigger_config,
+			};
 
-		WRITE_BIT(data->pin_int_en, curr_pin, flags & GPIO_INT);
-		WRITE_BIT(data->trig_edge, curr_pin, flags & GPIO_INT_EDGE);
-		WRITE_BIT(data->double_edge, curr_pin,
-			  flags & GPIO_INT_DOUBLE_EDGE);
-		WRITE_BIT(data->active_level, curr_pin,
-			  flags & GPIO_INT_ACTIVE_HIGH);
-		WRITE_BIT(data->inverted, curr_pin, flags & GPIO_POL_INV);
-
-		res = gpiote_pin_int_cfg(port, curr_pin);
-		if (res != 0) {
-			return res;
+			err = nrfx_gpiote_input_configure(cfg->gpiote,
+				abs_pin, &input_pin_config);
+			if (err < 0) {
+				goto end;
+			}
 		}
-	}
 
-	return 0;
-}
+		if (flags & GPIO_OUTPUT) {
+			nrfx_gpiote_output_config_t output_config = {
+				.drive = drive,
+				.input_connect = (flags & GPIO_INPUT)
+					       ? NRF_GPIO_PIN_INPUT_CONNECT
+					       : NRF_GPIO_PIN_INPUT_DISCONNECT,
+				.pull = pull,
+			};
 
-static int gpio_nrfx_write(struct device *port, int access_op,
-			   u32_t pin, u32_t value)
-{
-	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
-	struct gpio_nrfx_data *data = get_port_data(port);
+			err = nrfx_gpiote_output_configure(cfg->gpiote,
+				abs_pin, &output_config, NULL);
 
-	if (access_op == GPIO_ACCESS_BY_PORT) {
-		nrf_gpio_port_out_write(reg, value ^ data->inverted);
-	} else {
-		if ((value > 0) ^ ((BIT(pin) & data->inverted) != 0)) {
-			nrf_gpio_port_out_set(reg, BIT(pin));
+			port_retain_set(cfg, BIT(pin));
 		} else {
-			nrf_gpio_port_out_clear(reg, BIT(pin));
+			nrfx_gpiote_input_pin_config_t input_pin_config = {
+				.p_pull_config = &pull,
+			};
+
+			err = nrfx_gpiote_input_configure(cfg->gpiote,
+				abs_pin, &input_pin_config);
+		}
+
+		if (err < 0) {
+			goto end;
 		}
 	}
 
-	return 0;
+	if (IS_ENABLED(CONFIG_GPIO_NRFX_INTERRUPT) && free_ch) {
+#ifdef GPIOTE_FEATURE_FLAG
+		/* Fixed channel was used, no need to free. */
+		if (cfg->flags & GPIOTE_FLAG_FIXED_CHAN) {
+			goto end;
+		}
+#endif
+		err = nrfx_gpiote_channel_free(cfg->gpiote, ch);
+		__ASSERT_NO_MSG(err == 0);
+	}
+
+end:
+	return ret;
 }
 
-static int gpio_nrfx_read(struct device *port, int access_op,
-			  u32_t pin, u32_t *value)
+#ifdef CONFIG_GPIO_GET_CONFIG
+static int gpio_nrfx_pin_get_config(const struct device *port, gpio_pin_t pin,
+				    gpio_flags_t *flags)
 {
-	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
-	struct gpio_nrfx_data *data = get_port_data(port);
+	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
+	nrfx_gpiote_pin_t abs_pin = NRF_GPIO_PIN_MAP(cfg->port_num, pin);
 
-	u32_t dir = nrf_gpio_port_dir_read(reg);
-	u32_t port_in = nrf_gpio_port_in_read(reg) & ~dir;
-	u32_t port_out = nrf_gpio_port_out_read(reg) & dir;
-	u32_t port_val = (port_in | port_out) ^ data->inverted;
+	*flags = 0U;
 
-	if (access_op == GPIO_ACCESS_BY_PORT) {
-		*value = port_val;
-	} else {
-		*value = (port_val & BIT(pin)) ? 1 : 0;
+	nrf_gpio_pin_dir_t dir = nrf_gpio_pin_dir_get(abs_pin);
+
+	if (dir == NRF_GPIO_PIN_DIR_OUTPUT) {
+		*flags |= GPIO_OUTPUT;
+		*flags |= nrf_gpio_pin_out_read(abs_pin)
+			? GPIO_OUTPUT_INIT_HIGH
+			: GPIO_OUTPUT_INIT_LOW;
+	}
+
+	nrf_gpio_pin_input_t input = nrf_gpio_pin_input_get(abs_pin);
+
+	if (input == NRF_GPIO_PIN_INPUT_CONNECT) {
+		*flags |= GPIO_INPUT;
+	}
+
+	nrf_gpio_pin_pull_t pull = nrf_gpio_pin_pull_get(abs_pin);
+
+	switch (pull) {
+	case NRF_GPIO_PIN_PULLUP:
+		*flags |= GPIO_PULL_UP;
+		break;
+	case NRF_GPIO_PIN_PULLDOWN:
+		*flags |= GPIO_PULL_DOWN;
+		break;
+	default:
+		break;
+	}
+
+	nrf_gpio_pin_drive_t drive = nrf_gpio_pin_drive_get(abs_pin);
+
+	switch (drive) {
+	case NRF_GPIO_PIN_S0S1:
+		*flags |= NRF_GPIO_DRIVE_S0S1;
+		break;
+	case NRF_GPIO_PIN_S0H1:
+		*flags |= NRF_GPIO_DRIVE_S0H1;
+		break;
+	case NRF_GPIO_PIN_H0S1:
+		*flags |= NRF_GPIO_DRIVE_H0S1;
+		break;
+	case NRF_GPIO_PIN_H0H1:
+		*flags |= NRF_GPIO_DRIVE_H0H1;
+		break;
+	case NRF_GPIO_PIN_S0D1:
+		*flags |= NRF_GPIO_DRIVE_S0 | GPIO_OPEN_DRAIN;
+		break;
+	case NRF_GPIO_PIN_H0D1:
+		*flags |= NRF_GPIO_DRIVE_H0 | GPIO_OPEN_DRAIN;
+		break;
+	case NRF_GPIO_PIN_D0S1:
+		*flags |= NRF_GPIO_DRIVE_S1 | GPIO_OPEN_SOURCE;
+		break;
+	case NRF_GPIO_PIN_D0H1:
+		*flags |= NRF_GPIO_DRIVE_H1 | GPIO_OPEN_SOURCE;
+		break;
+	default:
+		break;
 	}
 
 	return 0;
 }
+#endif
 
-static int gpio_nrfx_manage_callback(struct device *port,
+static int gpio_nrfx_port_get_raw(const struct device *port,
+				  gpio_port_value_t *value)
+{
+	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
+
+	*value = nrf_gpio_port_in_read(reg);
+
+	return 0;
+}
+
+static int gpio_nrfx_port_set_masked_raw(const struct device *port,
+					 gpio_port_pins_t mask,
+					 gpio_port_value_t value)
+{
+	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
+
+	const uint32_t set_mask = value & mask;
+	const uint32_t clear_mask = (~set_mask) & mask;
+
+	port_retain_clear(get_port_cfg(port), mask);
+	nrf_gpio_port_out_set(reg, set_mask);
+	nrf_gpio_port_out_clear(reg, clear_mask);
+	port_retain_set(get_port_cfg(port), mask);
+	return 0;
+}
+
+static int gpio_nrfx_port_set_bits_raw(const struct device *port,
+				       gpio_port_pins_t mask)
+{
+	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
+
+	port_retain_clear(get_port_cfg(port), mask);
+	nrf_gpio_port_out_set(reg, mask);
+	port_retain_set(get_port_cfg(port), mask);
+	return 0;
+}
+
+static int gpio_nrfx_port_clear_bits_raw(const struct device *port,
+					 gpio_port_pins_t mask)
+{
+	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
+
+	port_retain_clear(get_port_cfg(port), mask);
+	nrf_gpio_port_out_clear(reg, mask);
+	port_retain_set(get_port_cfg(port), mask);
+	return 0;
+}
+
+static int gpio_nrfx_port_toggle_bits(const struct device *port,
+				      gpio_port_pins_t mask)
+{
+	NRF_GPIO_Type *reg = get_port_cfg(port)->port;
+	const uint32_t value = nrf_gpio_port_out_read(reg) ^ mask;
+	const uint32_t set_mask = value & mask;
+	const uint32_t clear_mask = (~value) & mask;
+
+	port_retain_clear(get_port_cfg(port), mask);
+	nrf_gpio_port_out_set(reg, set_mask);
+	nrf_gpio_port_out_clear(reg, clear_mask);
+	port_retain_set(get_port_cfg(port), mask);
+	return 0;
+}
+
+#ifdef CONFIG_GPIO_NRFX_INTERRUPT
+static nrfx_gpiote_trigger_t get_trigger(enum gpio_int_mode mode,
+					 enum gpio_int_trig trig)
+{
+	if (mode == GPIO_INT_MODE_LEVEL) {
+		return trig == GPIO_INT_TRIG_LOW ? NRFX_GPIOTE_TRIGGER_LOW :
+						   NRFX_GPIOTE_TRIGGER_HIGH;
+	}
+
+	return trig == GPIO_INT_TRIG_BOTH ? NRFX_GPIOTE_TRIGGER_TOGGLE :
+	       trig == GPIO_INT_TRIG_LOW  ? NRFX_GPIOTE_TRIGGER_HITOLO :
+					    NRFX_GPIOTE_TRIGGER_LOTOHI;
+}
+
+static int chan_alloc(const struct gpio_nrfx_cfg *cfg, gpio_pin_t pin, uint8_t *ch)
+{
+#ifdef GPIOTE_FEATURE_FLAG
+	if (cfg->flags & GPIOTE_FLAG_FIXED_CHAN) {
+		/* Currently fixed channel relation is only present in one instance (GPIOTE0 on
+		 * cpurad). The rules are following:
+		 * - GPIOTE0 can only be used with P1 (pins 4-11) and P2 (pins (0-11))
+		 * - P1: channel => pin - 4, e.g. P1.4 => channel 0, P1.5 => channel 1
+		 * - P2: channel => pin % 8, e.g. P2.0 => channel 0, P2.8 => channel 0
+		 */
+		int err = 0;
+
+		if (cfg->port_num == 1) {
+			if (pin < 4) {
+				err = -EINVAL;
+			} else {
+				*ch = pin - 4;
+			}
+		} else if (cfg->port_num == 2) {
+			*ch = pin & 0x7;
+		} else {
+			err = -EINVAL;
+		}
+
+		return err;
+	}
+#endif
+
+	return nrfx_gpiote_channel_alloc(cfg->gpiote, ch);
+}
+
+static int gpio_nrfx_pin_interrupt_configure(const struct device *port,
+					     gpio_pin_t pin,
+					     enum gpio_int_mode mode,
+					     enum gpio_int_trig trig)
+{
+	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
+	uint32_t abs_pin = NRF_GPIO_PIN_MAP(cfg->port_num, pin);
+	int err;
+	uint8_t ch;
+
+	if (!use_gpiote(cfg)) {
+		return -ENOTSUP;
+	}
+
+	if (mode == GPIO_INT_MODE_DISABLED) {
+		nrfx_gpiote_trigger_disable(cfg->gpiote, abs_pin);
+
+		return 0;
+	}
+
+#if NRF_GPIO_HAS_DETECT_MODE
+	nrf_gpio_port_detect_latch_set(cfg->port, cfg->latch_detect);
+#endif
+
+	nrfx_gpiote_trigger_config_t trigger_config = {
+		.trigger = get_trigger(mode, trig),
+	};
+	nrfx_gpiote_input_pin_config_t input_pin_config = {
+		.p_trigger_config = &trigger_config,
+	};
+
+	/* If edge mode is to be used and pin is not configured to use sense for
+	 * edge use IN event.
+	 */
+	if (!(BIT(pin) & cfg->edge_sense) &&
+	    (mode == GPIO_INT_MODE_EDGE) &&
+	    (nrf_gpio_pin_dir_get(abs_pin) == NRF_GPIO_PIN_DIR_INPUT)) {
+		err = nrfx_gpiote_channel_get(cfg->gpiote, abs_pin, &ch);
+		if (err == -EINVAL) {
+			err = chan_alloc(cfg, pin, &ch);
+			if (err < 0) {
+				return err;
+			}
+		}
+
+		trigger_config.p_in_channel = &ch;
+	} else {
+#ifdef GPIOTE_FEATURE_FLAG
+		if (cfg->flags & GPIOTE_FLAG_NO_PORT_EVT) {
+			return -ENOTSUP;
+		}
+#endif
+		/* If edge mode with channel was previously used and we are changing to sense or
+		 * level triggered, we must free the channel.
+		 */
+		err = nrfx_gpiote_channel_get(cfg->gpiote, abs_pin, &ch);
+		if (err == 0) {
+			err = nrfx_gpiote_channel_free(cfg->gpiote, ch);
+			__ASSERT_NO_MSG(err == 0);
+		}
+	}
+
+	err = nrfx_gpiote_input_configure(cfg->gpiote, abs_pin, &input_pin_config);
+	if (err < 0) {
+		return err;
+	}
+
+	nrfx_gpiote_trigger_enable(cfg->gpiote, abs_pin, true);
+
+	return 0;
+}
+
+static int gpio_nrfx_manage_callback(const struct device *port,
 				     struct gpio_callback *callback,
 				     bool set)
 {
 	return gpio_manage_callback(&get_port_data(port)->callbacks,
 				     callback, set);
 }
+#endif /* CONFIG_GPIO_NRFX_INTERRUPT */
 
-static int gpio_nrfx_pin_manage_callback(struct device *port,
-					 int access_op,
-					 u32_t pin,
-					 bool enable)
+#ifdef CONFIG_GPIO_GET_DIRECTION
+static int gpio_nrfx_port_get_direction(const struct device *port,
+					gpio_port_pins_t map,
+					gpio_port_pins_t *inputs,
+					gpio_port_pins_t *outputs)
 {
-	struct gpio_nrfx_data *data = get_port_data(port);
-	int res = 0;
-	u8_t from_pin;
-	u8_t to_pin;
-
-	if (access_op == GPIO_ACCESS_BY_PORT) {
-		from_pin = 0U;
-		to_pin   = 31U;
-	} else {
-		from_pin = pin;
-		to_pin   = pin;
-	}
-
-	for (u8_t curr_pin = from_pin; curr_pin <= to_pin; ++curr_pin) {
-		WRITE_BIT(data->int_en, curr_pin, enable);
-
-		res = gpiote_pin_int_cfg(port, curr_pin);
-		if (res != 0) {
-			return res;
-		}
-	}
-
-	return res;
-}
-
-static inline int gpio_nrfx_pin_enable_callback(struct device *port,
-						int access_op,
-						u32_t pin)
-{
-	return gpio_nrfx_pin_manage_callback(port, access_op, pin, true);
-}
-
-static inline int gpio_nrfx_pin_disable_callback(struct device *port,
-						 int access_op,
-						 u32_t pin)
-{
-	return gpio_nrfx_pin_manage_callback(port, access_op, pin, false);
-}
-
-static const struct gpio_driver_api gpio_nrfx_drv_api_funcs = {
-	.config = gpio_nrfx_config,
-	.write = gpio_nrfx_write,
-	.read = gpio_nrfx_read,
-	.manage_callback = gpio_nrfx_manage_callback,
-	.enable_callback = gpio_nrfx_pin_enable_callback,
-	.disable_callback = gpio_nrfx_pin_disable_callback
-};
-
-static inline u32_t get_level_pins(struct device *port)
-{
-	struct gpio_nrfx_data *data = get_port_data(port);
-
-	/* Take into consideration only pins that were configured to
-	 * trigger interrupts and have callback enabled.
-	 */
-	u32_t out = data->int_en & data->pin_int_en;
-
-	/* Exclude pins that trigger interrupts by edge. */
-	out &= ~data->trig_edge & ~data->double_edge;
-
-	/* The sequence above assumes that the sense field will be
-	 * configured only for these pins.  If anybody's modifying
-	 * PIN_CNF directly it won't work.
-	 */
-	return out;
-}
-
-static void cfg_level_pins(struct device *port)
-{
-	const struct gpio_nrfx_data *data = get_port_data(port);
 	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
-	u32_t pin = 0U;
-	u32_t bit = 1U << pin;
-	u32_t level_pins = get_level_pins(port);
+	NRF_GPIO_Type *reg = cfg->port;
 
-	/* Configure sense detection on all pins that use it. */
-	while (level_pins) {
-		if (level_pins & bit) {
-			u32_t abs_pin = NRF_GPIO_PIN_MAP(cfg->port_num, pin);
-			u32_t sense = sense_for_pin(data, pin);
+	map &= cfg->common.port_pin_mask;
 
-			nrf_gpio_cfg_sense_set(abs_pin, sense);
-			level_pins &= ~bit;
+	if (outputs != NULL) {
+		*outputs = map & nrf_gpio_port_dir_read(cfg->port);
+	}
+
+	if (inputs != NULL) {
+		*inputs = 0;
+		while (map) {
+			uint32_t pin = NRF_CTZ(map);
+			uint32_t pin_cnf = reg->PIN_CNF[pin];
+
+			/* Check if the pin has its input buffer connected. */
+			if (((pin_cnf & GPIO_PIN_CNF_INPUT_Msk) >>
+			     GPIO_PIN_CNF_INPUT_Pos) ==
+			    GPIO_PIN_CNF_INPUT_Connect) {
+				*inputs |= BIT(pin);
+			}
+
+			map &= ~BIT(pin);
 		}
-		++pin;
-		bit <<= 1;
-	}
-}
-
-/**
- * @brief Function for getting pins that triggered level interrupt.
- *
- * @param port Pointer to GPIO port device.
- *
- * @return Bitmask where 1 marks pin as trigger source.
- */
-static u32_t check_level_trigger_pins(struct device *port)
-{
-	struct gpio_nrfx_data *data = get_port_data(port);
-	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
-	u32_t level_pins = get_level_pins(port);
-	u32_t port_in = nrf_gpio_port_in_read(cfg->port);
-
-	/* Extract which pins after inversion, have logic level same as
-	 * interrupt trigger level.
-	 */
-	u32_t pin_states = ~(port_in ^ data->inverted ^ data->active_level);
-
-	/* Discard pins that aren't configured for level. */
-	u32_t out = pin_states & level_pins;
-
-	/* Disable sense detection on all pins that use it, whether
-	 * they appear to have triggered or not.  This ensures
-	 * nobody's requesting DETECT.
-	 */
-	u32_t pin = 0U;
-	u32_t bit = 1U << pin;
-
-	while (level_pins) {
-		if (level_pins & bit) {
-			u32_t abs_pin = NRF_GPIO_PIN_MAP(cfg->port_num, pin);
-
-			nrf_gpio_cfg_sense_set(abs_pin, NRF_GPIO_PIN_NOSENSE);
-			level_pins &= ~bit;
-		}
-		++pin;
-		bit <<= 1;
-	}
-
-	return out;
-}
-
-static inline void fire_callbacks(struct device *port, u32_t pins)
-{
-	gpio_fire_callbacks(&get_port_data(port)->callbacks, port, pins);
-}
-
-#ifdef CONFIG_GPIO_NRF_P0
-DEVICE_DECLARE(gpio_nrfx_p0);
-#endif
-#ifdef CONFIG_GPIO_NRF_P1
-DEVICE_DECLARE(gpio_nrfx_p1);
-#endif
-
-static void gpiote_event_handler(void)
-{
-	u32_t fired_triggers[GPIO_COUNT] = {0};
-	bool port_event = nrf_gpiote_event_is_set(NRF_GPIOTE_EVENTS_PORT);
-
-	if (port_event) {
-#ifdef CONFIG_GPIO_NRF_P0
-		fired_triggers[0] =
-			check_level_trigger_pins(DEVICE_GET(gpio_nrfx_p0));
-#endif
-#ifdef CONFIG_GPIO_NRF_P1
-		fired_triggers[1] =
-			check_level_trigger_pins(DEVICE_GET(gpio_nrfx_p1));
-#endif
-
-		/* Sense detect was disabled while checking pins so
-		 * DETECT should be deasserted.
-		 */
-		nrf_gpiote_event_clear(NRF_GPIOTE_EVENTS_PORT);
-	}
-
-	/* Handle interrupt from GPIOTE channels. */
-	for (size_t i = 0; i < GPIOTE_CH_NUM; i++) {
-		nrf_gpiote_events_t evt =
-			offsetof(NRF_GPIOTE_Type, EVENTS_IN[i]);
-
-		if (nrf_gpiote_int_is_enabled(BIT(i)) &&
-		    nrf_gpiote_event_is_set(evt)) {
-			u32_t abs_pin = nrf_gpiote_event_pin_get(i);
-			/* Divide absolute pin number to port and pin parts. */
-			fired_triggers[abs_pin / 32U] |= BIT(abs_pin % 32);
-			nrf_gpiote_event_clear(evt);
-		}
-	}
-
-#ifdef CONFIG_GPIO_NRF_P0
-	if (fired_triggers[0]) {
-		fire_callbacks(DEVICE_GET(gpio_nrfx_p0), fired_triggers[0]);
-	}
-#endif
-#ifdef CONFIG_GPIO_NRF_P1
-	if (fired_triggers[1]) {
-		fire_callbacks(DEVICE_GET(gpio_nrfx_p1), fired_triggers[1]);
-	}
-#endif
-
-	if (port_event) {
-		/* Reprogram sense to match current configuration.
-		 * This may cause DETECT to be re-asserted.
-		 */
-#ifdef CONFIG_GPIO_NRF_P0
-		cfg_level_pins(DEVICE_GET(gpio_nrfx_p0));
-#endif
-#ifdef CONFIG_GPIO_NRF_P1
-		cfg_level_pins(DEVICE_GET(gpio_nrfx_p1));
-#endif
-	}
-}
-
-static int gpio_nrfx_init(struct device *port)
-{
-	static bool gpio_initialized;
-
-	if (!gpio_initialized) {
-		gpio_initialized = true;
-		IRQ_CONNECT(DT_NORDIC_NRF_GPIOTE_GPIOTE_0_IRQ,
-			    DT_NORDIC_NRF_GPIOTE_GPIOTE_0_IRQ_PRIORITY,
-			    gpiote_event_handler, NULL, 0);
-
-		irq_enable(DT_NORDIC_NRF_GPIOTE_GPIOTE_0_IRQ);
-		nrf_gpiote_int_enable(NRF_GPIOTE_INT_PORT_MASK);
 	}
 
 	return 0;
 }
+#endif /* CONFIG_GPIO_GET_DIRECTION */
 
-#define GPIO_NRF_DEVICE(id)						\
-	static const struct gpio_nrfx_cfg gpio_nrfx_p##id##_cfg = {	\
-		.port = NRF_P##id,					\
-		.port_num = id						\
-	};								\
-									\
-	static struct gpio_nrfx_data gpio_nrfx_p##id##_data;		\
-									\
-	DEVICE_AND_API_INIT(gpio_nrfx_p##id,				\
-			    DT_NORDIC_NRF_GPIO_GPIO_##id##_LABEL,	\
-			    gpio_nrfx_init,				\
-			    &gpio_nrfx_p##id##_data,			\
-			    &gpio_nrfx_p##id##_cfg,			\
-			    POST_KERNEL,				\
-			    CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,	\
-			    &gpio_nrfx_drv_api_funcs)
+#if HSPADCTRL_SUPPORTED
+static bool has_hs_bias(const struct device *port)
+{
+	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
 
-#ifdef CONFIG_GPIO_NRF_P0
-GPIO_NRF_DEVICE(0);
+	return cfg->has_hs_bias;
+}
+
+static void set_hs_bias(const struct device *port)
+{
+	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
+
+	/* The GPIOHSPADCTRL shares base address with the GPIO port is belongs to */
+	NRF_GPIOHSPADCTRL_Type *reg = (NRF_GPIOHSPADCTRL_Type *)cfg->port;
+
+	nrf_gpiohspadctrl_hs_bias_set(reg, cfg->hs_bias);
+}
+#endif /* HSPADCTRL_SUPPORTED */
+
+#ifdef CONFIG_GPIO_NRFX_INTERRUPT
+/* Get port device from port id. */
+static const struct device *get_dev(uint32_t port_id)
+{
+	const struct device *dev = NULL;
+
+	#define GPIO_NRF_GET_DEV(i) \
+		else if (DT_INST_PROP(i, port) == port_id) { \
+			dev = DEVICE_DT_INST_GET(i); \
+		}
+
+	if (0) {
+	} /* Followed by else if from FOREACH macro. Done to avoid return statement in macro.  */
+	DT_INST_FOREACH_STATUS_OKAY(GPIO_NRF_GET_DEV)
+	#undef GPIO_NRF_GET_DEV
+
+	return dev;
+}
+
+static void nrfx_gpio_handler(nrfx_gpiote_pin_t abs_pin,
+			      nrfx_gpiote_trigger_t trigger,
+			      void *context)
+{
+	uint32_t pin = abs_pin;
+	uint32_t port_id = nrf_gpio_pin_port_number_extract(&pin);
+	const struct device *port = get_dev(port_id);
+
+	/* If given port is handled directly by nrfx driver it might not be enabled in DT. */
+	if (port == NULL) {
+		return;
+	}
+
+	struct gpio_nrfx_data *data = get_port_data(port);
+	sys_slist_t *list = &data->callbacks;
+
+	gpio_fire_callbacks(list, port, BIT(pin));
+}
+#endif /* CONFIG_GPIO_NRFX_INTERRUPT */
+
+#ifdef CONFIG_GPIO_NRFX_INTERRUPT
+/* Wrap nrfx IRQ handler to make native builds happy, as providing nrfx IRQ handler
+ * directly in IRQ_CONNECT causes complaints about mismatched types.
+ * Casting brings similar effect, however clashes with IRQ_CONNECT macro implementation
+ * for non-native builds.
+ */
+void gpio_nrfx_gpiote_irq_handler(void const *param)
+{
+	nrfx_gpiote_t *gpiote = (nrfx_gpiote_t *)param;
+
+	nrfx_gpiote_irq_handler(gpiote);
+}
 #endif
 
-#ifdef CONFIG_GPIO_NRF_P1
-GPIO_NRF_DEVICE(1);
+#define GPIOTE_IRQ_HANDLER_CONNECT(node_id)							\
+	NRF_DT_IRQ_CONNECT(									\
+		node_id,									\
+		gpio_nrfx_gpiote_irq_handler,							\
+		&GPIOTE_NRFX_INST_BY_NODE(node_id)						\
+	)
+
+#define GPIOTE_IRQ_DIRECT_DEFINE(node_id)							\
+	NRF_DT_IRQ_DIRECT_DEFINE(								\
+		node_id,									\
+		gpio_nrfx_gpiote_irq_handler,							\
+		&GPIOTE_NRFX_INST_BY_NODE(node_id)						\
+	)
+
+#ifdef CONFIG_GPIO_NRFX_INTERRUPT
+	DT_FOREACH_STATUS_OKAY(nordic_nrf_gpiote, GPIOTE_IRQ_DIRECT_DEFINE);
+#endif /* CONFIG_GPIO_NRFX_INTERRUPT */
+
+static int gpio_nrfx_pm_hook(const struct device *port, enum pm_device_action action)
+{
+	ARG_UNUSED(port);
+	ARG_UNUSED(action);
+	return 0;
+}
+
+static int gpio_nrfx_init(const struct device *port)
+{
+	const struct gpio_nrfx_cfg *cfg = get_port_cfg(port);
+	int err;
+
+#if HSPADCTRL_SUPPORTED
+	if (has_hs_bias(port)) {
+		set_hs_bias(port);
+	}
+#endif /* HSPADCTRL_SUPPORTED */
+
+	if (!use_gpiote(cfg)) {
+		goto pm_init;
+	}
+
+	if (nrfx_gpiote_init_check(cfg->gpiote)) {
+		goto pm_init;
+	}
+
+	err = nrfx_gpiote_init(cfg->gpiote, 0 /*not used*/);
+	if (err != 0) {
+		return -EIO;
+	}
+
+#ifdef CONFIG_GPIO_NRFX_INTERRUPT
+	nrfx_gpiote_global_callback_set(cfg->gpiote, nrfx_gpio_handler, NULL);
+	DT_FOREACH_STATUS_OKAY(nordic_nrf_gpiote, GPIOTE_IRQ_HANDLER_CONNECT);
+#endif /* CONFIG_GPIO_NRFX_INTERRUPT */
+
+pm_init:
+	return pm_device_driver_init(port, gpio_nrfx_pm_hook);
+}
+
+static DEVICE_API(gpio, gpio_nrfx_drv_api_funcs) = {
+	.pin_configure = gpio_nrfx_pin_configure,
+	.port_get_raw = gpio_nrfx_port_get_raw,
+	.port_set_masked_raw = gpio_nrfx_port_set_masked_raw,
+	.port_set_bits_raw = gpio_nrfx_port_set_bits_raw,
+	.port_clear_bits_raw = gpio_nrfx_port_clear_bits_raw,
+	.port_toggle_bits = gpio_nrfx_port_toggle_bits,
+#ifdef CONFIG_GPIO_NRFX_INTERRUPT
+	.pin_interrupt_configure = gpio_nrfx_pin_interrupt_configure,
+	.manage_callback = gpio_nrfx_manage_callback,
 #endif
+#ifdef CONFIG_GPIO_GET_DIRECTION
+	.port_get_direction = gpio_nrfx_port_get_direction,
+#endif
+#ifdef CONFIG_GPIO_GET_CONFIG
+	.pin_get_config = gpio_nrfx_pin_get_config,
+#endif
+};
+
+/* Device instantiation is done with node labels because 'port_num' is
+ * the peripheral number by SoC numbering. We therefore cannot use
+ * DT_INST APIs here without wider changes.
+ */
+
+#define USE_GPIOTE(id)						  \
+	COND_CODE_1(CONFIG_GPIO_NRFX_INTERRUPT,			  \
+		    (DT_INST_NODE_HAS_PROP(id, gpiote_instance)), \
+		    (0))
+
+#define GPIOTE_CHECK(id)						       \
+	COND_CODE_1(USE_GPIOTE(id),					       \
+		(BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(GPIOTE_PHANDLE(id)),     \
+			"Please enable GPIOTE instance for used GPIO port!")), \
+		())
+
+#define GPIOTE_REF(id) \
+	COND_CODE_1(USE_GPIOTE(id),				     \
+		    (&GPIOTE_NRFX_INST_BY_NODE(GPIOTE_PHANDLE(id))), \
+		    (NULL))
+
+#define GPIO_NRF_DEVICE(id)								\
+	GPIOTE_CHECK(id);								\
+	static struct gpio_nrfx_data gpio_nrfx_p##id##_data;				\
+	static const struct gpio_nrfx_cfg gpio_nrfx_p##id##_cfg = {			\
+		.common = GPIO_COMMON_CONFIG_FROM_DT_INST(id),				\
+		.port = _CONCAT(NRF_P, DT_INST_PROP(id, port)),				\
+		.gpiote = GPIOTE_REF(id),						\
+		.edge_sense = DT_INST_PROP_OR(id, sense_edge_mask, 0),			\
+		.port_num = DT_INST_PROP(id, port),					\
+		IF_ENABLED(NRF_GPIO_HAS_DETECT_MODE,					\
+			(.latch_detect = DT_INST_PROP(id, latch_detect),))		\
+		IF_ENABLED(GPIOTE_FEATURE_FLAG,						\
+			(.flags =							\
+			 (DT_PROP_OR(GPIOTE_PHANDLE(id), no_port_event, 0) ?		\
+			    GPIOTE_FLAG_NO_PORT_EVT : 0) |				\
+			 (DT_PROP_OR(GPIOTE_PHANDLE(id), fixed_channels_supported, 0) ?	\
+			  GPIOTE_FLAG_FIXED_CHAN : 0),)					\
+			)								\
+		IF_ENABLED(HSPADCTRL_SUPPORTED,						\
+			(.has_hs_bias = DT_INST_PROP(id, hspadctrl_supported),		\
+			 .hs_bias = DT_INST_PROP(id, hs_bias),)				\
+			)								\
+	};										\
+											\
+	PM_DEVICE_DT_INST_DEFINE(id, gpio_nrfx_pm_hook);				\
+											\
+	DEVICE_DT_INST_DEFINE(id, gpio_nrfx_init,					\
+			 PM_DEVICE_DT_INST_GET(id),					\
+			 &gpio_nrfx_p##id##_data,					\
+			 &gpio_nrfx_p##id##_cfg,					\
+			 PRE_KERNEL_1,							\
+			 CONFIG_GPIO_INIT_PRIORITY,					\
+			 &gpio_nrfx_drv_api_funcs);
+
+DT_INST_FOREACH_STATUS_OKAY(GPIO_NRF_DEVICE)

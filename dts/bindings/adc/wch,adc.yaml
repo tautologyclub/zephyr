@@ -1,0 +1,54 @@
+# Copyright (c) 2025 Michael Hope <michaelh@juju.nz>
+# SPDX-License-Identifier: Apache-2.0
+
+description: WCH CH32V00x ADC
+
+compatible: "wch,adc"
+
+include: [adc-controller.yaml, pinctrl-device.yaml]
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true
+
+  clocks:
+    required: true
+
+  vref-mv:
+    type: int
+    default: 3300
+    description: |
+      Reference voltage in mV. This is typically VDD.
+
+  channels:
+    type: int
+    min: 10
+    max: 18
+    required: true
+    description: |
+      Number of ADC channels. 10 on the CH32V003 and CH32V00x, 18 on
+      the CH32V20x/30x.
+
+  resolution:
+    type: int
+    min: 10
+    max: 12
+    required: true
+    description: |
+      Resolution of the ADC in bits. 10 on the CH32V003, 12 on the
+      CH32V00x and CH32V20x/30x.
+
+  pinctrl-0:
+    required: true
+
+  pinctrl-names:
+    required: true
+
+  "#io-channel-cells":
+    const: 1
+
+io-channel-cells:
+  - input

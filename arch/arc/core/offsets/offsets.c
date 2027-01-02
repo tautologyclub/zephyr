@@ -22,13 +22,15 @@
  * completeness.
  */
 
+#include <zephyr/kernel.h>
+#include <kernel_arch_data.h>
 #include <gen_offset.h>
-#include <kernel_structs.h>
 #include <kernel_offsets.h>
+#ifdef CONFIG_DSP_SHARING
+#include "../dsp/dsp_offsets.c"
+#endif
 
-GEN_OFFSET_SYM(_thread_arch_t, intlock_key);
 GEN_OFFSET_SYM(_thread_arch_t, relinquish_cause);
-GEN_OFFSET_SYM(_thread_arch_t, return_value);
 #ifdef CONFIG_ARC_STACK_CHECKING
 GEN_OFFSET_SYM(_thread_arch_t, k_stack_base);
 GEN_OFFSET_SYM(_thread_arch_t, k_stack_top);
@@ -38,7 +40,22 @@ GEN_OFFSET_SYM(_thread_arch_t, u_stack_top);
 #endif
 #endif
 
+#ifdef CONFIG_USERSPACE
+GEN_OFFSET_SYM(_thread_arch_t, priv_stack_start);
+#endif
+
+
 /* ARCv2-specific IRQ stack frame structure member offsets */
+#ifdef CONFIG_ARC_HAS_ACCL_REGS
+GEN_OFFSET_SYM(_isf_t, r58);
+#ifndef CONFIG_64BIT
+GEN_OFFSET_SYM(_isf_t, r59);
+#endif /* !CONFIG_64BIT */
+#endif
+#ifdef __Xvdsp
+GEN_OFFSET_SYM(_isf_t, r25);
+#endif
+GEN_OFFSET_SYM(_isf_t, r30);
 GEN_OFFSET_SYM(_isf_t, r0);
 GEN_OFFSET_SYM(_isf_t, r1);
 GEN_OFFSET_SYM(_isf_t, r2);
@@ -54,9 +71,11 @@ GEN_OFFSET_SYM(_isf_t, r11);
 GEN_OFFSET_SYM(_isf_t, r12);
 GEN_OFFSET_SYM(_isf_t, r13);
 GEN_OFFSET_SYM(_isf_t, blink);
+#ifdef CONFIG_ARC_HAS_ZOL
 GEN_OFFSET_SYM(_isf_t, lp_end);
 GEN_OFFSET_SYM(_isf_t, lp_start);
 GEN_OFFSET_SYM(_isf_t, lp_count);
+#endif /* CONFIG_ARC_HAS_ZOL */
 #ifdef CONFIG_CODE_DENSITY
 GEN_OFFSET_SYM(_isf_t, ei_base);
 GEN_OFFSET_SYM(_isf_t, ldi_base);
@@ -68,9 +87,14 @@ GEN_OFFSET_SYM(_isf_t, sec_stat);
 #endif
 GEN_OFFSET_SYM(_isf_t, status32);
 GEN_ABSOLUTE_SYM(___isf_t_SIZEOF, sizeof(_isf_t));
+/*
+ * size of the part of the IRQ stack frame saved by software on a regular IRQ.
+ * r30 must stay the last register of this part, the rest of the frame is
+ * saved by the processor.
+ */
+GEN_ABSOLUTE_SYM(___isf_t_sw_SIZEOF, offsetof(_isf_t, r30) + sizeof(uintptr_t));
 
 GEN_OFFSET_SYM(_callee_saved_t, sp);
-GEN_ABSOLUTE_SYM(___callee_saved_t_SIZEOF, sizeof(_callee_saved_t));
 
 GEN_OFFSET_SYM(_callee_saved_stack_t, r13);
 GEN_OFFSET_SYM(_callee_saved_stack_t, r14);
@@ -95,10 +119,10 @@ GEN_OFFSET_SYM(_callee_saved_stack_t, user_sp);
 GEN_OFFSET_SYM(_callee_saved_stack_t, user_sp);
 #endif
 #endif
+#if defined(CONFIG_ISA_ARCV3) && defined(CONFIG_THREAD_LOCAL_STORAGE) && !defined(__CCAC__)
 GEN_OFFSET_SYM(_callee_saved_stack_t, r30);
-#ifdef CONFIG_FP_SHARING
-GEN_OFFSET_SYM(_callee_saved_stack_t, r58);
-GEN_OFFSET_SYM(_callee_saved_stack_t, r59);
+#endif
+#ifdef CONFIG_FPU_SHARING
 GEN_OFFSET_SYM(_callee_saved_stack_t, fpu_status);
 GEN_OFFSET_SYM(_callee_saved_stack_t, fpu_ctrl);
 #ifdef CONFIG_FP_FPU_DA
@@ -107,10 +131,8 @@ GEN_OFFSET_SYM(_callee_saved_stack_t, dpfp2l);
 GEN_OFFSET_SYM(_callee_saved_stack_t, dpfp1h);
 GEN_OFFSET_SYM(_callee_saved_stack_t, dpfp1l);
 #endif
-
 #endif
-GEN_ABSOLUTE_SYM(___callee_saved_stack_t_SIZEOF, sizeof(_callee_saved_stack_t));
 
-GEN_ABSOLUTE_SYM(_K_THREAD_NO_FLOAT_SIZEOF, sizeof(struct k_thread));
+GEN_ABSOLUTE_SYM(___callee_saved_stack_t_SIZEOF, sizeof(_callee_saved_stack_t));
 
 GEN_ABS_SYM_END

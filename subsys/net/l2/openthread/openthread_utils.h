@@ -20,17 +20,21 @@ void dump_pkt(const char *str, struct net_pkt *pkt);
 #endif
 
 void add_ipv6_addr_to_zephyr(struct openthread_context *context);
-void add_ipv6_addr_to_ot(struct openthread_context *context);
-void add_ipv6_maddr_to_ot(struct openthread_context *context);
+void add_ipv6_addr_to_ot(struct openthread_context *context,
+			 const struct net_in6_addr *addr6);
+void add_ipv6_maddr_to_ot(struct openthread_context *context,
+			  const struct net_in6_addr *addr6);
 void add_ipv6_maddr_to_zephyr(struct openthread_context *context);
 void rm_ipv6_addr_from_zephyr(struct openthread_context *context);
 void rm_ipv6_maddr_from_zephyr(struct openthread_context *context);
+void update_ml_prefix_onlink(struct openthread_context *context);
 
 int pkt_list_add(struct openthread_context *context, struct net_pkt *pkt);
 struct net_pkt *pkt_list_peek(struct openthread_context *context);
 void pkt_list_remove_last(struct openthread_context *context);
+void pkt_list_remove_first(struct openthread_context *context);
 
-inline int pkt_list_is_full(struct openthread_context *context)
+static inline int pkt_list_is_full(struct openthread_context *context)
 {
 	return context->pkt_list_full;
 }

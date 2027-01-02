@@ -1,0 +1,25 @@
+/*
+ * Copyright (c) 2026 Shankar Sridhar
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&pinctrl {
+	uart0_default: uart0_default {
+		group1 {
+			pinmux = <UART0_TX_GPIO16>;
+			output-high;
+		};
+
+		group2 {
+			pinmux = <UART0_RX_GPIO17>;
+			bias-pull-up;
+		};
+	};
+
+	i2s_ws2812: i2s_ws2812 {
+		group1 {
+			pinmux = <I2S_O_SD_GPIO8>;
+			output-enable;
+		};
+	};
+};

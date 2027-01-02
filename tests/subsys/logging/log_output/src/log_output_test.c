@@ -9,19 +9,24 @@
  * @brief Test log message
  */
 
-#include <logging/log_output.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/logging/log_output.h>
 
-#include <tc_util.h>
+#include <zephyr/tc_util.h>
 #include <stdbool.h>
-#include <zephyr.h>
-#include <ztest.h>
+#include <zephyr/kernel.h>
+#include <zephyr/ztest.h>
 
 #define LOG_MODULE_NAME test
 LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 
-static u8_t mock_buffer[512];
-static u8_t log_output_buf[8];
-static u32_t mock_len;
+#define SNAME "src"
+#define DNAME "domain"
+#define TEST_STR "test"
+
+static uint8_t mock_buffer[512];
+static uint8_t log_output_buf[4];
+static uint32_t mock_len;
 
 static void reset_mock_buffer(void)
 {
@@ -29,17 +34,7 @@ static void reset_mock_buffer(void)
 	memset(mock_buffer, 0, sizeof(mock_buffer));
 }
 
-static void setup(void)
-{
-	reset_mock_buffer();
-}
-
-static void teardown(void)
-{
-
-}
-
-static int mock_output_func(u8_t *buf, size_t size, void *ctx)
+static int mock_output_func(uint8_t *buf, size_t size, void *ctx)
 {
 	memcpy(&mock_buffer[mock_len], buf, size);
 	mock_len += size;
@@ -50,109 +45,371 @@ static int mock_output_func(u8_t *buf, size_t size, void *ctx)
 LOG_OUTPUT_DEFINE(log_output, mock_output_func,
 		  log_output_buf, sizeof(log_output_buf));
 
-static void validate_output_string(const char *exp)
+ZTEST(test_log_output, test_no_flags)
 {
-	int len = strlen(exp);
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *exp_str = SNAME ": " TEST_STR "\r\n";
+	int err;
 
-	zassert_equal(len, mock_len, "Unexpected string length");
-	zassert_equal(0, memcmp(exp, mock_buffer, mock_len),
-			"Unxpected string");
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, 0, NULL, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, 0);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
 }
 
-static void log_output_string_varg(const struct log_output *log_output,
-		       struct log_msg_ids src_level, u32_t timestamp,
-		       u32_t flags, const char *fmt, ...)
+ZTEST(test_log_output, test_raw)
 {
-	va_list ap;
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *exp_str = TEST_STR;
+	int err;
 
-	va_start(ap, fmt);
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
 
-	log_output_string(log_output, src_level, timestamp, fmt, ap, flags);
+	log_output_process(&log_output, 0, NULL, SNAME, NULL, 0, LOG_LEVEL_INTERNAL_RAW_STRING,
+			   package, NULL, 0, 0);
 
-	va_end(ap);
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
 }
 
-void test_log_output_raw_string(void)
+ZTEST(test_log_output, test_no_flags_dname)
 {
-	const char *exp_str = "abc 1 3";
-	const char *exp_str2 = "abc efg 3\n\r";
-	struct log_msg_ids src_level = {
-		.level = LOG_LEVEL_INTERNAL_RAW_STRING,
-		.source_id = 0, /* not used as level indicates raw string. */
-		.domain_id = 0, /* not used as level indicates raw string. */
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *exp_str = DNAME "/" SNAME ": " TEST_STR "\r\n";
+	int err;
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, 0, DNAME, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, 0);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+ZTEST(test_log_output, test_level_flag)
+{
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *exp_str = "<inf> " DNAME "/" SNAME ": " TEST_STR "\r\n";
+	uint32_t flags = LOG_OUTPUT_FLAG_LEVEL;
+	int err;
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, 0, DNAME, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+ZTEST(test_log_output, test_ts_flag)
+{
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *exp_str = IS_ENABLED(CONFIG_LOG_TIMESTAMP_64BIT) ?
+		"[00000000000000000000] " DNAME "/" SNAME ": " TEST_STR "\r\n" :
+		"[0000000000] " DNAME "/" SNAME ": " TEST_STR "\r\n";
+	uint32_t flags = LOG_OUTPUT_FLAG_TIMESTAMP;
+	int err;
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, 0, DNAME, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+/* A raw timestamp with its top bit set prints as an unsigned number of the
+ * timestamp's own width. With a format that did not match log_timestamp_t,
+ * 64-bit targets that keep 32-bit values sign-extended in registers (RV64)
+ * printed 2147483648 as 18446744071562067968.
+ */
+ZTEST(test_log_output, test_ts_flag_high_bit)
+{
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+#ifdef CONFIG_LOG_TIMESTAMP_64BIT
+	const log_timestamp_t timestamp = UINT64_C(1) << 63;
+	static const char *exp_str =
+		"[09223372036854775808] " DNAME "/" SNAME ": " TEST_STR "\r\n";
+#else
+	const log_timestamp_t timestamp = UINT32_C(1) << 31;
+	static const char *exp_str = "[2147483648] " DNAME "/" SNAME ": " TEST_STR "\r\n";
+#endif
+	uint32_t flags = LOG_OUTPUT_FLAG_TIMESTAMP;
+	int err;
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, timestamp, DNAME, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+ZTEST(test_log_output, test_format_ts)
+{
+#ifdef CONFIG_LOG_OUTPUT_FORMAT_DATE_TIMESTAMP
+#define TIMESTAMP_STR "[1970-01-01 00:00:01.000,000] "
+#elif defined(CONFIG_LOG_OUTPUT_FORMAT_ISO8601_TIMESTAMP)
+#define TIMESTAMP_STR "[1970-01-01T00:00:01,000000Z] "
+#else
+#define TIMESTAMP_STR "[00:00:01.000,000] "
+#endif
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *exp_str = TIMESTAMP_STR DNAME "/" SNAME ": " TEST_STR "\r\n";
+	uint32_t flags = LOG_OUTPUT_FLAG_TIMESTAMP | LOG_OUTPUT_FLAG_FORMAT_TIMESTAMP;
+	int err;
+
+	log_output_timestamp_freq_set(1000000);
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, 1000000, DNAME, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	printk("%s", mock_buffer);
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+ZTEST(test_log_output, test_format_ts_64)
+{
+	if (!IS_ENABLED(CONFIG_LOG_TIMESTAMP_64BIT) ||
+	    IS_ENABLED(CONFIG_LOG_OUTPUT_FORMAT_DATE_TIMESTAMP) ||
+	    IS_ENABLED(CONFIG_LOG_OUTPUT_FORMAT_ISO8601_TIMESTAMP) ||
+	    IS_ENABLED(CONFIG_LOG_OUTPUT_FORMAT_CUSTOM_TIMESTAMP)) {
+		/* Large timestamps are only checked against the default
+		 * HH:MM:SS format. The date/iso8601 formats convert through
+		 * time_t, which is 32-bit with some C libraries and cannot
+		 * represent the value used here.
+		 */
+		return;
+	}
+
+#ifdef CONFIG_LOG_OUTPUT_FORMAT_LINUX_TIMESTAMP
+#define TIMESTAMP64_STR "[4294967297.000000] "
+#else
+#define TIMESTAMP64_STR "[1193046:28:17.000,000] "
+#endif
+	char __aligned(sizeof(void *)) package[256];
+	static const char *exp_str = TIMESTAMP64_STR DNAME "/" SNAME ": " TEST_STR "\r\n";
+	uint32_t flags = LOG_OUTPUT_FLAG_TIMESTAMP | LOG_OUTPUT_FLAG_FORMAT_TIMESTAMP;
+	int err;
+
+	log_output_timestamp_freq_set(1000000);
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	/* 2^32 + 1 seconds, i.e. one second past the point where a uint32_t
+	 * seconds counter wraps (~136 years). Must not be truncated to 32 bits.
+	 */
+	log_output_process(&log_output, (log_timestamp_t)((UINT64_C(0x100000000) + 1) * 1000000),
+			   DNAME, SNAME, NULL, 0, LOG_LEVEL_INF, package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+ZTEST(test_log_output, test_ts_to_us)
+{
+	log_output_timestamp_freq_set(1000000);
+
+	zassert_equal(log_output_timestamp_to_us(1000), 1000);
+
+	log_output_timestamp_freq_set(32768);
+
+	zassert_equal(log_output_timestamp_to_us(10), 305);
+}
+
+static bool use_func_prefix(uint8_t level)
+{
+	switch (level) {
+	case LOG_LEVEL_ERR:
+		return IS_ENABLED(CONFIG_LOG_FUNC_NAME_PREFIX_ERR);
+	case LOG_LEVEL_WRN:
+		return IS_ENABLED(CONFIG_LOG_FUNC_NAME_PREFIX_WRN);
+	case LOG_LEVEL_INF:
+		return IS_ENABLED(CONFIG_LOG_FUNC_NAME_PREFIX_INF);
+	case LOG_LEVEL_DBG:
+		return IS_ENABLED(CONFIG_LOG_FUNC_NAME_PREFIX_DBG);
+	default:
+		return false;
+	}
+}
+
+ZTEST(test_log_output, test_levels)
+{
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *const level_strs[] = {
+		"<err>",
+		"<wrn>",
+		"<inf>",
+		"<dbg>"
 	};
+	uint8_t levels[] = {LOG_LEVEL_ERR, LOG_LEVEL_WRN, LOG_LEVEL_INF, LOG_LEVEL_DBG};
+	uint32_t flags = LOG_OUTPUT_FLAG_LEVEL;
+	char exp_str[128];
+	int err;
 
-	log_output_string_varg(&log_output, src_level, 0, 0,
-			       "abc %d %d", 1, 3);
-	/* test if log_output flushed correct string */
-	validate_output_string(exp_str);
+	ARRAY_FOR_EACH(levels, i) {
+		int slen;
 
-	reset_mock_buffer();
+		reset_mock_buffer();
 
-	/* Test adding \r after new line feed */
-	log_output_string_varg(&log_output, src_level, 0, 0,
-			       "abc %s %d\n", "efg", 3);
-	/* test if log_output flushed correct string */
-	validate_output_string(exp_str2);
+		if (use_func_prefix(levels[i])) {
+			slen = sprintf(exp_str, "%s %s.%s: %s\r\n",
+				level_strs[i], SNAME, __func__, TEST_STR);
+			err = cbprintf_package(package, sizeof(package), 0,
+						"%s: " TEST_STR, __func__);
+		} else {
+			slen = sprintf(exp_str, "%s %s: %s\r\n", level_strs[i], SNAME, TEST_STR);
+			err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+		}
+		zassert_true(err > 0);
+
+		log_output_process(&log_output, 0, NULL, SNAME, NULL, 0, levels[i],
+				   package, NULL, 0, flags);
+
+		mock_buffer[mock_len] = '\0';
+		zassert_equal(mock_len, slen);
+		zassert_str_equal(exp_str, mock_buffer, "exp:%s, got:%s", exp_str, mock_buffer);
+	}
 }
 
-void test_log_output_string(void)
+ZTEST(test_log_output, test_colors)
 {
-	const char *exp_str = STRINGIFY(LOG_MODULE_NAME) ".abc 1 3\r\n";
-	const char *exp_str_lvl =
-			"<dbg> " STRINGIFY(LOG_MODULE_NAME) ".abc 1 3\r\n";
-	const char *exp_str_timestamp =
-			"[00123456] " STRINGIFY(LOG_MODULE_NAME) ".abc 1 3\r\n";
-	const char *exp_str_no_crlf = STRINGIFY(LOG_MODULE_NAME) ".abc 1 3";
-	struct log_msg_ids src_level = {
-		.level = LOG_LEVEL_DBG,
-		.source_id = log_const_source_id(
-				&LOG_ITEM_CONST_DATA(LOG_MODULE_NAME)),
-		.domain_id = CONFIG_LOG_DOMAIN_ID,
+#define LOG_COLOR_CODE_DEFAULT "\x1B[0m"
+#define LOG_COLOR_CODE_RED     "\x1B[1;31m"
+#define LOG_COLOR_CODE_GREEN   "\x1B[1;32m"
+#define LOG_COLOR_CODE_YELLOW  "\x1B[1;33m"
+#define LOG_COLOR_CODE_BLUE    "\x1B[1;34m"
+
+#ifdef CONFIG_LOG_BACKEND_SHOW_COLOR
+#define LOG_COLOR_ERR          LOG_COLOR_CODE_RED
+#define LOG_COLOR_WRN          LOG_COLOR_CODE_YELLOW
+#define LOG_COLOR_INF          LOG_COLOR_CODE_GREEN
+#define LOG_COLOR_DBG          LOG_COLOR_CODE_BLUE
+#else
+#define LOG_COLOR_ERR          LOG_COLOR_CODE_DEFAULT
+#define LOG_COLOR_WRN          LOG_COLOR_CODE_DEFAULT
+#define LOG_COLOR_INF          LOG_COLOR_CODE_DEFAULT
+#define LOG_COLOR_DBG          LOG_COLOR_CODE_DEFAULT
+#endif /* CONFIG_LOG_BACKEND_SHOW_COLOR */
+
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	static const char *const color_strs[] = {
+		LOG_COLOR_ERR,
+		LOG_COLOR_WRN,
+		LOG_COLOR_INF,
+		LOG_COLOR_DBG
 	};
+	static const char *const level_strs[] = {
+		"<err>",
+		"<wrn>",
+		"<inf>",
+		"<dbg>"
+	};
+	uint8_t levels[] = {LOG_LEVEL_ERR, LOG_LEVEL_WRN, LOG_LEVEL_INF, LOG_LEVEL_DBG};
+	uint32_t flags = LOG_OUTPUT_FLAG_LEVEL | LOG_OUTPUT_FLAG_COLORS;
+	char exp_str[128];
+	int err;
 
-	log_output_string_varg(&log_output, src_level, 0,
-				0 /* no flags */,
-				"abc %d %d", 1, 3);
-	/* test if log_output flushed correct string */
-	validate_output_string(exp_str);
+	ARRAY_FOR_EACH(levels, i) {
+		int slen;
 
-	reset_mock_buffer();
+		if (use_func_prefix(levels[i])) {
+			slen = sprintf(exp_str, "%s%s %s.%s: %s%s\r\n",
+				color_strs[i], level_strs[i], SNAME, __func__, TEST_STR,
+				LOG_COLOR_CODE_DEFAULT);
+			err = cbprintf_package(package, sizeof(package), 0,
+						"%s: " TEST_STR, __func__);
+			zassert_true(err >= 0);
+		} else {
+			slen = sprintf(exp_str, "%s%s %s: %s%s\r\n",
+				color_strs[i], level_strs[i], SNAME, TEST_STR,
+				LOG_COLOR_CODE_DEFAULT);
+			err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+			zassert_true(err >= 0);
+		}
+		reset_mock_buffer();
 
-	/* Test that LOG_OUTPUT_FLAG_LEVEL adds log level prefix. */
-	log_output_string_varg(&log_output, src_level, 0,
-				LOG_OUTPUT_FLAG_LEVEL,
-				"abc %d %d", 1, 3);
-	/* test if log_output flushed correct string */
-	validate_output_string(exp_str_lvl);
+		log_output_process(&log_output, 0, NULL, SNAME, NULL, 0, levels[i],
+				   package, NULL, 0, flags);
 
-	reset_mock_buffer();
-
-	/* Test that LOG_OUTPUT_FLAG_TIMESTAMP adds timestamp. */
-	log_output_string_varg(&log_output, src_level, 123456,
-				LOG_OUTPUT_FLAG_TIMESTAMP,
-				"abc %d %d", 1, 3);
-	/* test if log_output flushed correct string */
-	validate_output_string(exp_str_timestamp);
-
-	reset_mock_buffer();
-
-	/* Test that LOG_OUTPUT_FLAG_CRLF_NONE adds no crlf */
-	log_output_string_varg(&log_output, src_level, 0,
-				LOG_OUTPUT_FLAG_CRLF_NONE,
-				"abc %d %d", 1, 3);
-	/* test if log_output flushed correct string */
-	validate_output_string(exp_str_no_crlf);
+		mock_buffer[mock_len] = '\0';
+		zassert_equal(mock_len, slen);
+		zassert_str_equal(exp_str, mock_buffer, "exp:%s got:%s", exp_str, mock_buffer);
+	}
 }
 
-/*test case main entry*/
-void test_main(void)
+ZTEST(test_log_output, test_thread_id)
 {
-	ztest_test_suite(test_log_message,
-		ztest_unit_test_setup_teardown(test_log_output_raw_string,
-					       setup, teardown),
-		ztest_unit_test_setup_teardown(test_log_output_string,
-					       setup, teardown)
-		);
-	ztest_run_test_suite(test_log_message);
+	if (!IS_ENABLED(CONFIG_LOG_THREAD_ID_PREFIX)) {
+		return;
+	}
+
+	char exp_str[256];
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+
+	k_tid_t tid = k_current_get();
+	const char *name = k_thread_name_get(tid);
+	int prio = k_thread_priority_get(tid);
+
+	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
+		sprintf(exp_str, "<err> [%3d %s] src: Test\r\n", prio, name);
+	} else {
+		sprintf(exp_str, "<err> [%3d %p] src: Test\r\n", prio, tid);
+	}
+
+	uint32_t flags = LOG_OUTPUT_FLAG_LEVEL | LOG_OUTPUT_FLAG_THREAD;
+	int err;
+
+	err = cbprintf_package(package, sizeof(package), 0, "Test");
+	zassert_true(err > 0);
+
+	log_output_process(&log_output, 0, NULL, SNAME, k_current_get(), 0, 1,
+			   package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	printk("%s", mock_buffer);
+	zassert_str_equal(exp_str, mock_buffer);
 }
+
+ZTEST(test_log_output, test_skip_src)
+{
+	char __aligned(Z_LOG_MSG_ALIGNMENT) package[256];
+	const char exp_str[] = TEST_STR "\r\n";
+	uint32_t flags = LOG_OUTPUT_FLAG_SKIP_SOURCE;
+	int err;
+
+	err = cbprintf_package(package, sizeof(package), 0, TEST_STR);
+	zassert_true(err > 0);
+
+	reset_mock_buffer();
+	log_output_process(&log_output, 0, NULL, SNAME, NULL, 0, LOG_LEVEL_INF,
+			   package, NULL, 0, flags);
+
+	mock_buffer[mock_len] = '\0';
+	zassert_str_equal(exp_str, mock_buffer);
+}
+
+static void before(void *notused)
+{
+	reset_mock_buffer();
+}
+
+ZTEST_SUITE(test_log_output, NULL, NULL, before, NULL, NULL);

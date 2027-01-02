@@ -1,0 +1,39 @@
+/*
+ * Copyright (c) 2024 TOKITA Hiroshi
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	test {
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		test_i2s: i2s@11112222 {
+			compatible = "vnd,i2s";
+			reg = <0x11112222 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			test_i2s_mpxxdtyy: mpxxdtyy@0 {
+				compatible = "st,mpxxdtyy";
+				reg = <0>;
+			};
+
+			test_i2s_max98357a: max98357a@1 {
+				compatible = "maxim,max98357a";
+				reg = <1>;
+				sdmode-gpios = <&test_gpio 0 0>;
+				gain-gpios = <&test_gpio 1 0>;
+			};
+		};
+
+		test_gpio: gpio@deadbeef {
+			compatible = "vnd,gpio";
+			reg = <0xdeadbeef 0x1000>;
+			gpio-controller;
+			#gpio-cells = <0x2>;
+			status = "okay";
+		};
+	};
+};

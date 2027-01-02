@@ -4,44 +4,76 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-
-#include <i2c.h>
-#include <dt-bindings/i2c/i2c.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/i2c/i2c_nrfx_twim.h>
+#include <zephyr/dt-bindings/i2c/i2c.h>
+#include <zephyr/pm/device.h>
+#include <zephyr/pm/device_runtime.h>
+#include <zephyr/drivers/pinctrl.h>
+#include <soc.h>
 #include <nrfx_twim.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/linker/devicetree_regions.h>
+#include <dmm.h>
 
-#define LOG_DOMAIN "i2c_nrfx_twim"
-#define LOG_LEVEL CONFIG_I2C_LOG_LEVEL
-#include <logging/log.h>
-LOG_MODULE_REGISTER(i2c_nrfx_twim);
+#include <zephyr/logging/log.h>
+#include <zephyr/irq.h>
+
+#include "i2c_nrfx_twim_common.h"
+
+LOG_MODULE_REGISTER(i2c_nrfx_twim, CONFIG_I2C_LOG_LEVEL);
 
 struct i2c_nrfx_twim_data {
+	nrfx_twim_t twim;
 	struct k_sem transfer_sync;
 	struct k_sem completion_sync;
-	volatile nrfx_err_t res;
+	volatile int res;
+	uint8_t *buf_ptr;
 };
 
-struct i2c_nrfx_twim_config {
-	nrfx_twim_t twim;
-};
-
-static inline struct i2c_nrfx_twim_data *get_dev_data(struct device *dev)
+int i2c_nrfx_twim_exclusive_access_acquire(const struct device *dev, k_timeout_t timeout)
 {
-	return dev->driver_data;
+	struct i2c_nrfx_twim_data *dev_data = dev->data;
+	int ret;
+
+	ret = k_sem_take(&dev_data->transfer_sync, timeout);
+
+	if (ret == 0) {
+		(void)pm_device_runtime_get(dev);
+	}
+
+	return ret;
 }
 
-static inline
-const struct i2c_nrfx_twim_config *get_dev_config(struct device *dev)
+void i2c_nrfx_twim_exclusive_access_release(const struct device *dev)
 {
-	return dev->config->config_info;
+	struct i2c_nrfx_twim_data *dev_data = dev->data;
+
+	(void)pm_device_runtime_put(dev);
+
+	k_sem_give(&dev_data->transfer_sync);
 }
 
-static int i2c_nrfx_twim_transfer(struct device *dev, struct i2c_msg *msgs,
-				  u8_t num_msgs, u16_t addr)
+static int i2c_nrfx_twim_transfer(const struct device *dev,
+				  struct i2c_msg *msgs,
+				  uint8_t num_msgs, uint16_t addr)
 {
+	DEVICE_DT_ASSUME_ANY(dev, nordic_nrf_twim);
+
+	struct i2c_nrfx_twim_data *dev_data = dev->data;
+	const struct i2c_nrfx_twim_common_config *dev_config = dev->config;
 	int ret = 0;
+	uint8_t *msg_buf = dev_config->msg_buf;
+	uint16_t msg_buf_used = 0;
+	uint16_t msg_buf_size = dev_config->msg_buf_size;
+	uint8_t *buf;
+	uint16_t buf_len;
+	uint8_t *dma_buf;
 
-	k_sem_take(&(get_dev_data(dev)->transfer_sync), K_FOREVER);
-	nrfx_twim_enable(&get_dev_config(dev)->twim);
+	(void)i2c_nrfx_twim_exclusive_access_acquire(dev, K_FOREVER);
+
+	/* Dummy take on completion_sync sem to be sure that it is empty */
+	k_sem_take(&dev_data->completion_sync, K_NO_WAIT);
 
 	for (size_t i = 0; i < num_msgs; i++) {
 		if (I2C_MSG_ADDR_10_BITS & msgs[i].flags) {
@@ -49,164 +81,244 @@ static int i2c_nrfx_twim_transfer(struct device *dev, struct i2c_msg *msgs,
 			break;
 		}
 
-		nrfx_twim_xfer_desc_t cur_xfer = {
-			.p_primary_buf  = msgs[i].buf,
-			.primary_length = msgs[i].len,
-			.address	= addr,
-			.type		= (msgs[i].flags & I2C_MSG_READ) ?
-					  NRFX_TWIM_XFER_RX : NRFX_TWIM_XFER_TX
-		};
+		bool dma_accessible = nrf_dma_accessible_check(&dev_data->twim, msgs[i].buf);
 
-		nrfx_err_t res = nrfx_twim_xfer(&get_dev_config(dev)->twim,
-					       &cur_xfer,
-					       (msgs[i].flags & I2C_MSG_STOP) ?
-					       0 : NRFX_TWIM_FLAG_TX_NO_STOP);
-		if (res != NRFX_SUCCESS) {
-			if (res == NRFX_ERROR_BUSY) {
-				ret = -EBUSY;
-				break;
-			} else {
-				ret = -EIO;
+		/* This fragment needs to be merged with the next one if:
+		 * - it is not the last fragment
+		 * - it does not end a bus transaction
+		 * - the next fragment does not start a bus transaction
+		 * - the direction of the next fragment is the same as this one
+		 */
+		bool concat_next = ((i + 1) < num_msgs)
+				&& !(msgs[i].flags & I2C_MSG_STOP)
+				&& !(msgs[i + 1].flags & I2C_MSG_RESTART)
+				&& ((msgs[i].flags & I2C_MSG_READ)
+				    == (msgs[i + 1].flags & I2C_MSG_READ));
+
+		/* If we need to concatenate the next message, or we've
+		 * already committed to concatenate this message, or its buffer
+		 * is not accessible by DMA, add it to the internal driver
+		 * buffer after verifying there's room.
+		 */
+		if (concat_next || (msg_buf_used != 0) || !dma_accessible) {
+			if ((msg_buf_used + msgs[i].len) > msg_buf_size) {
+				LOG_ERR("Need to use the internal driver "
+					"buffer but its size is insufficient "
+					"(%u + %u > %u). "
+					"Adjust the zephyr,concat-buf-size or "
+					"zephyr,flash-buf-max-size property "
+					"(the one with greater value) in the "
+					"\"%s\" node.",
+					msg_buf_used, msgs[i].len,
+					msg_buf_size, dev->name);
+				ret = -ENOSPC;
 				break;
 			}
+			if (!(msgs[i].flags & I2C_MSG_READ)) {
+				memcpy(msg_buf + msg_buf_used,
+				       msgs[i].buf,
+				       msgs[i].len);
+			}
+			msg_buf_used += msgs[i].len;
 		}
 
-		k_sem_take(&(get_dev_data(dev)->completion_sync), K_FOREVER);
-		res = get_dev_data(dev)->res;
-		if (res != NRFX_SUCCESS) {
-			LOG_ERR("Error %d occurred for message %d", res, i);
+		if (concat_next) {
+			continue;
+		}
+
+		if (msg_buf_used == 0) {
+			buf = msgs[i].buf;
+			buf_len = msgs[i].len;
+		} else {
+			buf = msg_buf;
+			buf_len = msg_buf_used;
+		}
+
+		if (msgs[i].flags & I2C_MSG_READ) {
+			ret = dmm_buffer_in_prepare(dev_config->mem_reg, buf, buf_len,
+							(void **)&dma_buf);
+		} else {
+			ret = dmm_buffer_out_prepare(dev_config->mem_reg, buf, buf_len,
+							(void **)&dma_buf);
+		}
+
+		if (ret < 0) {
+			LOG_ERR("Failed to prepare buffer: %d", ret);
+			return ret;
+		}
+
+		dev_data->buf_ptr = buf;
+
+		ret = i2c_nrfx_twim_msg_transfer(dev, msgs[i].flags, dma_buf, buf_len, addr);
+		if (ret < 0) {
+			break;
+		}
+
+		ret = k_sem_take(&dev_data->completion_sync, I2C_TRANSFER_TIMEOUT);
+		if (ret != 0) {
+			/* Whatever the frequency, completion_sync should have
+			 * been given by the event handler.
+			 *
+			 * If it hasn't, it's probably due to an hardware issue
+			 * on the I2C line, for example a short between SDA and
+			 * GND.
+			 * This is issue has also been when trying to use the
+			 * I2C bus during MCU internal flash erase.
+			 *
+			 * In many situation, a retry is sufficient.
+			 * However, some time the I2C device get stuck and need
+			 * help to recover.
+			 * Therefore we always call i2c_nrfx_twim_recover_bus()
+			 * to make sure everything has been done to restore the
+			 * bus from this error.
+			 */
+			(void)i2c_nrfx_twim_recover_bus(dev);
+			ret = -ETIMEDOUT;
+			break;
+		}
+
+		if (dev_data->res < 0) {
 			ret = -EIO;
 			break;
 		}
+
+		/* If concatenated messages were I2C_MSG_READ type, then
+		 * content of concatenation buffer has to be copied back into
+		 * buffers provided by user. */
+		if ((msgs[i].flags & I2C_MSG_READ) && (buf == msg_buf)) {
+			int j = i;
+
+			while (msg_buf_used >= msgs[j].len) {
+				msg_buf_used -= msgs[j].len;
+				memcpy(msgs[j].buf,
+				       msg_buf + msg_buf_used,
+				       msgs[j].len);
+				j--;
+			}
+
+		}
+
+		msg_buf_used = 0;
 	}
 
-	nrfx_twim_disable(&get_dev_config(dev)->twim);
-	k_sem_give(&(get_dev_data(dev)->transfer_sync));
+	i2c_nrfx_twim_exclusive_access_release(dev);
 
 	return ret;
 }
 
-static void event_handler(nrfx_twim_evt_t const *p_event, void *p_context)
+static void event_handler(nrfx_twim_event_t const *p_event, void *p_context)
 {
-	struct device *dev = p_context;
-	struct i2c_nrfx_twim_data *dev_data = get_dev_data(dev);
+	const struct device *dev = p_context;
+	struct i2c_nrfx_twim_data *dev_data = dev->data;
+	const struct i2c_nrfx_twim_common_config *config = dev->config;
+
+	if (p_event->xfer_desc.type == NRFX_TWIM_XFER_TX) {
+		dmm_buffer_out_release(config->mem_reg,
+			(void **)&p_event->xfer_desc.p_primary_buf);
+	} else {
+		dmm_buffer_in_release(config->mem_reg, dev_data->buf_ptr,
+			p_event->xfer_desc.primary_length,
+			p_event->xfer_desc.p_primary_buf);
+	}
 
 	switch (p_event->type) {
 	case NRFX_TWIM_EVT_DONE:
-		dev_data->res = NRFX_SUCCESS;
+		dev_data->res = 0;
 		break;
 	case NRFX_TWIM_EVT_ADDRESS_NACK:
-		dev_data->res = NRFX_ERROR_DRV_TWI_ERR_ANACK;
+		dev_data->res = -EFAULT;
 		break;
 	case NRFX_TWIM_EVT_DATA_NACK:
-		dev_data->res = NRFX_ERROR_DRV_TWI_ERR_DNACK;
+		dev_data->res = -EAGAIN;
 		break;
 	default:
-		dev_data->res = NRFX_ERROR_INTERNAL;
+		dev_data->res = -EIO;
 		break;
 	}
 
 	k_sem_give(&dev_data->completion_sync);
 }
 
-static int i2c_nrfx_twim_configure(struct device *dev, u32_t dev_config)
+static int i2c_nrfx_twim_init(const struct device *dev)
 {
-	nrfx_twim_t const *inst = &(get_dev_config(dev)->twim);
+	DEVICE_DT_ASSUME_ANY(dev, nordic_nrf_twim);
 
-	if (I2C_ADDR_10_BITS & dev_config) {
-		return -EINVAL;
-	}
+	struct i2c_nrfx_twim_data *data = dev->data;
 
-	switch (I2C_SPEED_GET(dev_config)) {
-	case I2C_SPEED_STANDARD:
-		nrf_twim_frequency_set(inst->p_twim, NRF_TWIM_FREQ_100K);
-		break;
-	case I2C_SPEED_FAST:
-		nrf_twim_frequency_set(inst->p_twim, NRF_TWIM_FREQ_400K);
-		break;
-	default:
-		LOG_ERR("unsupported speed");
-		return -EINVAL;
-	}
+	k_sem_init(&data->transfer_sync, 1, 1);
+	k_sem_init(&data->completion_sync, 0, 1);
 
-	return 0;
+	return i2c_nrfx_twim_common_init(dev);
 }
 
-static const struct i2c_driver_api i2c_nrfx_twim_driver_api = {
+#ifdef CONFIG_DEVICE_DEINIT_SUPPORT
+static int i2c_nrfx_twim_deinit(const struct device *dev)
+{
+	DEVICE_DT_ASSUME_ANY(dev, nordic_nrf_twim);
+
+	return i2c_nrfx_twim_common_deinit(dev);
+}
+#endif
+
+static DEVICE_API(i2c, i2c_nrfx_twim_driver_api) = {
 	.configure = i2c_nrfx_twim_configure,
-	.transfer  = i2c_nrfx_twim_transfer,
+	.transfer = i2c_nrfx_twim_transfer,
+#ifdef CONFIG_I2C_RTIO
+	.iodev_submit = i2c_iodev_submit_fallback,
+#endif
+	.recover_bus = i2c_nrfx_twim_recover_bus,
 };
 
-static int init_twim(struct device *dev, const nrfx_twim_config_t *config)
-{
-
-	nrfx_err_t result = nrfx_twim_init(&get_dev_config(dev)->twim, config,
-					   event_handler, dev);
-	if (result != NRFX_SUCCESS) {
-		LOG_ERR("Failed to initialize device: %s",
-			    dev->config->name);
-		return -EBUSY;
-	}
-
-	return 0;
-}
-
-#define I2C_NRFX_TWIM_INVALID_FREQUENCY  ((nrf_twim_frequency_t)-1)
-#define I2C_NRFX_TWIM_FREQUENCY(bitrate)				       \
-	 (bitrate == I2C_BITRATE_STANDARD ? NRF_TWIM_FREQ_100K		       \
-	: bitrate == 250000               ? NRF_TWIM_FREQ_250K		       \
-	: bitrate == I2C_BITRATE_FAST     ? NRF_TWIM_FREQ_400K		       \
-					  : I2C_NRFX_TWIM_INVALID_FREQUENCY)
-
-#define I2C_NRFX_TWIM_DEVICE(idx)					       \
-	BUILD_ASSERT_MSG(						       \
-		I2C_NRFX_TWIM_FREQUENCY(				       \
-			DT_NORDIC_NRF_I2C_I2C_##idx##_CLOCK_FREQUENCY)	       \
-		!= I2C_NRFX_TWIM_INVALID_FREQUENCY,			       \
-		"Wrong I2C " #idx " frequency setting in dts");		       \
-	static int twim_##idx##_init(struct device *dev)		       \
-	{								       \
-		IRQ_CONNECT(DT_NORDIC_NRF_I2C_I2C_##idx##_IRQ,		       \
-			    DT_NORDIC_NRF_I2C_I2C_##idx##_IRQ_PRIORITY,	       \
-			    nrfx_isr, nrfx_twim_##idx##_irq_handler, 0);       \
-		const nrfx_twim_config_t config = {			       \
-			.scl       = DT_NORDIC_NRF_I2C_I2C_##idx##_SCL_PIN,    \
-			.sda       = DT_NORDIC_NRF_I2C_I2C_##idx##_SDA_PIN,    \
-			.frequency = I2C_NRFX_TWIM_FREQUENCY(		       \
-				DT_NORDIC_NRF_I2C_I2C_##idx##_CLOCK_FREQUENCY) \
-		};							       \
-		return init_twim(dev, &config);				       \
-	}								       \
-	static struct i2c_nrfx_twim_data twim_##idx##_data = {		       \
-		.transfer_sync = Z_SEM_INITIALIZER(                           \
-			twim_##idx##_data.transfer_sync, 1, 1),                \
-		.completion_sync = Z_SEM_INITIALIZER(                         \
-			twim_##idx##_data.completion_sync, 0, 1)               \
-	};								       \
-	static const struct i2c_nrfx_twim_config twim_##idx##z_config = {       \
-		.twim = NRFX_TWIM_INSTANCE(idx)				       \
-	};								       \
-	DEVICE_AND_API_INIT(twim_##idx,					       \
-			    DT_NORDIC_NRF_I2C_I2C_##idx##_LABEL,	       \
-			    twim_##idx##_init,				       \
-			    &twim_##idx##_data,				       \
-			    &twim_##idx##z_config,			       \
-			    POST_KERNEL,				       \
-			    CONFIG_I2C_INIT_PRIORITY,			       \
-			    &i2c_nrfx_twim_driver_api)
-
-#ifdef CONFIG_I2C_0_NRF_TWIM
-I2C_NRFX_TWIM_DEVICE(0);
+#if DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf_twim)
+#define DT_DRV_COMPAT nordic_nrf_twim
 #endif
 
-#ifdef CONFIG_I2C_1_NRF_TWIM
-I2C_NRFX_TWIM_DEVICE(1);
-#endif
+#define I2C_NRFX_TWIM_DEVICE(inst)							      \
+	NRF_DT_CHECK_NODE_HAS_PINCTRL_SLEEP(DT_DRV_INST(inst));				      \
+	NRF_DT_CHECK_NODE_HAS_REQUIRED_MEMORY_REGIONS(DT_DRV_INST(inst));		      \
+	BUILD_ASSERT(I2C_FREQUENCY(inst) != I2C_NRFX_TWIM_INVALID_FREQUENCY,		      \
+		     "Wrong I2C " #inst " frequency setting in dts");			      \
+	static struct i2c_nrfx_twim_data twim_##inst##_data;				      \
+	static struct i2c_nrfx_twim_common_config twim_##inst##z_config;		      \
+	NRF_DT_INST_IRQ_DIRECT_DEFINE(							      \
+		inst,									      \
+		nrfx_twim_irq_handler,							      \
+		&CONCAT(twim_, inst, _data.twim)					      \
+	)										      \
+	static void pre_init##inst(void)						      \
+	{										      \
+		twim_##inst##z_config.twim = &twim_##inst##_data.twim;			      \
+		twim_##inst##_data.twim.p_twim = (NRF_TWIM_Type *)DT_INST_REG_ADDR(inst);     \
+		NRF_DT_INST_IRQ_CONNECT(						      \
+			inst,								      \
+			nrfx_twim_irq_handler,						      \
+			&CONCAT(twim_, inst, _data.twim)				      \
+		)									      \
+	}										      \
+	IF_ENABLED(USES_MSG_BUF(inst),							      \
+		(static uint8_t twim_##inst##_msg_buf[MSG_BUF_SIZE(inst)]		      \
+		 DMM_MEMORY_SECTION(DT_DRV_INST(inst));))				      \
+	PINCTRL_DT_INST_DEFINE(inst);							      \
+	static struct i2c_nrfx_twim_common_config twim_##inst##z_config = {		      \
+		.twim_config =								      \
+			{								      \
+				.skip_gpio_cfg = true,					      \
+				.skip_psel_cfg = true,					      \
+				.frequency = I2C_FREQUENCY(inst),			      \
+			},								      \
+		.event_handler = event_handler,						      \
+		.msg_buf_size = MSG_BUF_SIZE(inst),					      \
+		.pre_init = pre_init##inst,						      \
+		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(inst),				      \
+		IF_ENABLED(USES_MSG_BUF(inst),						      \
+			(.msg_buf = twim_##inst##_msg_buf,))				      \
+		.max_transfer_size = MAX_TRANSFER_SIZE(inst),				      \
+		.mem_reg = DMM_DEV_TO_REG(DT_DRV_INST(inst)),				      \
+	};										      \
+	PM_DEVICE_DT_INST_DEFINE(inst, twim_nrfx_pm_action, I2C_PM_ISR_SAFE(inst));	      \
+	I2C_DEVICE_DT_INST_DEINIT_DEFINE(inst, i2c_nrfx_twim_init, i2c_nrfx_twim_deinit,      \
+					 PM_DEVICE_DT_INST_GET(inst), &twim_##inst##_data,    \
+					 &twim_##inst##z_config, POST_KERNEL,		      \
+					 CONFIG_I2C_INIT_PRIORITY, &i2c_nrfx_twim_driver_api) \
 
-#ifdef CONFIG_I2C_2_NRF_TWIM
-I2C_NRFX_TWIM_DEVICE(2);
-#endif
-
-#ifdef CONFIG_I2C_3_NRF_TWIM
-I2C_NRFX_TWIM_DEVICE(3);
-#endif
+DT_INST_FOREACH_STATUS_OKAY(I2C_NRFX_TWIM_DEVICE)

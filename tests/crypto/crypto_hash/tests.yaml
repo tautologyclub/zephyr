@@ -1,0 +1,19 @@
+tests:
+  crypto.hash.mbedtls_shim:
+    platform_allow:
+      - native_sim
+      - nucleo_u575zi_q
+      - rpi_pico2/rp2350a/m33_0
+    integration_platforms:
+      - native_sim
+      - nucleo_u575zi_q
+    extra_args: EXTRA_CONF_FILE=prj_mtls_shim.conf
+    tags: crypto
+  crypto.hash:
+    filter: dt_chosen_enabled("zephyr,crypto-hash")
+    integration_platforms:
+      - esp32_devkitc/esp32/procpu
+      - nucleo_h753zi
+      - kit_psc3m5_evk
+      - it82xx2_evb
+    tags: crypto

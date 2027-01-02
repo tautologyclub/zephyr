@@ -1,0 +1,23 @@
+# Copyright (c) 2022 Andreas Sandberg
+# SPDX-License-Identifier: Apache-2.0
+
+description: Solomon Systech SSD1680 296x176 EPD display controller
+
+compatible: "solomon,ssd1680"
+
+include: solomon,ssd16xx-common.yaml
+
+properties:
+  ram-ping-pong-mode2:
+    type: boolean
+    description:
+      Enable RAM ping-pong for display mode 2 by setting F[6] in the
+      display option register.
+
+  source-output-s8-s167:
+    type: boolean
+    description: |
+      Use source outputs S8 to S167 instead of S0 to S175 by setting B[7]
+      in the Display Update Control 1 register. Needed for panels whose
+      first line is wired to S8, on which the image is otherwise shifted
+      by 8 pixels and the last 8 lines show uninitialized RAM.

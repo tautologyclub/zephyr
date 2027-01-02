@@ -1,0 +1,43 @@
+common:
+  filter: dt_chosen_enabled("zephyr,entropy") and CONFIG_ENTROPY_HAS_DRIVER and
+    not CONFIG_NATIVE_LIBC
+  tags:
+    - posix
+    - c_lib_ext
+  # The default platforms that have an entropy driver
+  platform_scope:
+    - native_sim
+    - qemu_cortex_m0
+  integration_platforms:
+    - qemu_cortex_m0
+tests:
+  portability.posix.c_lib_ext:
+    extra_configs:
+      - CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE=256
+  portability.posix.c_lib_ext.armclang_std_libc:
+    toolchain_allow: armclang
+    extra_configs:
+      - CONFIG_ARMCLANG_STD_LIBC=y
+  portability.posix.c_lib_ext.arcmwdtlib:
+    toolchain_allow: arcmwdt
+    extra_configs:
+      - CONFIG_ARCMWDT_LIBC=y
+  portability.posix.c_lib_ext.minimal:
+    extra_configs:
+      - CONFIG_MINIMAL_LIBC=y
+      - CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE=256
+  portability.posix.c_lib_ext.newlib:
+    arch_exclude:
+      - posix
+    toolchain_exclude:
+      - zephyr/gnu
+      - zephyr/llvm
+      - hexagon
+    filter: TOOLCHAIN_HAS_NEWLIB == 1
+    extra_configs:
+      - CONFIG_NEWLIB_LIBC=y
+  portability.posix.c_lib_ext.picolibc:
+    tags: picolibc
+    filter: CONFIG_PICOLIBC_SUPPORTED
+    extra_configs:
+      - CONFIG_PICOLIBC=y

@@ -1,13 +1,10 @@
-# Kconfig.debug - Debug Options
+# Debug Options
 
-#
 # Copyright (c) 2016 Intel Corporation.
-#
 # SPDX-License-Identifier: Apache-2.0
-#
 
 menuconfig NET_LOG
-	bool "Enable network stack logging and debugging"
+	bool "Network stack logging and debugging"
 	select LOG
 	help
 	  Enable logging in various parts of the network stack.
@@ -82,12 +79,6 @@ module = NET_CONN
 module-dep = NET_LOG
 module-str = Log level for UDP/TCP connection handling
 module-help = Enables UDP/TCP connection debug messages.
-source "subsys/net/Kconfig.template.log_config.net"
-
-module = NET_ROUTE
-module-dep = NET_LOG
-module-str = Log level for route management
-module-help = Enables routing engine debug messages.
 source "subsys/net/Kconfig.template.log_config.net"
 
 endif # NET_RAW_MODE

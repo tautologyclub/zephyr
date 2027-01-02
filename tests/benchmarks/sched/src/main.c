@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <zephyr.h>
-#include <misc/printk.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
 #include <wait_q.h>
 #include <ksched.h>
 
@@ -13,29 +13,20 @@
  * of specific low level scheduling primitives independent of overhead
  * from application or API abstractions.  It works very simply: a main
  * thread creates a "partner" thread at a higher priority, the partner
- * then sleeps using z_pend_curr_irqlock().  From this initial
+ * then sleeps using z_pend_curr().  From this initial
  * state:
  *
- * 1. The main thread calls z_unpend_first_thread()
+ * 1. The main thread calls z_unpend_first_thread_locked()
  * 2. The main thread calls z_ready_thread()
  * 3. The main thread calls k_yield()
  *    (the kernel switches to the partner thread)
- * 4. The partner thread then runs and calls z_pend_curr_irqlock() again
+ * 4. The partner thread then runs and calls z_pend_curr() again
  *    (the kernel switches to the main thread)
  * 5. The main thread returns from k_yield()
  *
  * It then iterates this many times, reporting timestamp latencies
  * between each numbered step and for the whole cycle, and a running
  * average for all cycles run.
- *
- * Note that because this involves no timer interaction (except, on
- * some architectures, k_cycle_get_32()), it works correctly when run
- * in qemu using the -icount argument, which can produce 100%
- * deterministic behavior (not cycle-exact hardware simulation, but
- * exactly N instructions per simulated nanosecond).  You can enable
- * for "make run" using an environment variable:
- *
- * export QEMU_EXTRA_FLAGS="-icount shift=0,align=off,sleep=off"
  */
 
 #define N_RUNS 1000
@@ -44,6 +35,15 @@
 
 static K_THREAD_STACK_DEFINE(partner_stack, 1024);
 static struct k_thread partner_thread;
+
+#if (CONFIG_MP_MAX_NUM_CPUS > 1)
+static struct k_thread busy_thread[CONFIG_MP_MAX_NUM_CPUS - 1];
+
+#define BUSY_THREAD_STACK_SIZE  (1024 + CONFIG_TEST_EXTRA_STACK_SIZE)
+
+static K_THREAD_STACK_ARRAY_DEFINE(busy_thread_stack, CONFIG_MP_MAX_NUM_CPUS - 1,
+				   BUSY_THREAD_STACK_SIZE);
+#endif /* (CONFIG_MP_MAX_NUM_CPUS > 1) */
 
 _wait_q_t waitq;
 
@@ -56,11 +56,13 @@ enum {
 	NUM_STAMP_STATES
 };
 
-u32_t stamps[NUM_STAMP_STATES];
+uint32_t stamps[NUM_STAMP_STATES];
+
+static struct k_spinlock lock;
 
 static inline int _stamp(int state)
 {
-	u32_t t;
+	uint32_t t;
 
 	/* In theory the TSC has much lower overhead and higher
 	 * precision.  In practice it's VERY jittery in recent qemu
@@ -88,15 +90,33 @@ static void partner_fn(void *arg1, void *arg2, void *arg3)
 	printk("Running %p\n", k_current_get());
 
 	while (true) {
-		unsigned int key = irq_lock();
+		k_spinlock_key_t  key = k_spin_lock(&lock);
 
-		z_pend_curr_irqlock(key, &waitq, K_FOREVER);
+		z_pend_curr(&lock, key, &waitq, K_FOREVER);
 		stamp(PARTNER_AWAKE_PENDING);
 	}
 }
 
-void main(void)
+#if (CONFIG_MP_MAX_NUM_CPUS > 1)
+static void busy_thread_entry(void *arg1, void *arg2, void *arg3)
 {
+	while (true) {
+	}
+}
+#endif /* (CONFIG_MP_MAX_NUM_CPUS > 1) */
+
+int main(void)
+{
+#if (CONFIG_MP_MAX_NUM_CPUS > 1)
+	/* Spawn busy threads that will execute on the other cores */
+	for (uint32_t i = 0; i < CONFIG_MP_MAX_NUM_CPUS - 1; i++) {
+		k_thread_create(&busy_thread[i], busy_thread_stack[i],
+				BUSY_THREAD_STACK_SIZE, busy_thread_entry,
+				NULL, NULL, NULL,
+				K_HIGHEST_THREAD_PRIO, 0, K_NO_WAIT);
+	}
+#endif /* (CONFIG_MP_MAX_NUM_CPUS > 1) */
+
 	z_waitq_init(&waitq);
 
 	int main_prio = k_thread_priority_get(k_current_get());
@@ -105,17 +125,19 @@ void main(void)
 	k_tid_t th = k_thread_create(&partner_thread, partner_stack,
 				     K_THREAD_STACK_SIZEOF(partner_stack),
 				     partner_fn, NULL, NULL, NULL,
-				     partner_prio, 0, 0);
+				     partner_prio, 0, K_NO_WAIT);
 
 	/* Let it start running and pend */
-	k_sleep(100);
+	k_sleep(K_MSEC(100));
 
-	u64_t tot = 0U;
-	u32_t runs = 0U;
+	uint64_t tot = 0U;
+	uint32_t runs = 0U;
 
 	for (int i = 0; i < N_RUNS + N_SETTLE; i++) {
 		stamp(UNPENDING);
-		z_unpend_first_thread(&waitq);
+		LOCK_SCHED_SPINLOCK {
+			z_unpend_first_thread_locked(&waitq);
+		}
 		stamp(UNPENDED_READYING);
 		z_ready_thread(th);
 		stamp(READIED_YIELDING);
@@ -129,7 +151,7 @@ void main(void)
 		k_yield();
 		stamp(YIELDED);
 
-		u32_t avg, whole = stamps[4] - stamps[0];
+		uint32_t avg, whole = stamps[4] - stamps[0];
 
 		if (++runs > N_SETTLE) {
 			/* Only compute averages after the first ~10
@@ -145,7 +167,7 @@ void main(void)
 		}
 
 		/* For reference, an unmodified HEAD on qemu_x86 with
-		 * !USERSPACE and SCHED_DUMB and using -icount
+		 * !USERSPACE and SCHED_SIMPLE and using -icount
 		 * shift=0,sleep=off,align=off, I get results of:
 		 *
 		 * unpend 132 ready 257 switch 278 pend 321 tot 988 (avg 900)
@@ -158,4 +180,5 @@ void main(void)
 		       whole, avg);
 	}
 	printk("fin\n");
+	return 0;
 }

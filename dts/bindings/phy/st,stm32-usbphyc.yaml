@@ -1,28 +1,36 @@
-#
 # Copyright (c) 2018, Yannis Damigos
-#
 # SPDX-License-Identifier: Apache-2.0
-#
----
-title: STM32 USB HS PHY
-version: 0.1
 
-description: >
-    This binding gives a base representation of the STM32 USB HS PHY controller
+title: STM32 USB HS PHY controller (USBPHYC)
 
-inherits:
-    !include phy.yaml
+description: |
+  USB High-Speed PHY controller as found in various STM32 series.
+
+  Control registers are implemented directly in the RCC MMIO interface.
+
+compatible: "st,stm32-usbphyc"
+
+include: phy-controller.yaml
 
 properties:
-    compatible:
-      constraint: "st,stm32-usbphyc"
+  clocks:
+    required: true
 
-    reg:
-      type: array
-      description: address and length of the usb phy control register set
-      generation: define
-      category: required
+  clock-names:
+    required: true
+    enum:
+      - "gate"
+      - "mux"
+      - "fsel"
+    description: |
+      Up to three clock cells are accepted:
+      - "gate": clock gate in front of the USBPHYC PLL clock input
+      - "mux": clock mux selecting source used as USBPHYC PLL clock
+      - "fsel": USBPHYC PLL clock frequency selection
+                (applicable only when this is configured at RCC level)
 
-    "phy-cells":
-      description: should be 0
-...
+      Refer to the Reference Manual applicable for your product to find
+      which cells should be provided for proper operation.
+
+  "#phy-cells":
+    const: 0

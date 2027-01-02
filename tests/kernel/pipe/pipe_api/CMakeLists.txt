@@ -1,8 +1,12 @@
-# SPDX-License-Identifier: Apache-2.0
+cmake_minimum_required(VERSION 3.28.0)
 
-cmake_minimum_required(VERSION 3.13.1)
-include($ENV{ZEPHYR_BASE}/cmake/app/boilerplate.cmake NO_POLICY_SCOPE)
-project(pipe_api)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 
-FILE(GLOB app_sources src/*.c)
-target_sources(app PRIVATE ${app_sources})
+project(app)
+
+target_sources(app
+  PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/basic.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/stress.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/concurrency.c
+)

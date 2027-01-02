@@ -1,0 +1,14 @@
+# Copyright (c) 2023 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Bosch BMA42x 3-axis acceleration sensors in I2C mode.  See more info at:
+  https://www.bosch-sensortec.com/products/motion-sensors/accelerometers/
+
+  This binding is for the BMA42x family (e.g. BMA422, BMA423). The BMA400
+  has a different register map and is NOT supported: use the
+  "bosch,bma400" compatible instead.
+
+compatible: "bosch,bma4xx"
+
+include: [sensor-device.yaml, i2c-device.yaml, "bosch,bma4xx-common.yaml"]

@@ -1,0 +1,376 @@
+common:
+  tags: llext
+  filter: not CONFIG_SOC_FAMILY_ESPRESSIF_APPCPU_TARGET
+  platform_exclude:
+    # platforms with active issues
+    - numaker_pfm_m487        # See #63167
+    - s32z2xxdc2/s32z270/rtu0 # See commit 18a0660
+    - s32z2xxdc2/s32z270/rtu1 # See commit 18a0660
+    # platforms that are always skipped by the runtime filter
+    - qemu_cortex_m0
+    - qemu_xtensa/dc233c/mmu
+  extra_configs:
+    - arch:arm64:CONFIG_LLEXT_HEAP_SIZE=128
+    - arch:arm64:CONFIG_LLEXT_EXT_HEAP_SIZE=64
+  extra_conf_files:
+    - prj.conf
+  min_ram: 172                # Size on arm: max: 145, min: 79
+  min_flash: 172              # Size on arm: max: 140, min: 105
+
+tests:
+  # While there is in practice no value in compiling subsys/llext/*.c
+  # without actually running it to load some extension, let's keep it in
+  # good shape and ready to be used by additional architectures in the
+  # future.
+  llext.loader_build:
+    integration_platforms:
+      - qemu_cortex_a9          # ARM Cortex-A9 (ARMv7-A ISA)
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an383              # ARM Cortex-M0+ (ARMv6-M ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - mps2/an521/cpu0         # ARM Cortex-M33 (ARMv8-M ISA)
+    build_only: true
+    # MIPS missing endianness and float ABI, native missing 32-bit flags
+    filter: not CONFIG_MIPS and not CONFIG_ARCH_POSIX
+
+  # Run the suite with all combinations of core Kconfig options for the LLEXT
+  # subsystem (storage type, ELF type, MPU/MMU etc). To focus on LLEXT issues,
+  # most tests include no_mem_protection.conf, which disables memory protection
+  # hardware completely.
+  #
+  # Heap types, SLID linking, device IDs by hash and the semihost loader have no
+  # ISA-specific code: their scenarios run on one platform per architecture, plus
+  # a Harvard one where the heap layout matters. Relocations are covered on every
+  # platform by the storage and memory protection scenarios.
+  llext.readonly:
+    integration_platforms:
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an383              # ARM Cortex-M0+ (ARMv6-M ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - mps2/an521/cpu0         # ARM Cortex-M33 (ARMv8-M ISA)
+    arch_allow:
+      - arm
+      - xtensa
+      - riscv
+      - arc
+      - x86
+      - openrisc
+      - hexagon
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_VENEERS=y
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_RODATA_NO_RELOC=y
+  llext.readonly.memblk:
+    platform_allow:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - qemu_xtensa/dc233c      # Xtensa ISA
+      - qemu_riscv64            # 64-bit pointers
+      - qemu_arc/qemu_arc_em
+      - nsim/nsim_em            # Harvard memory layout
+      - qemu_x86
+      - qemu_or1k
+      - qemu_hexagon/qemu_hexagon_virt
+    integration_platforms:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - qemu_xtensa/dc233c      # Xtensa ISA
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_RODATA_NO_RELOC=y
+      - CONFIG_LLEXT_HEAP_MEMBLK=y
+  llext.readonly_mpu:
+    integration_platforms:
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an383              # ARM Cortex-M0+ (ARMv6-M ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - mps2/an521/cpu0         # ARM Cortex-M33 (ARMv8-M ISA)
+    arch_allow:
+      - arm # Currently not supported on RISC-V
+      - xtensa
+      - arc
+      - hexagon
+    filter: CONFIG_ARCH_HAS_USERSPACE
+    extra_configs:
+      - CONFIG_USERSPACE=y
+      - CONFIG_LLEXT_VENEERS=y
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - arch:hexagon:CONFIG_HEXAGON_MMU=y
+      - arch:hexagon:CONFIG_LLEXT_HEAP_SIZE=128
+  llext.readonly_mpu.memblk:
+    integration_platforms:
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an383              # ARM Cortex-M0+ (ARMv6-M ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - mps2/an521/cpu0         # ARM Cortex-M33 (ARMv8-M ISA)
+    arch_allow:
+      - arm # Currently not supported on RISC-V
+      - xtensa
+      - arc
+      - hexagon
+    filter: CONFIG_ARCH_HAS_USERSPACE
+    extra_configs:
+      - CONFIG_USERSPACE=y
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_HEAP_MEMBLK=y
+      - CONFIG_LLEXT_EXT_HEAP_SIZE=64
+      - CONFIG_LLEXT_HEAP_MEMBLK_BLOCK_SIZE=8192
+      - arch:hexagon:CONFIG_HEXAGON_MMU=y
+  # Writable storage under an MPU, running the extension in a user-mode
+  # thread: the counterpart of the readonly_mpu cases above for targets
+  # that copy the extension into RAM instead of running it in place.
+  # Only RISC-V does that today.
+  llext.writable_mpu:
+    filter: CONFIG_ARCH_HAS_USERSPACE and CONFIG_RISCV_PMP
+    integration_platforms:
+      - qemu_riscv32
+    extra_configs:
+      - CONFIG_USERSPACE=y
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+      - CONFIG_LLEXT_TYPE_ELF_RELOCATABLE=y
+      # RISC-V runs the loaded extension from RAM, so the extension heap must
+      # stay executable. Data-execution prevention installs a locked catch-all
+      # PMP entry that makes all RAM non-executable, so it must be off here.
+      - CONFIG_PMP_DATA_EXECUTION_PREVENTION=n
+  # A coarse PMP granularity keeps the extension text from being used in place
+  # in the ELF buffer, so it is copied while detached sections stay in place.
+  llext.writable_mpu.pmp_granularity_128:
+    filter: CONFIG_ARCH_HAS_USERSPACE and CONFIG_RISCV_PMP
+    integration_platforms:
+      - qemu_riscv32
+    extra_configs:
+      - CONFIG_USERSPACE=y
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+      - CONFIG_LLEXT_TYPE_ELF_RELOCATABLE=y
+      - CONFIG_PMP_DATA_EXECUTION_PREVENTION=n
+      - CONFIG_PMP_GRANULARITY=128
+  llext.readonly_mmu:
+    arch_allow:
+      - arm64
+      - arm
+      - riscv
+      - x86
+      - hexagon
+    platform_exclude:
+      - qemu_x86_tiny/atom       # See #105603
+      - qemu_hexagon/qemu_hexagon_virt     # CI QEMU page-cross TLB miss loop
+      - qemu_hexagon/qemu_hexagon_virt/smp # CI QEMU page-cross TLB miss loop
+    filter: CONFIG_MMU or CONFIG_RISCV_PMP
+    integration_platforms:
+      - qemu_cortex_a53         # ARM Cortex-A53 (ARMv8-A ISA)
+      - qemu_cortex_a9          # ARM Cortex-A9 (ARMv7-A ISA)
+    extra_configs:
+      - CONFIG_LLEXT_HEAP_SIZE=128 # qemu_cortex_a9 requires larger heap
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_RODATA_NO_RELOC=y
+      # On RISC-V (no MMU, no userspace) llext copies code into RAM and runs it
+      # in machine mode, so the loaded text region must stay executable. DEP
+      # installs a locked catch-all PMP entry that makes all RAM non-executable
+      # with no way to mark the region executable. Setting an unknown symbol to
+      # 'n' is a no-op, so this is safe on the MMU arches.
+      - CONFIG_PMP_DATA_EXECUTION_PREVENTION=n
+      - arch:hexagon:CONFIG_HEXAGON_MMU=y
+  llext.readonly_mmu.memblk:
+    arch_allow:
+      - arm64
+      - arm
+      - riscv
+      - x86
+      - hexagon
+    filter: CONFIG_MMU or CONFIG_RISCV_PMP
+    integration_platforms:
+      - qemu_cortex_a53         # ARM Cortex-A53 (ARMv8-A ISA)
+      - qemu_cortex_a9          # ARM Cortex-A9 (ARMv7-A ISA)
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_RODATA_NO_RELOC=y
+      - CONFIG_LLEXT_HEAP_MEMBLK=y
+      - CONFIG_LLEXT_EXT_HEAP_SIZE=64
+      - CONFIG_LLEXT_HEAP_MEMBLK_BLOCK_SIZE=4096
+      # See note above: RISC-V executes loaded code from RAM in machine mode,
+      # which is incompatible with DEP's locked catch-all PMP entry.
+      - CONFIG_PMP_DATA_EXECUTION_PREVENTION=n
+      - arch:hexagon:CONFIG_HEXAGON_MMU=y
+  llext.writable:
+    arch_allow:
+      - arm
+      - xtensa
+      - riscv
+      - arc
+      - x86
+      - openrisc
+      - hexagon
+    integration_platforms:
+      - qemu_xtensa/dc233c      # Xtensa ISA
+      - esp32_devkitc/esp32/procpu # Xtensa ISA
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an383              # ARM Cortex-M0+ (ARMv6-M ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - mps2/an521/cpu0         # ARM Cortex-M33 (ARMv8-M ISA)
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+  # Relocatable files are the default on all other architectures.
+  llext.writable_relocatable:
+    arch_allow: xtensa
+    integration_platforms:
+      - qemu_xtensa/dc233c      # Xtensa ISA
+      - esp32_devkitc/esp32/procpu # Xtensa ISA
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+      - CONFIG_LLEXT_TYPE_ELF_RELOCATABLE=y
+  # Single object files are deprecated, but must work until they are removed.
+  llext.writable_object:
+    platform_allow:
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    integration_platforms:
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+      - CONFIG_LLEXT_TYPE_ELF_OBJECT=y
+      - CONFIG_WARN_DEPRECATED=n
+
+  # Test the Symbol Link Identifier (SLID) linking feature on writable
+  # storage to cover both ARM and Xtensa architectures on the same test.
+  llext.writable_slid_linking:
+    platform_allow:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - qemu_xtensa/dc233c      # Xtensa ISA
+      - qemu_riscv64            # 64-bit pointers
+      - qemu_arc/qemu_arc_em
+      - qemu_x86
+      - qemu_or1k
+      - qemu_hexagon/qemu_hexagon_virt
+    integration_platforms:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - qemu_xtensa/dc233c      # Xtensa ISA
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+      - CONFIG_LLEXT_EXPORT_BUILTINS_BY_SLID=y
+  llext.writable_relocatable_slid_linking:
+    arch_allow: xtensa
+    integration_platforms:
+      - qemu_xtensa/dc233c      # Xtensa ISA
+      - esp32_devkitc/esp32/procpu # Xtensa ISA
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=y
+      - CONFIG_LLEXT_TYPE_ELF_RELOCATABLE=y
+      - CONFIG_LLEXT_EXPORT_BUILTINS_BY_SLID=y
+
+  # Test the export device IDs by hash feature on a single architecture in
+  # both normal and SLID mode.
+  llext.devices_by_hash:
+    platform_allow:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    integration_platforms:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_EXPORT_DEV_IDS_BY_HASH=y
+  llext.devices_by_hash_slid_linking:
+    platform_allow:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    integration_platforms:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_STORAGE_WRITABLE=n
+      - CONFIG_LLEXT_EXPORT_DEV_IDS_BY_HASH=y
+      - CONFIG_LLEXT_EXPORT_BUILTINS_BY_SLID=y
+
+  # Test dynamic heap allocation
+  llext.dynamic_heap:
+    platform_allow:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - qemu_arc/qemu_arc_em
+      - nsim/nsim_em            # Harvard memory layout
+      - qemu_hexagon/qemu_hexagon_virt
+    integration_platforms:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    filter: not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_HEAP_DYNAMIC=y
+
+  # Exercise AArch64 local-exec TLS relocations: an extension referencing the
+  # thread-local errno (tls_ext.c). Toolchain picolibc with thread-local storage
+  # gives a __thread errno, so the extension emits R_AARCH64_TLSLE_ADD_TPREL_*
+  # relocations.
+  llext.tls:
+    filter: CONFIG_ARM64
+    integration_platforms:
+      - qemu_cortex_a53         # ARM Cortex-A53 (ARMv8-A ISA)
+    extra_configs:
+      - CONFIG_PICOLIBC=y
+      - CONFIG_THREAD_LOCAL_STORAGE=y
+
+  # ET_DYN image is not split into per-region MPU partitions.
+  llext.et_dyn:
+    arch_allow:
+      - arm
+      - arm64
+      - riscv
+      - x86
+      - arc
+      - hexagon
+    filter: CONFIG_LLEXT_TYPE_ELF_SHAREDLIB and not CONFIG_MPU and not CONFIG_MMU
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_LLEXT_TYPE_ELF_SHAREDLIB=y
+      - CONFIG_LLEXT_HEAP_SIZE=128
+    integration_platforms:
+      - mps2/an521/cpu0         # ARM Cortex-M33
+      - qemu_riscv32
+      - qemu_riscv64
+      - qemu_x86
+      - qemu_arc/qemu_arc_hs
+      - qemu_hexagon/qemu_hexagon_virt
+      - qemu_cortex_r5          # ARM Cortex-R5 (ARMv7-R ISA)
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+  # ET_DYN image with per-page MMU permissions from PT_LOAD p_flags.
+  llext.et_dyn.mmu:
+    arch_allow:
+      - arm
+      - arm64
+      - x86
+      - hexagon
+    platform_exclude:
+      - qemu_x86_tiny/atom       # See #105603
+    filter: CONFIG_LLEXT_TYPE_ELF_SHAREDLIB and CONFIG_MMU
+    extra_configs:
+      - CONFIG_LLEXT_TYPE_ELF_SHAREDLIB=y
+      - CONFIG_LLEXT_HEAP_SIZE=128
+      - arch:hexagon:CONFIG_HEXAGON_MMU=y
+    integration_platforms:
+      - qemu_cortex_a53
+      - qemu_x86_64
+      - qemu_hexagon/qemu_hexagon_virt
+      - qemu_cortex_a9          # ARM Cortex-A9 (ARMv7-A ISA)
+  llext.semihost:
+    platform_allow:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+      - qemu_cortex_a53         # ARM Cortex-A53 (ARMv8-A ISA)
+      - qemu_riscv32
+      - qemu_xtensa/dc233c      # Xtensa ISA
+    integration_platforms:
+      - mps2/an385              # ARM Cortex-M3 (ARMv7-M ISA)
+    extra_conf_files: ['no_mem_protection.conf']
+    extra_configs:
+      - CONFIG_SEMIHOST=y
+      - CONFIG_LLEXT_SEMIHOST_LOADER=y

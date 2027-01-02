@@ -9,205 +9,70 @@
 
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
 
-#include <net/net_ip.h>
-#include <net/net_stats.h>
-#include <net/net_if.h>
+#include <zephyr/net/net_ip.h>
+#include <zephyr/net/net_stats.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/ethernet.h>
 
-static inline void eth_stats_update_bytes_rx(struct net_if *iface,
-					     u32_t bytes)
+static inline struct net_stats_eth *eth_stats_get_common(struct net_if *iface)
 {
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
+	const struct device *dev = net_if_get_device(iface);
+	const struct ethernet_driver_api *api;
 
-	if (!api->get_stats) {
-		return;
+	NET_ASSERT(dev != NULL);
+
+	api = dev->api;
+
+	NET_ASSERT(api != NULL);
+
+	if (api->get_stats_type != NULL) {
+		return api->get_stats_type(dev, iface, ETHERNET_STATS_TYPE_COMMON);
 	}
 
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
+	if (api->get_stats != NULL) {
+		return api->get_stats(dev, iface);
 	}
 
-	stats->bytes.received += bytes;
+	return NULL;
 }
-
-static inline void eth_stats_update_bytes_tx(struct net_if *iface,
-					     u32_t bytes)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->bytes.sent += bytes;
-}
-
-static inline void eth_stats_update_pkts_rx(struct net_if *iface)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->pkts.rx++;
-}
-
-static inline void eth_stats_update_pkts_tx(struct net_if *iface)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->pkts.tx++;
-}
-
-static inline void eth_stats_update_broadcast_rx(struct net_if *iface)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->broadcast.rx++;
-}
-
-static inline void eth_stats_update_broadcast_tx(struct net_if *iface)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->broadcast.tx++;
-}
-
-static inline void eth_stats_update_multicast_rx(struct net_if *iface)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->multicast.rx++;
-}
-
-static inline void eth_stats_update_multicast_tx(struct net_if *iface)
-{
-	const struct ethernet_api *api = (const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api;
-	struct net_stats_eth *stats;
-
-	if (!api->get_stats) {
-		return;
-	}
-
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
-	}
-
-	stats->multicast.tx++;
-}
-
 
 static inline void eth_stats_update_errors_rx(struct net_if *iface)
 {
 	struct net_stats_eth *stats;
-	const struct ethernet_api *api = ((const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api);
 
-	if (!api->get_stats) {
+	if (!iface) {
 		return;
 	}
 
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
+	stats = eth_stats_get_common(iface);
+	if (stats != NULL) {
+		stats->errors.rx++;
 	}
-
-	stats->errors.rx++;
 }
 
 static inline void eth_stats_update_errors_tx(struct net_if *iface)
 {
-	struct net_stats_eth *stats;
-	const struct ethernet_api *api = ((const struct ethernet_api *)
-		net_if_get_device(iface)->driver_api);
+	struct net_stats_eth *stats = eth_stats_get_common(iface);
 
-	if (!api->get_stats) {
-		return;
+	if (stats != NULL) {
+		stats->errors.tx++;
 	}
+}
 
-	stats = api->get_stats(net_if_get_device(iface));
-	if (!stats) {
-		return;
+static inline void eth_stats_update_unknown_protocol(struct net_if *iface)
+{
+	struct net_stats_eth *stats = eth_stats_get_common(iface);
+
+	if (stats != NULL) {
+		stats->unknown_protocol++;
 	}
-
-	stats->errors.tx++;
 }
 
 #else /* CONFIG_NET_STATISTICS_ETHERNET */
 
-#define eth_stats_update_bytes_rx(iface, bytes)
-#define eth_stats_update_bytes_tx(iface, bytes)
-#define eth_stats_update_pkts_rx(iface)
-#define eth_stats_update_pkts_tx(iface)
-#define eth_stats_update_broadcast_rx(iface)
-#define eth_stats_update_broadcast_tx(iface)
-#define eth_stats_update_multicast_rx(iface)
-#define eth_stats_update_multicast_tx(iface)
 #define eth_stats_update_errors_rx(iface)
 #define eth_stats_update_errors_tx(iface)
+#define eth_stats_update_unknown_protocol(iface)
 
 #endif /* CONFIG_NET_STATISTICS_ETHERNET */
 

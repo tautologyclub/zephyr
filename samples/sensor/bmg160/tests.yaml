@@ -1,0 +1,12 @@
+sample:
+  name: BMG160 Sensor Sample
+tests:
+  sample.sensor.bmg160:
+    integration_platforms:
+      - frdm_k64f
+    harness: sensor
+    tags: sensors
+    depends_on:
+      - i2c
+      - gpio
+    filter: dt_compat_enabled("bosch,bmg160")

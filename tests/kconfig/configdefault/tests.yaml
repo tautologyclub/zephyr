@@ -1,0 +1,5 @@
+tests:
+  kconfig.configdefault:
+    tags: kconfig
+    platform_scope:
+      - native_sim

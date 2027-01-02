@@ -1,0 +1,73 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Process Mission
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&pinctrl {
+	sci1_default: sci1-default {
+		group1 {
+			psels = <RA_PSEL(RA_PSEL_SCI_1, 7, 7)>; /* TXD1 */
+			drive-strength = "medium";
+		};
+
+		group2 {
+			psels = <RA_PSEL(RA_PSEL_SCI_1, 7, 6)>; /* RXD1 */
+		};
+	};
+
+	sci4_spi_default: sci4-spi-default {
+		group1 {
+			psels = <RA_PSEL(RA_PSEL_SCI_4, 7, 14)>, /* MOSI4 */
+				<RA_PSEL(RA_PSEL_SCI_4, 7, 15)>, /* MISO4 */
+				<RA_PSEL(RA_PSEL_SCI_4, 5, 14)>; /* SCK4 */
+			drive-strength = "high";
+		};
+	};
+
+	sci9_default: sci9-default {
+		group1 {
+			psels = <RA_PSEL(RA_PSEL_SCI_9, 2, 9)>; /* TXD9 */
+			drive-strength = "medium";
+		};
+
+		group2 {
+			psels = <RA_PSEL(RA_PSEL_SCI_9, 2, 8)>; /* RXD9 */
+		};
+	};
+
+	canfd1_default: canfd1-default {
+		group1 {
+			psels = <RA_PSEL(RA_PSEL_CANFD, 5, 12)>, /* CTX1 */
+				<RA_PSEL(RA_PSEL_CANFD, 12, 15)>; /* CRX1 */
+		};
+	};
+
+	mdio0_default: mdio0-default {
+		group1 {
+			psels = <RA_PSEL(RA_PSEL_ETH_MII, 7, 8)>, /* MDC */
+				<RA_PSEL(RA_PSEL_ETH_MII, 7, 9)>; /* MDIO */
+			drive-strength = "medium";
+		};
+	};
+
+	sdhc0_default: sdhc0-default {
+		group1 {
+			psels = <RA_PSEL(RA_PSEL_SDHI, 13, 4)>, /* SD0CMD */
+				<RA_PSEL(RA_PSEL_SDHI, 13, 3)>, /* SD0DAT0 */
+				<RA_PSEL(RA_PSEL_SDHI, 13, 2)>, /* SD0DAT1 */
+				<RA_PSEL(RA_PSEL_SDHI, 13, 1)>, /* SD0DAT2 */
+				<RA_PSEL(RA_PSEL_SDHI, 1, 11)>; /* SD0DAT3 */
+			drive-strength = "high";
+		};
+
+		group2 {
+			psels = <RA_PSEL(RA_PSEL_SDHI, 13, 5)>; /* SD0CLK */
+			drive-strength = "highspeed-high";
+		};
+
+		group3 {
+			psels = <RA_PSEL(RA_PSEL_SDHI, 13, 7)>; /* SD0CD */
+			bias-pull-up;
+		};
+	};
+};

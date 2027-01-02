@@ -1,0 +1,57 @@
+# Copyright 2025 NXP
+# Copyright (c) 2026 Muhammad Waleed Badar
+# SPDX-License-Identifier: Apache-2.0
+
+title: Chipone CO5300 Display Controller
+
+include: ["display-controller.yaml"]
+
+properties:
+  reset-gpios:
+    type: phandle-array
+    description: |
+      The RESETn pin is asserted to disable the controller causing a hard
+      reset.  The controller receives this as an active-low signal.
+
+  backlight-gpios:
+    type: phandle-array
+    description: |
+      The BLn pin is asserted to control the backlight of the panel.
+      The controller receives this as an active-high signal.
+
+  tear-effect-gpios:
+    type: phandle-array
+    description: |
+      The tearing effect pin is asserted by the controller at a display
+      VSYNC interval. This permits the controller to send new display
+      data during a VSYNC interval, removing tearing.
+
+  red-blue-swap:
+    type: boolean
+    description: |
+      Some panel variants require the red and blue color channels to be swapped.
+      Enable this property when the panel controller expects BGR color channel
+      order instead of RGB.
+
+  x-offset:
+    type: int
+    default: 6
+    description: |
+      Columns of the controller memory that the panel hides at its start, in pixels.
+      The default matches the 466x466 circular panels. Panels whose visible area starts
+      at the first column, such as the 480x480 ones, need 0. With swap-xy the offset
+      applies to the rows.
+
+  swap-xy:
+    type: boolean
+    description: |
+      Exchange the rows and columns of the display memory. Enable this property for a panel
+      that shows the image transposed (rotated by 90 degrees and mirrored). The CO5300
+      datasheet does not document the bit, but such panels need it.
+
+  v-mirror:
+    type: boolean
+    description: |
+      Reverse the order of the rows of the display memory. Enable this property for a panel
+      that shows the image mirrored. With swap-xy the rows of the memory are the columns of
+      the screen, so the image is mirrored horizontally.

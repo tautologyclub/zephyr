@@ -1,0 +1,337 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 RAKwireless Technology Limited
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * AS923-1 regional parameters from LoRaWAN Regional Parameters RP002-1.0.5,
+ * section 3.10
+ * https://resources.lora-alliance.org/technical-specifications/rp002-1-0-5-regional-parameters
+ */
+
+#include <zephyr/kernel.h>
+
+#include "dynamic_plan.h"
+#include <lorawan.h>
+
+#include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(lorawan_native_as923, CONFIG_LORAWAN_LOG_LEVEL);
+
+/*
+ * AS923_FREQ_OFFSET_HZ shifts the default channels and RX2 to the sub-band a
+ * country has available; frequencies the network hands over in a CFList or a
+ * MAC command are absolute (RP002-1.0.5, 3.10.10).
+ *
+ * Groups AS923-2, -3 and -4 are the same plan at -1.80, -6.60 and -5.90 MHz.
+ * enum lorawan_region has one AS923 entry and no way to ask for a group, and
+ * the loramac-node backend likewise builds AS923-1 only, so the offset stays
+ * zero until the API can express the choice.
+ */
+#define AS923_FREQ_OFFSET_HZ 0
+
+/* AS923 default channels (Table 65) */
+#define AS923_FREQ_CH0 (KHZ(923200) + AS923_FREQ_OFFSET_HZ)
+#define AS923_FREQ_CH1 (KHZ(923400) + AS923_FREQ_OFFSET_HZ)
+
+/* AS923 RX2 defaults (3.10.7) */
+#define AS923_RX2_FREQ (KHZ(923200) + AS923_FREQ_OFFSET_HZ)
+#define AS923_RX2_DR   2 /* DR2 = SF10/125kHz */
+
+/* AS923 max EIRP (3.10.3) */
+#define AS923_MAX_EIRP_DBM 16
+
+/*
+ * AS923 TXPower table (RP002-1.0.5, Table 70):
+ *   index 0 = MaxEIRP (16 dBm), step -2 dB per index, up to index 7 = 2 dBm.
+ */
+#define AS923_MAX_TX_POWER_IDX 7
+
+/* AS923 mandatory default channels (Table 65) */
+#define AS923_DEFAULT_CH_COUNT 2
+
+/*
+ * Join-Requests run at DR2 or faster (Table 66). DR2 is the slowest the range
+ * allows, so it reaches furthest, and a Join-Request still fits the 400 ms
+ * dwell time a network may later impose: Table 72 leaves 19 bytes at DR2 and
+ * the frame needs 18.
+ */
+#define AS923_JOIN_DR 2
+
+/*
+ * AS923 datarate table: DR0..DR6 (Table 67).
+ *
+ * DR7 is 50 kbps FSK and DR12/DR13 are SF6/SF5, none of which this region
+ * describes yet; validate_dr() rejects them. The maximum payloads are the
+ * repeater-compatible N values for DwellTime = 0 (Table 72).
+ */
+static const struct lwan_dr_params as923_dr_table[] = {
+	[0] = {.sf = SF_12, .bw = BW_125_KHZ, .max_payload = 51},
+	[1] = {.sf = SF_11, .bw = BW_125_KHZ, .max_payload = 51},
+	[2] = {.sf = SF_10, .bw = BW_125_KHZ, .max_payload = 115},
+	[3] = {.sf = SF_9, .bw = BW_125_KHZ, .max_payload = 115},
+	[4] = {.sf = SF_8, .bw = BW_125_KHZ, .max_payload = 222},
+	[5] = {.sf = SF_7, .bw = BW_125_KHZ, .max_payload = 222},
+	[6] = {.sf = SF_7, .bw = BW_250_KHZ, .max_payload = 222},
+};
+
+#define AS923_DR_COUNT ARRAY_SIZE(as923_dr_table)
+
+/*
+ * The same datarates under the 400 ms uplink dwell time a TxParamSetupReq can
+ * impose. Table 72 leaves DR0 and DR1 without a payload in its
+ * UplinkDwellTime = 1 column, so the table starts at DR2 and the lookup
+ * refuses anything below it. Unlike AU915 the band names no boot state for
+ * the limit, so it is in force only once the command says so.
+ */
+#define AS923_UL_DWELL_DR_MIN 2
+
+static const struct lwan_dr_params as923_ul_dwell_dr_table[] = {
+	[0] = {.sf = SF_10, .bw = BW_125_KHZ, .max_payload = 11},
+	[1] = {.sf = SF_9, .bw = BW_125_KHZ, .max_payload = 53},
+	[2] = {.sf = SF_8, .bw = BW_125_KHZ, .max_payload = 125},
+	[3] = {.sf = SF_7, .bw = BW_125_KHZ, .max_payload = 222},
+	[4] = {.sf = SF_7, .bw = BW_250_KHZ, .max_payload = 222},
+};
+
+#define AS923_UL_DWELL_DR_MAX                                                                      \
+	(AS923_UL_DWELL_DR_MIN + ARRAY_SIZE(as923_ul_dwell_dr_table) - 1)
+
+/*
+ * RX1 downlink datarate for DownlinkDwellTime = 0 (RP002-1.0.5, Table 74),
+ * indexed by uplink datarate then by RX1DROffset.
+ *
+ * Unlike EU868 this is not an offset subtraction: RX1DROffset 6 and 7 raise
+ * the downlink datarate above the uplink one. Rows stop at DR6 because that
+ * is the fastest uplink this region offers, and the cells reaching DR7 are
+ * the combinations 3.10.7 tells a device without DR7 not to use.
+ */
+#define AS923_MAX_RX1_DR_OFFSET 7
+
+/* clang-format off */
+static const uint8_t as923_rx1_dr[AS923_DR_COUNT][AS923_MAX_RX1_DR_OFFSET + 1] = {
+	[0] = { 0, 0, 0, 0, 0, 0, 1, 2 },
+	[1] = { 1, 0, 0, 0, 0, 0, 2, 3 },
+	[2] = { 2, 1, 0, 0, 0, 0, 3, 4 },
+	[3] = { 3, 2, 1, 0, 0, 0, 4, 5 },
+	[4] = { 4, 3, 2, 1, 0, 0, 5, 6 },
+	[5] = { 5, 4, 3, 2, 1, 0, 6, 7 },
+	[6] = { 6, 5, 4, 3, 2, 1, 7, 7 },
+};
+/* clang-format on */
+
+/*
+ * The same mapping for DownlinkDwellTime = 1 (Table 75). It is not Table 74
+ * shifted: the limit lifts the floor of every row to DR2, which is the
+ * slowest downlink that carries a payload under it.
+ */
+/* clang-format off */
+static const uint8_t as923_dl_dwell_rx1_dr[AS923_DR_COUNT][AS923_MAX_RX1_DR_OFFSET + 1] = {
+	[0] = { 2, 2, 2, 2, 2, 2, 2, 2 },
+	[1] = { 2, 2, 2, 2, 2, 2, 2, 3 },
+	[2] = { 2, 2, 2, 2, 2, 2, 3, 4 },
+	[3] = { 3, 2, 2, 2, 2, 2, 4, 5 },
+	[4] = { 4, 3, 2, 2, 2, 2, 5, 6 },
+	[5] = { 5, 4, 3, 2, 2, 2, 6, 7 },
+	[6] = { 6, 5, 4, 3, 2, 2, 7, 7 },
+};
+/* clang-format on */
+
+/*
+ * The default channels carry a duty cycle below 1% (Table 65). The band is
+ * tracked as a whole rather than per sub-band: AS923 draws no sub-band map of
+ * its own, and the limit a country places on an operator-added channel is not
+ * something the device is told.
+ */
+#define AS923_DUTY_CYCLE_INV 100
+
+static struct lwan_band_duty_cycle as923_band = {
+	.cycle_inv = AS923_DUTY_CYCLE_INV,
+};
+
+#if defined(CONFIG_ZTEST)
+static void as923_reset(void)
+{
+	as923_band.available_at = 0;
+}
+#endif /* CONFIG_ZTEST */
+
+static int as923_get_default_channels(struct lwan_channel *ch, size_t *count)
+{
+	if (*count < AS923_DEFAULT_CH_COUNT) {
+		return -ENOMEM;
+	}
+
+	ch[0] = (struct lwan_channel){
+		.frequency = AS923_FREQ_CH0,
+		.min_dr = 0,
+		.max_dr = 5,
+		.enabled = true,
+	};
+	ch[1] = (struct lwan_channel){
+		.frequency = AS923_FREQ_CH1,
+		.min_dr = 0,
+		.max_dr = 5,
+		.enabled = true,
+	};
+
+	*count = AS923_DEFAULT_CH_COUNT;
+	return 0;
+}
+
+/*
+ * RP002-1.0.5 Table 70: index 0 is the band's maximum EIRP and each further
+ * index drops 2 dB.
+ */
+static int8_t as923_power_dbm(uint8_t tx_power_idx)
+{
+	/* An index past the table steps the power down no further than its end. */
+	uint8_t idx = MIN(tx_power_idx, AS923_MAX_TX_POWER_IDX);
+
+	return AS923_MAX_EIRP_DBM - (int8_t)(2 * idx);
+}
+
+static int as923_get_tx_params(uint8_t dr, uint8_t tx_power_idx, struct lwan_dr_params *p,
+			       int8_t *power_dbm)
+{
+	if (dr >= AS923_DR_COUNT) {
+		return -EINVAL;
+	}
+
+	*p = as923_dr_table[dr];
+	*power_dbm = as923_power_dbm(tx_power_idx);
+	return 0;
+}
+
+static int as923_get_dwell_tx_params(uint8_t dr, uint8_t tx_power_idx, struct lwan_dr_params *p,
+				     int8_t *power_dbm)
+{
+	if (dr < AS923_UL_DWELL_DR_MIN || dr > AS923_UL_DWELL_DR_MAX) {
+		return -EINVAL;
+	}
+
+	*p = as923_ul_dwell_dr_table[dr - AS923_UL_DWELL_DR_MIN];
+	*power_dbm = as923_power_dbm(tx_power_idx);
+	return 0;
+}
+
+static int as923_rx1_from_table(const uint8_t table[AS923_DR_COUNT][AS923_MAX_RX1_DR_OFFSET + 1],
+				uint32_t tx_freq, uint8_t tx_dr, uint8_t offset, uint32_t *rx1_freq,
+				struct lwan_dr_params *p)
+{
+	uint8_t rx1_dr;
+
+	if (tx_dr >= AS923_DR_COUNT || offset > AS923_MAX_RX1_DR_OFFSET) {
+		return -EINVAL;
+	}
+
+	/* AS923: RX1 frequency = TX frequency */
+	*rx1_freq = tx_freq;
+
+	rx1_dr = table[tx_dr][offset];
+
+	/*
+	 * The table reaches DR7, which this region does not carry. Refusing
+	 * the window is better than listening on the wrong datarate; 3.10.7
+	 * puts the duty of avoiding the combination on the network.
+	 */
+	if (rx1_dr >= AS923_DR_COUNT) {
+		LOG_WRN("RX1 DR%u unsupported (uplink DR%u, offset %u)", rx1_dr, tx_dr, offset);
+		return -EINVAL;
+	}
+
+	/*
+	 * 3.10.6 has the device hold the downlink payload limit at the
+	 * DownlinkDwellTime = 0 value whatever the setting, so that a frame
+	 * the regulator does allow is never discarded. Only the datarate the
+	 * window opens on moves with the limit.
+	 */
+	*p = as923_dr_table[rx1_dr];
+	return 0;
+}
+
+static int as923_get_rx1_params(uint32_t tx_freq, uint8_t tx_dr, uint8_t offset, uint32_t *rx1_freq,
+				struct lwan_dr_params *p)
+{
+	return as923_rx1_from_table(as923_rx1_dr, tx_freq, tx_dr, offset, rx1_freq, p);
+}
+
+static int as923_get_dwell_rx1_params(uint32_t tx_freq, uint8_t tx_dr, uint8_t offset,
+				      uint32_t *rx1_freq, struct lwan_dr_params *p)
+{
+	return as923_rx1_from_table(as923_dl_dwell_rx1_dr, tx_freq, tx_dr, offset, rx1_freq, p);
+}
+
+/* 3.10.4 leaves AS923_FREQ_OFFSET_HZ off the frequencies a CFList names. */
+static const struct lwan_dynamic_plan as923_plan = {
+	.default_ch_count = AS923_DEFAULT_CH_COUNT,
+	.ch_max_dr = 5,
+};
+
+static int as923_apply_cflist(const uint8_t cflist[LWAN_CFLIST_SIZE], struct lwan_channel *ch,
+			      size_t *count)
+{
+	return lwan_dynamic_apply_cflist(&as923_plan, cflist, ch, count);
+}
+
+static int as923_apply_adr_channel_mask(struct lwan_channel *ch, size_t count, uint8_t ch_mask_cntl,
+					uint16_t ch_mask)
+{
+	return lwan_dynamic_apply_block_bank_mask(&as923_plan, ch, count, ch_mask_cntl, ch_mask);
+}
+
+static int as923_select_data_channel(const struct lwan_channel *ch, size_t count, uint8_t dr,
+				     uint32_t *freq, int32_t *delay_ms)
+{
+	return lwan_dynamic_select_channel(ch, count, LWAN_MAX_CHANNELS, dr, &as923_band, freq,
+					   delay_ms);
+}
+
+static int as923_select_join_channel(const struct lwan_channel *ch, size_t count, uint32_t *freq,
+				     uint8_t *dr, int32_t *delay_ms)
+{
+	int ret;
+
+	/*
+	 * Only the two default channels carry a Join-Request, and the slowest
+	 * datarate the range allows is DR2 (Table 66).
+	 */
+	ret = lwan_dynamic_select_channel(ch, count, AS923_DEFAULT_CH_COUNT, AS923_JOIN_DR,
+					  &as923_band, freq, delay_ms);
+	if (ret != 0 && ret != -ENOBUFS) {
+		return ret;
+	}
+
+	/* The datarate is reported while the band is in its off-time too */
+	*dr = AS923_JOIN_DR;
+
+	return ret;
+}
+
+static void as923_record_tx(uint32_t freq, uint32_t airtime_ms)
+{
+	ARG_UNUSED(freq);
+
+	lwan_dynamic_record_tx(&as923_band, airtime_ms);
+}
+
+const struct lwan_region_ops as923_ops = {
+	.default_rx2_dr = AS923_RX2_DR,
+	.max_eirp_dbm = AS923_MAX_EIRP_DBM,
+	.ul_dr_count = AS923_DR_COUNT,
+	.max_tx_power_idx = AS923_MAX_TX_POWER_IDX,
+	.max_rx1_dr_offset = AS923_MAX_RX1_DR_OFFSET,
+	.rx2_freq = AS923_RX2_FREQ,
+	.dl_dr_table = as923_dr_table,
+	.dl_dr_count = AS923_DR_COUNT,
+	.get_default_channels = as923_get_default_channels,
+	.get_tx_params = as923_get_tx_params,
+	.get_rx1_params = as923_get_rx1_params,
+	.get_dwell_tx_params = as923_get_dwell_tx_params,
+	.get_dwell_rx1_params = as923_get_dwell_rx1_params,
+	.apply_cflist = as923_apply_cflist,
+	.apply_adr_channel_mask = as923_apply_adr_channel_mask,
+	.select_join_channel = as923_select_join_channel,
+	.select_data_channel = as923_select_data_channel,
+	.record_tx = as923_record_tx,
+#if defined(CONFIG_ZTEST)
+	.reset = as923_reset,
+#endif /* CONFIG_ZTEST */
+};

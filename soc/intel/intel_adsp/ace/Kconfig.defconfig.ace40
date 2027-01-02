@@ -1,0 +1,45 @@
+# Copyright (c) 2025 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+
+if SOC_ACE40
+
+config MP_MAX_NUM_CPUS
+	default 4 if BOARD_INTEL_ADSP_ACE40_NVL
+	default 4 if BOARD_INTEL_ADSP_ACE40_NVL_SIM
+	default 2 if BOARD_INTEL_ADSP_ACE40_NVLS
+
+# The clock frequencies come from the devicetree clock nodes: the system
+# clock is the XTAL oscillator that drives the wall clock timer, the
+# integrated PLL drives the cores.
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+	default $(dt_node_int_prop_int,/ipll-clock,clock-frequency) if XTENSA_TIMER
+	default 1000000 if INTEL_ADSP_SIM
+	default $(dt_node_int_prop_int,/system-clock,clock-frequency) if INTEL_ADSP_TIMER
+
+config XTENSA_CCOUNT_HZ
+	default $(dt_node_int_prop_int,/ipll-clock,clock-frequency)
+
+config CPU_HAS_MMU
+	def_bool y
+
+config XTENSA_MMU
+	def_bool y
+
+config XTENSA_MMU_NUM_L2_TABLES
+	# Need to have enough to accommodate samples and tests.
+	# Also need to have some room for future expansions or
+	# else we will be chasing changes all the time.
+	default 64
+
+config XTENSA_MMU_USE_DEFAULT_MAPPINGS
+	default n
+
+# xt-clang seems to generate some memory access patterns which
+# result in the simulator accessing incorrect memory or
+# messing with cached TLB entries when spinlock validation
+# is enabled. So disable this to avoid this issue.
+config SPIN_VALIDATE
+	default n if INTEL_ADSP_SIM
+
+endif

@@ -14,8 +14,6 @@ humidity and temperature sensor, and the LPS25HB pressure sensor.
 The X-NUCLEO-IKS01A1 interfaces with the main board via an I2C interface.
 
 .. image:: img/x-nucleo-iks01a1.jpg
-     :width: 350px
-     :height: 489px
      :align: center
      :alt: X-NUCLEO-IKS01A
 
@@ -30,7 +28,7 @@ X-NUCLEO-IKS01A1 provides the following key features:
 
  - LSM6DS0: MEMS 3D accelerometer (±2/±4/±8 g) + 3D gyroscope (±245/±500/±2000
    dps)
- - LIS3MDL: MEMS 3D magnetometer (±4/ ±8/ ±12/ 16 gauss)
+ - LIS3MDL: MEMS 3D magnetometer (±4/±8/±12/16 gauss)
  - LPS25HB: MEMS pressure sensor, 260-1260 hPa absolute digital output barometer
  - HTS221: capacitive digital relative humidity and temperature
  - DIL 24-pin socket available for additional MEMS adapters and other sensors
@@ -40,14 +38,15 @@ X-NUCLEO-IKS01A1 provides the following key features:
 
 
 More information about X-NUCLEO-IKS01A1 can be found here:
-       - `X-NUCLEO-IKS01A1 data sheet`_
+
+- `X-NUCLEO-IKS01A1 data sheet`_
 
 
 Programming
 ***********
 
 An example on how to use the ``x-nucleo-iks01a1`` shield is available
-in the :ref:`x-nucleo-iks01a1-sample` application documentation
+in the :zephyr:code-sample:`x-nucleo-iks01a1` sample application documentation
 (see :ref:`shields` for more details).
 
 References
@@ -56,7 +55,7 @@ References
 .. target-notes::
 
 .. _X-NUCLEO-IKS01A1 website:
-   http://www.st.com/en/ecosystems/x-nucleo-iks01a1.html
+   https://www.st.com/en/ecosystems/x-nucleo-iks01a1.html
 
 .. _X-NUCLEO-IKS01A1 data sheet:
-   http://www.st.com/resource/en/datasheet/x-nucleo-iks01a1.pdf
+   https://www.st.com/resource/en/datasheet/x-nucleo-iks01a1.pdf

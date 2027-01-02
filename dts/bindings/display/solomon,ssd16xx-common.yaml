@@ -1,0 +1,119 @@
+# Copyright (c) 2018, Phytec Messtechnik GmbH
+# SPDX-License-Identifier: Apache-2.0
+
+title: Solomon SSD16XX EPD display controller
+
+description: |
+    The Solomon SSD16XX is a monochrome / 3-colors E-Ink
+    controller with a maximum 176x296 resolution.
+
+include: [mipi-dbi-spi-device.yaml, display-controller.yaml]
+
+properties:
+  softstart:
+    type: uint8-array
+    description: Booster soft start values
+
+  busy-gpios:
+    type: phandle-array
+    required: true
+    description: BUSY pin.
+
+      The BUSY pin of SSD16XX is active high.
+      If connected directly the MCU pin should be configured
+      as active high.
+
+  tssv:
+    type: int
+    description: Temperature Sensor Selection Value
+
+      Display controller can have integrated temperature sensor or
+      an external temperature sensor is connected to the controller.
+      The value selects which sensor should be used.
+
+  rotation:
+    type: int
+    default: 0
+    enum:
+      - 0
+      - 90
+      - 180
+      - 270
+    description:
+      Display rotation (CW) in degrees.
+      If not defined, rotation is off by default.
+
+  gdo-flags:
+    type: int
+    default: 0
+    description: |
+      Gate scanning options, written as the last parameter of the Driver
+      Output Control command. The meaning of the bits depends on the
+      controller, typically:
+
+        - bit 2 (GD): select G1 as the first output gate
+        - bit 1 (SM): scan even gates first, then odd gates
+        - bit 0 (TB): scan gates in reverse order, from the last gate to G0
+
+      The default of 0 is the controller reset value: scanning starts at
+      G0 and goes through the gates in order, which suits panels wired in
+      the standard order. Set the bits required by the panel wiring.
+
+  h-mirror:
+    type: boolean
+    description: |
+      Reverse the order of the gates, mirroring the image horizontally in
+      the default orientation. Used when the panel gates are wired in
+      reverse order and the image appears mirrored left to right.
+
+  v-mirror:
+    type: boolean
+    description: |
+      Reverse the order of the sources, mirroring the image vertically in
+      the default orientation. Used when the panel sources are wired in
+      reverse order and the image appears mirrored top to bottom.
+
+child-binding:
+  description: |
+    Child nodes describe refresh profiles. Each refresh profile
+    specifies a set of voltages used to drive the refresh
+    cycle. Refresh profiles are optional and are used to override
+    defaults loaded from the controllers OTP memory.
+
+    Partial refresh will be disabled unless a partial refresh profile
+    has been specified. That profile may be empty to use the defaults
+    loaded from OTP if supported by the device.
+
+    The driver typically looks for the following child nodes:
+
+      - 'full' - Normal / full refresh.
+      - 'partial' - Partial refresh.
+
+  properties:
+    lut:
+      type: uint8-array
+      description: LUT associated with this profile.
+
+    gdv:
+      type: uint8-array
+      description: Gate driving voltage values
+
+    sdv:
+      type: uint8-array
+      description: Source driving voltage values
+
+    vcom:
+      type: int
+      description: VCOM voltage
+
+    border-waveform:
+      type: int
+      description: Border waveform
+
+    dummy-line:
+      type: int
+      description: Dummy line period override.
+
+    gate-line-width:
+      type: int
+      description: Gate line width override.

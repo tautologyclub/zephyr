@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright (c) 2024 Realtek Semiconductor Corporation, SIBG-SD7
+#
+
+if SOC_RTS5912
+
+if REALTEK_RTS5912_RTMR
+
+config PM
+	default y
+
+# RTOSTimer (RTMR) is clocked from the 25 MHz RC25M oscillator divided by 780
+# (25,000,000 Hz / 780 = 32,051.28 Hz).
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+	default 32051
+
+config SYS_CLOCK_TICKS_PER_SEC
+	default 32051
+
+config ARCH_HAS_CUSTOM_BUSY_WAIT
+	default y
+	depends on !COUNTER_REALTEK_RTS5912_SLWTMR
+
+config FLASH
+	default y
+
+endif # REALTEK_RTS5912_RTMR
+
+endif # SOC_RTS5912

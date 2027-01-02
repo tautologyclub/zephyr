@@ -7,40 +7,23 @@
 /**
  * @brief Tests for the FIFO kernel object
  *
- * Verify zephyr fifo apis under different context
+ * Verify the Zephyr FIFO APIs across thread and ISR contexts, including data
+ * passing, emptiness queries, cancellation, timeouts and queueing order.
  *
  * - API coverage
- *   -# k_fifo_init K_FIFO_DEFINE
- *   -# k_fifo_put k_fifo_put_list k_fifo_put_slist
- *   -# k_fifo_get *
+ *   -# k_fifo_init() K_FIFO_DEFINE()
+ *   -# k_fifo_put() k_fifo_put_list() k_fifo_put_slist()
+ *   -# k_fifo_get() k_fifo_is_empty() k_fifo_cancel_wait()
  *
- * @defgroup kernel_fifo_tests FIFOs
+ * @defgroup tests_kernel_fifo FIFO tests
  * @ingroup all_tests
  * @{
  * @}
  */
 
-#include <ztest.h>
-extern void test_fifo_thread2thread(void);
-extern void test_fifo_thread2isr(void);
-extern void test_fifo_isr2thread(void);
-extern void test_fifo_get_fail(void);
-extern void test_fifo_loop(void);
-extern void test_fifo_cancel_wait(void);
-extern void test_fifo_is_empty_thread(void);
-extern void test_fifo_is_empty_isr(void);
+#include <zephyr/ztest.h>
 
-/*test case main entry*/
-void test_main(void)
-{
-	ztest_test_suite(fifo_api,
-			 ztest_unit_test(test_fifo_thread2thread),
-			 ztest_unit_test(test_fifo_thread2isr),
-			 ztest_unit_test(test_fifo_isr2thread),
-			 ztest_unit_test(test_fifo_get_fail),
-			 ztest_unit_test(test_fifo_loop),
-			 ztest_unit_test(test_fifo_cancel_wait),
-			 ztest_unit_test(test_fifo_is_empty_thread),
-			 ztest_unit_test(test_fifo_is_empty_isr));
-	ztest_run_test_suite(fifo_api);
-}
+ZTEST_SUITE(fifo_api, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST_SUITE(fifo_api_1cpu, NULL, NULL,
+		ztest_simple_1cpu_before, ztest_simple_1cpu_after, NULL);

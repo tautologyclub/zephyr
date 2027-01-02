@@ -1,47 +1,34 @@
-#
 # Copyright (c) 2018 Peter Bigot Consulting, LLC
-#
+# Copyright (c) 2019 Nordic Semiconductor ASA
 # SPDX-License-Identifier: Apache-2.0
-#
----
-title: SPI NOR flash devices (JEDEC CFI interface)
-version: 0.1
 
-description: >
-  Any SPI NOR flash that supports the JEDEC CFI interface.
+description: |
+  Properties supporting Zephyr spi-nor flash driver (over the Zephyr SPI
+  API) control of serial flash memories using the standard M25P80-based
+  command set.
 
-inherits:
-  !include [spi-device.yaml]
+compatible: "jedec,spi-nor"
+
+include: [spi-device.yaml, "jedec,spi-nor-common.yaml"]
 
 properties:
-  compatible:
-    constraint: "jedec,spi-nor"
-
-  jedec-id:
-    type: array
-    category: required
-    description: JEDEC ID as manufacturer ID, memory type, memory density
-    generation: define
-
-  size:
-    type: int
-    category: optional
-    description: flash capacity in bits
-    generation: define, use-prop-name
-
   wp-gpios:
-    type: compound
-    category: optional
+    type: phandle-array
     description: WPn pin
-    generation: define, use-prop-name
   hold-gpios:
-    type: compound
-    category: optional
+    type: phandle-array
     description: HOLDn pin
-    generation: define, use-prop-name
   reset-gpios:
-    type: compound
-    category: optional
+    type: phandle-array
     description: RESETn pin
-    generation: define, use-prop-name
-...
+  wait-ready-timeout-ms:
+    type: int
+    default: 1500000
+    description: |
+      Time in milliseconds after which waiting for a program, erase or status
+      register write to complete fails with -ETIMEDOUT, so a device that never
+      clears its Write-In-Progress bit cannot hang the caller.
+      It must exceed the longest chip erase time of the device; refer to your
+      device's datasheet and correct accordingly.
+      The default exceeds the 1381 s maximum of the 1 Gb Infineon SEMPER
+      S25HL01GT/S25HS01GT. Set a lower value for smaller devices to fail faster.

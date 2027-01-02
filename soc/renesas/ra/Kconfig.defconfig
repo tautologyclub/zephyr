@@ -1,0 +1,18 @@
+# Copyright (c) 2023 TOKITA Hiroshi <tokita.hiroshi@fujitsu.com>
+# SPDX-License-Identifier: Apache-2.0
+
+if SOC_FAMILY_RENESAS_RA
+
+if CPU_CORTEX_M85
+
+configdefault DCACHE
+	default n
+
+configdefault CACHE_MANAGEMENT
+	default y
+
+endif # CPU_CORTEX_M85
+
+rsource "*/Kconfig.defconfig"
+
+endif # SOC_FAMILY_RENESAS_RA

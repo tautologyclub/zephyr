@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(net_coap, CONFIG_COAP_LOG_LEVEL);
 
 #include <stdlib.h>
@@ -14,45 +14,15 @@ LOG_MODULE_DECLARE(net_coap, CONFIG_COAP_LOG_LEVEL);
 #include <stdbool.h>
 #include <errno.h>
 
-#include <misc/byteorder.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/hash_function.h>
 
-#include <misc/printk.h>
+#include <zephyr/sys/printk.h>
 
-#include <net/coap.h>
-#include <net/coap_link_format.h>
+#include <zephyr/net/coap.h>
+#include <zephyr/net/coap_link_format.h>
 
-static inline bool append_u8(struct coap_packet *cpkt, u8_t data)
-{
-	if (!cpkt) {
-		return false;
-	}
-
-	if (cpkt->max_len - cpkt->offset < 1) {
-		return false;
-	}
-
-	cpkt->data[cpkt->offset++] = data;
-
-	return true;
-}
-
-static inline bool append_be16(struct coap_packet *cpkt, u16_t data)
-{
-	if (!cpkt) {
-		return false;
-	}
-
-	if (cpkt->max_len - cpkt->offset < 2) {
-		return false;
-	}
-
-	cpkt->data[cpkt->offset++] = data >> 8;
-	cpkt->data[cpkt->offset++] = (u8_t) data;
-
-	return true;
-}
-
-static inline bool append(struct coap_packet *cpkt, const u8_t *data, u16_t len)
+static inline bool append(struct coap_packet *cpkt, const uint8_t *data, uint16_t len)
 {
 	if (!cpkt || !data) {
 		return false;
@@ -69,7 +39,7 @@ static inline bool append(struct coap_packet *cpkt, const u8_t *data, u16_t len)
 }
 
 static bool match_path_uri(const char * const *path,
-			   const char *uri, u16_t len)
+			   const char *uri, uint16_t len)
 {
 	const char * const *p = NULL;
 	int i, j, k, plen;
@@ -84,7 +54,6 @@ static bool match_path_uri(const char * const *path,
 
 	p = path;
 	plen = *p ? strlen(*p) : 0;
-	j = 0;
 
 	if (plen == 0) {
 		return false;
@@ -98,6 +67,10 @@ static bool match_path_uri(const char * const *path,
 			k = i;
 
 			for (j = 0; j < plen; j++) {
+				if (k >= len) {
+					goto next;
+				}
+
 				if (uri[k] == '*') {
 					if ((k + 1) == len) {
 						return true;
@@ -142,7 +115,7 @@ static bool match_attributes(const char * const *attributes,
 	 * resources with resource type lux or temperature.
 	 */
 	for (attr = attributes; attr && *attr; attr++) {
-		u16_t attr_len = strlen(*attr);
+		uint16_t attr_len = strlen(*attr);
 
 		if (query->len != attr_len) {
 			continue;
@@ -160,7 +133,7 @@ static bool match_queries_resource(const struct coap_resource *resource,
 				   const struct coap_option *query,
 				   int num_queries)
 {
-	struct coap_core_metadata *meta = resource->user_data;
+	struct coap_core_metadata *meta = resource->metadata;
 	const char * const *attributes = NULL;
 	const int href_len = strlen("href");
 
@@ -168,11 +141,11 @@ static bool match_queries_resource(const struct coap_resource *resource,
 		return true;
 	}
 
-	if (meta && meta->attributes) {
+	if (meta != NULL && meta->attributes != NULL) {
 		attributes = meta->attributes;
 	}
 
-	if (!attributes) {
+	if (attributes == NULL) {
 		return false;
 	}
 
@@ -180,7 +153,7 @@ static bool match_queries_resource(const struct coap_resource *resource,
 	    !strncmp((char *) query->value, "href", href_len)) {
 		/* The stuff after 'href=' */
 		const char *uri = (char *) query->value + href_len + 1;
-		u16_t uri_len  = query->len - (href_len + 1);
+		uint16_t uri_len  = query->len - (href_len + 1);
 
 		return match_path_uri(resource->path, uri, uri_len);
 	}
@@ -191,6 +164,49 @@ static bool match_queries_resource(const struct coap_resource *resource,
 #if defined(CONFIG_COAP_WELL_KNOWN_BLOCK_WISE)
 
 #define MAX_BLOCK_WISE_TRANSFER_SIZE 2048
+
+static uint32_t hash_combine_str(uint32_t seed, const char *str)
+{
+	/* Boost-style hash combine, the constant is the 32-bit golden ratio */
+	return seed ^ (sys_hash32(str, strlen(str)) + 0x9e3779b9U + (seed << 6) + (seed >> 2));
+}
+
+/* The link-format document is regenerated for every block, so derive an ETag
+ * from the inputs that determine its content. It lets clients verify that the
+ * blocks they reassemble belong to the same representation
+ * (RFC 7959, section 2.4).
+ */
+static uint32_t well_known_core_etag(const struct coap_resource *resources, size_t resources_len,
+				     const struct coap_option *query, unsigned int num_queries)
+{
+	uint32_t etag = 0U;
+
+	for (size_t i = 0; i < resources_len; i++) {
+		const struct coap_core_metadata *meta = resources[i].metadata;
+
+		if (!match_queries_resource(&resources[i], query, num_queries)) {
+			continue;
+		}
+
+		for (const char * const *p = resources[i].path; p != NULL && *p != NULL; p++) {
+			etag = hash_combine_str(etag, *p);
+		}
+
+		/* Separate the path segments from the attributes, like ">" does
+		 * in the document, so that a segment moving between the two
+		 * lists, or to the next resource, changes the ETag.
+		 */
+		etag = hash_combine_str(etag, ">");
+
+		if (meta != NULL && meta->attributes != NULL) {
+			for (const char * const *attr = meta->attributes; *attr != NULL; attr++) {
+				etag = hash_combine_str(etag, *attr);
+			}
+		}
+	}
+
+	return etag;
+}
 
 enum coap_block_size default_block_size(void)
 {
@@ -215,11 +231,11 @@ enum coap_block_size default_block_size(void)
 }
 
 static bool append_to_coap_pkt(struct coap_packet *response,
-			       const char *str, u16_t len,
-			       u16_t *remaining, size_t *offset,
+			       const char *str, uint16_t len,
+			       uint16_t *remaining, size_t *offset,
 			       size_t current)
 {
-	u16_t pos = 0U;
+	uint16_t pos = 0U;
 	bool res;
 
 	if (!*remaining) {
@@ -252,7 +268,7 @@ static bool append_to_coap_pkt(struct coap_packet *response,
 
 static int format_uri(const char * const *path,
 		      struct coap_packet *response,
-		      u16_t *remaining, size_t *offset,
+		      uint16_t *remaining, size_t *offset,
 		      size_t current, bool *more)
 {
 	static const char prefix[] = "</";
@@ -275,7 +291,7 @@ static int format_uri(const char * const *path,
 	}
 
 	for (p = path; *p; ) {
-		u16_t path_len = strlen(*p);
+		uint16_t path_len = strlen(*p);
 
 		res = append_to_coap_pkt(response, *p, path_len, remaining,
 					 offset, current);
@@ -323,34 +339,20 @@ static int format_uri(const char * const *path,
 
 static int format_attributes(const char * const *attributes,
 			     struct coap_packet *response,
-			     u16_t *remaining, size_t *offset,
+			     uint16_t *remaining, size_t *offset,
 			     size_t current, bool *more)
 {
 	const char * const *attr;
 	bool res;
 
 	if (!attributes) {
-		goto terminator;
+		*more = false;
+		return 0;
 	}
 
-	for (attr = attributes; *attr; ) {
-		int attr_len = strlen(*attr);
-
-		res = append_to_coap_pkt(response, *attr, attr_len,
-					 remaining, offset, current);
-		if (!res) {
-			return -ENOMEM;
-		}
-
-		if (!*remaining) {
-			*more = true;
-			return 0;
-		}
-
-		attr++;
-		if (!*attr) {
-			continue;
-		}
+	for (attr = attributes; *attr; attr++) {
+		size_t attr_len;
+		size_t attr_offset;
 
 		res = append_to_coap_pkt(response, ";", 1,
 					 remaining, offset, current);
@@ -362,30 +364,42 @@ static int format_attributes(const char * const *attributes,
 			*more = true;
 			return 0;
 		}
-	}
 
-terminator:
-	res = append_to_coap_pkt(response, ";", 1, remaining, offset, current);
-	if (!res) {
-		return -ENOMEM;
-	}
+		attr_len = strlen(*attr);
+		attr_offset = *offset;
 
-	if (!*remaining) {
-		*more = true;
-		return 0;
+		res = append_to_coap_pkt(response, *attr, attr_len,
+					 remaining, offset, current);
+		if (!res) {
+			return -ENOMEM;
+		}
+
+		/* The offset advances by less than the attribute length only
+		 * when the attribute was cut short by the block boundary. The
+		 * remainder belongs in the next block, even when this is the
+		 * last attribute of the last resource.
+		 */
+		if (*offset - attr_offset < attr_len) {
+			*more = true;
+			return 0;
+		}
+
+		if (*(attr + 1) && !*remaining) {
+			*more = true;
+			return 0;
+		}
 	}
 
 	*more = false;
-
 	return 0;
 }
 
 static int format_resource(const struct coap_resource *resource,
 			   struct coap_packet *response,
-			   u16_t *remaining, size_t *offset,
+			   uint16_t *remaining, size_t *offset,
 			   size_t current, bool *more)
 {
-	struct coap_core_metadata *meta = resource->user_data;
+	struct coap_core_metadata *meta = resource->metadata;
 	const char * const *attributes = NULL;
 	int r;
 
@@ -400,7 +414,7 @@ static int format_resource(const struct coap_resource *resource,
 		return 0;
 	}
 
-	if (meta && meta->attributes) {
+	if (meta != NULL && meta->attributes != NULL) {
 		attributes = meta->attributes;
 	}
 
@@ -414,10 +428,10 @@ static int format_resource(const struct coap_resource *resource,
  */
 int clear_more_flag(struct coap_packet *cpkt)
 {
-	u16_t offset;
-	u8_t opt;
-	u8_t delta;
-	u8_t len;
+	uint16_t offset;
+	uint8_t opt;
+	uint8_t delta;
+	uint8_t len;
 
 	offset = cpkt->hdr_len;
 	delta = 0U;
@@ -447,40 +461,51 @@ int clear_more_flag(struct coap_packet *cpkt)
 	return 0;
 }
 
-int coap_well_known_core_get(struct coap_resource *resource,
-			      struct coap_packet *request,
-			      struct coap_packet *response,
-			      u8_t *data, u16_t len)
+int coap_well_known_core_get_len(struct coap_resource *resources,
+				 size_t resources_len,
+				 const struct coap_packet *request,
+				 struct coap_packet *response,
+				 uint8_t *data, uint16_t len)
 {
-	static struct coap_block_context ctx;
+	struct coap_block_context ctx;
 	struct coap_option query;
 	unsigned int num_queries;
 	size_t offset;
-	u8_t token[8];
-	u16_t remaining;
-	u16_t id;
-	u8_t tkl;
-	u8_t format;
+	uint8_t token[COAP_TOKEN_MAX_LEN];
+	uint16_t remaining;
+	uint16_t id;
+	uint8_t tkl;
 	int r;
-	bool more = false;
+	int block2;
+	bool more = false, first = true;
 
-	if (!resource || !request || !response || !data || !len) {
+	if (!resources || !request || !response || !data || !len) {
 		return -EINVAL;
 	}
 
-	if (ctx.total_size == 0) {
-		/* We have to iterate through resources and it's attributes,
-		 * total size is unknown, so initialize it to
-		 * MAX_BLOCK_WISE_TRANSFER_SIZE and update it according to
-		 * offset.
-		 */
-		coap_block_transfer_init(&ctx, default_block_size(),
-					 MAX_BLOCK_WISE_TRANSFER_SIZE);
+	/* The response is regenerated for every block and the block context is
+	 * derived from the request alone, so no state is shared between calls
+	 * and concurrent transfers from different clients stay independent.
+	 * The total size is unknown until the last block; the
+	 * MAX_BLOCK_WISE_TRANSFER_SIZE placeholder keeps the more flag set
+	 * until clear_more_flag() corrects the final block.
+	 */
+	coap_block_transfer_init(&ctx, default_block_size(),
+				 MAX_BLOCK_WISE_TRANSFER_SIZE);
+
+	/* Honor a smaller block size negotiated by the client on an earlier
+	 * block, which coap_update_from_block() would otherwise reject as a
+	 * size mismatch.
+	 */
+	block2 = coap_get_option_int(request, COAP_OPTION_BLOCK2);
+	if (block2 >= 0) {
+		ctx.block_size = MIN((enum coap_block_size)GET_BLOCK_SIZE(block2),
+				     ctx.block_size);
 	}
 
 	r = coap_update_from_block(request, &ctx);
 	if (r < 0) {
-		goto end;
+		return r;
 	}
 
 	id = coap_header_get_id(request);
@@ -491,52 +516,71 @@ int coap_well_known_core_get(struct coap_resource *resource,
 	 */
 	r = coap_find_options(request, COAP_OPTION_URI_QUERY, &query, 1);
 	if (r < 0) {
-		goto end;
+		return r;
 	}
 
 	num_queries = r;
 
-	r = coap_packet_init(response, data, len, 1, COAP_TYPE_ACK,
+	r = coap_packet_init(response, data, len, COAP_VERSION_1, COAP_TYPE_ACK,
 			     tkl, token, COAP_RESPONSE_CODE_CONTENT, id);
 	if (r < 0) {
-		goto end;
+		return r;
 	}
 
-	format = 40U; /* application/link-format */
+	if (IS_ENABLED(CONFIG_SYS_HASH_FUNC32)) {
+		uint32_t etag = well_known_core_etag(resources, resources_len,
+						     &query, num_queries);
 
-	r = coap_packet_append_option(response, COAP_OPTION_CONTENT_FORMAT,
-				      &format, sizeof(format));
+		r = coap_packet_append_option(response, COAP_OPTION_ETAG,
+					      (const uint8_t *)&etag, sizeof(etag));
+		if (r < 0) {
+			return r;
+		}
+	}
+
+	r = coap_append_option_int(response, COAP_OPTION_CONTENT_FORMAT,
+				   COAP_CONTENT_FORMAT_APP_LINK_FORMAT);
 	if (r < 0) {
-		goto end;
+		return r;
 	}
 
 	r = coap_append_block2_option(response, &ctx);
 	if (r < 0) {
-		goto end;
+		return r;
 	}
 
 	r = coap_packet_append_payload_marker(response);
 	if (r < 0) {
-		goto end;
+		return r;
 	}
 
 	offset = 0;
 	remaining = coap_block_size_to_bytes(ctx.block_size);
 
-	while (resource++ && resource->path) {
+	for (size_t i = 0; i < resources_len; ++i) {
 		if (!remaining) {
 			more = true;
 			break;
 		}
 
-		if (!match_queries_resource(resource, &query, num_queries)) {
+		if (!match_queries_resource(&resources[i], &query, num_queries)) {
 			continue;
 		}
 
-		r = format_resource(resource, response, &remaining, &offset,
+		if (first) {
+			first = false;
+		} else {
+			r = append_to_coap_pkt(response, ",", 1, &remaining,
+					       &offset, ctx.current);
+			if (!r) {
+				return r;
+			}
+		}
+
+		r = format_resource(&resources[i], response, &remaining, &offset,
 				    ctx.current, &more);
 		if (r < 0) {
-			goto end;
+			return r;
 		}
 	}
 
@@ -544,20 +588,28 @@ int coap_well_known_core_get(struct coap_resource *resource,
 	 * appended. So update only 'more' flag.
 	 */
 	if (!more) {
-		ctx.total_size = offset;
 		r = clear_more_flag(response);
-	}
-
-end:
-	/* So it's a last block, reset context */
-	if (!more) {
-		(void)memset(&ctx, 0, sizeof(ctx));
 	}
 
 	return r;
 }
 
 #else
+
+static inline bool append_u8(struct coap_packet *cpkt, uint8_t data)
+{
+	if (!cpkt) {
+		return false;
+	}
+
+	if (cpkt->max_len - cpkt->offset < 1) {
+		return false;
+	}
+
+	cpkt->data[cpkt->offset++] = data;
+
+	return true;
+}
 
 static int format_uri(const char * const *path, struct coap_packet *response)
 {
@@ -569,27 +621,27 @@ static int format_uri(const char * const *path, struct coap_packet *response)
 		return -EINVAL;
 	}
 
-	res = append(response, (u8_t *) prefix, strlen(prefix));
+	res = append(response, (uint8_t *) prefix, strlen(prefix));
 	if (!res) {
 		return -ENOMEM;
 	}
 
 	for (p = path; *p; ) {
-		res = append(response, (u8_t *) *p, strlen(*p));
+		res = append(response, (uint8_t *) *p, strlen(*p));
 		if (!res) {
 			return -ENOMEM;
 		}
 
 		p++;
 		if (*p) {
-			res = append_u8(response, (u8_t) '/');
+			res = append_u8(response, (uint8_t) '/');
 			if (!res) {
 				return -ENOMEM;
 			}
 		}
 	}
 
-	res = append_u8(response, (u8_t) '>');
+	res = append_u8(response, (uint8_t) '>');
 	if (!res) {
 		return -ENOMEM;
 	}
@@ -604,28 +656,19 @@ static int format_attributes(const char * const *attributes,
 	bool res;
 
 	if (!attributes) {
-		goto terminator;
+		return 0;
 	}
 
-	for (attr = attributes; *attr; ) {
-		res = append(response, (u8_t *) *attr, strlen(*attr));
+	for (attr = attributes; *attr; attr++) {
+		res = append_u8(response, (uint8_t) ';');
 		if (!res) {
 			return -ENOMEM;
 		}
 
-		attr++;
-		if (*attr) {
-			res = append_u8(response, (u8_t) ';');
-			if (!res) {
-				return -ENOMEM;
-			}
+		res = append(response, (uint8_t *) *attr, strlen(*attr));
+		if (!res) {
+			return -ENOMEM;
 		}
-	}
-
-terminator:
-	res = append_u8(response, (u8_t) ';');
-	if (!res) {
-		return -ENOMEM;
 	}
 
 	return 0;
@@ -634,7 +677,7 @@ terminator:
 static int format_resource(const struct coap_resource *resource,
 			   struct coap_packet *response)
 {
-	struct coap_core_metadata *meta = resource->user_data;
+	struct coap_core_metadata *meta = resource->metadata;
 	const char * const *attributes = NULL;
 	int r;
 
@@ -643,27 +686,28 @@ static int format_resource(const struct coap_resource *resource,
 		return r;
 	}
 
-	if (meta && meta->attributes) {
+	if (meta != NULL && meta->attributes != NULL) {
 		attributes = meta->attributes;
 	}
 
 	return format_attributes(attributes, response);
 }
 
-int coap_well_known_core_get(struct coap_resource *resource,
-			     struct coap_packet *request,
-			     struct coap_packet *response,
-			     u8_t *data, u16_t len)
+int coap_well_known_core_get_len(struct coap_resource *resources,
+				 size_t resources_len,
+				 const struct coap_packet *request,
+				 struct coap_packet *response,
+				 uint8_t *data, uint16_t data_len)
 {
 	struct coap_option query;
-	u8_t token[8];
-	u16_t id;
-	u8_t tkl;
-	u8_t format;
-	u8_t num_queries;
+	uint8_t token[COAP_TOKEN_MAX_LEN];
+	uint16_t id;
+	uint8_t tkl;
+	uint8_t num_queries;
 	int r;
+	bool first = true;
 
-	if (!resource || !request || !response || !data || !len) {
+	if (!resources || !request || !response || !data || !data_len) {
 		return -EINVAL;
 	}
 
@@ -680,15 +724,14 @@ int coap_well_known_core_get(struct coap_resource *resource,
 
 	num_queries = r;
 
-	r = coap_packet_init(response, data, len, 1, COAP_TYPE_ACK,
+	r = coap_packet_init(response, data, data_len, COAP_VERSION_1, COAP_TYPE_ACK,
 			     tkl, token, COAP_RESPONSE_CODE_CONTENT, id);
 	if (r < 0) {
 		return r;
 	}
 
-	format = 40U; /* application/link-format */
-	r = coap_packet_append_option(response, COAP_OPTION_CONTENT_FORMAT,
-				      &format, sizeof(format));
+	r = coap_append_option_int(response, COAP_OPTION_CONTENT_FORMAT,
+				   COAP_CONTENT_FORMAT_APP_LINK_FORMAT);
 	if (r < 0) {
 		return -EINVAL;
 	}
@@ -698,12 +741,21 @@ int coap_well_known_core_get(struct coap_resource *resource,
 		return -EINVAL;
 	}
 
-	while (resource++ && resource->path) {
-		if (!match_queries_resource(resource, &query, num_queries)) {
+	for (size_t i = 0; i < resources_len; ++i) {
+		if (!match_queries_resource(&resources[i], &query, num_queries)) {
 			continue;
 		}
 
-		r = format_resource(resource, response);
+		if (first) {
+			first = false;
+		} else {
+			r = append_u8(response, (uint8_t) ',');
+			if (!r) {
+				return -ENOMEM;
+			}
+		}
+
+		r = format_resource(&resources[i], response);
 		if (r < 0) {
 			return r;
 		}
@@ -713,10 +765,32 @@ int coap_well_known_core_get(struct coap_resource *resource,
 }
 #endif
 
+int coap_well_known_core_get(struct coap_resource *resource,
+			     const struct coap_packet *request,
+			     struct coap_packet *response,
+			     uint8_t *data, uint16_t data_len)
+{
+	struct coap_resource *resources;
+	size_t resources_len = 0;
+
+	if (resource == NULL) {
+		return -EINVAL;
+	}
+
+	resources = resource + 1;
+
+	while (resources[resources_len].path) {
+		resources_len++;
+	}
+
+	return coap_well_known_core_get_len(resources, resources_len, request, response, data,
+					    data_len);
+}
+
 /* Exposing some of the APIs to CoAP unit tests in tests/net/lib/coap */
 #if defined(CONFIG_COAP_TEST_API_ENABLE)
 bool _coap_match_path_uri(const char * const *path,
-			  const char *uri, u16_t len)
+			  const char *uri, uint16_t len)
 {
 	return match_path_uri(path, uri, len);
 }

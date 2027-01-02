@@ -1,11 +1,12 @@
-.. _peripheral_esp:
+.. zephyr:code-sample:: ble_peripheral_esp
+   :name: ESP Peripheral
+   :relevant-api: bt_gatt bt_bas bluetooth
 
-Bluetooth: Peripheral ESP
-#########################
+   Expose environmental information using the Environmental Sensing Profile (ESP).
 
 Overview
 ********
-Similar to the :ref:`Peripheral <ble_peripheral>` sample, except that this
+Similar to the :zephyr:code-sample:`ble_peripheral` sample, except that this
 application specifically exposes the ESP (Environmental Sensing Profile) GATT
 Service.
 
@@ -14,17 +15,19 @@ Requirements
 ************
 
 * BlueZ running on the host, or
-* A board with BLE support
+* A board with Bluetooth LE support
 
 Building and Running
 ********************
 
-This sample can be found under :zephyr_file:`samples/bluetooth/peripheral_esp` in the
-Zephyr tree.
+Build and flash the sample as follows, replacing ``<board>`` with your target board:
 
-See :ref:`bluetooth samples section <bluetooth-samples>` for details.
+.. zephyr-app-commands::
+   :zephyr-app: samples/bluetooth/peripheral_esp
+   :board: <board>
+   :goals: build flash
+   :compact:
 
-References
-**********
-
-* :ref:`env_sensing_sample`
+After flashing, use a Bluetooth scanner app (e.g. nRF Connect) to connect to the device
+and subscribe to the temperature sensor characteristics to receive notifications when
+the temperature values change. The service also exposes a read-only humidity characteristic.

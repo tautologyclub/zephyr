@@ -4,24 +4,38 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <logging/log.h>
-LOG_MODULE_REGISTER(net_coap_client_sample, LOG_LEVEL_DBG);
-
 #include <errno.h>
-#include <misc/printk.h>
-#include <misc/byteorder.h>
-#include <zephyr.h>
+#include <string.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 
-#include <net/socket.h>
-#include <net/net_mgmt.h>
-#include <net/net_ip.h>
-#include <net/udp.h>
-#include <net/coap.h>
+#include <zephyr/posix/poll.h>
+#include <zephyr/posix/sys/socket.h>
+#include <zephyr/posix/netinet/in.h>
+#include <zephyr/posix/arpa/inet.h>
+#include <zephyr/posix/netdb.h>
+#include <zephyr/posix/unistd.h>
+
+#include <zephyr/net/socket.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/net_ip.h>
+#include <zephyr/net/udp.h>
+#include <zephyr/net/coap.h>
+
+#include <zephyr/net/conn_mgr_monitor.h>
+#include "net_sample_common.h"
+
+LOG_MODULE_REGISTER(net_coap_client_sample, LOG_LEVEL_DBG);
 
 #include "net_private.h"
 
-#define PEER_PORT 5683
 #define MAX_COAP_MSG_LEN 256
+#define COAP_DEFAULT_PORT 5683
+#define COAP_DEFAULT_PORT_STR STRINGIFY(COAP_DEFAULT_PORT)
+#define COAP_PEER_HOST_MAX_LEN 128
+#define COAP_PEER_PORT_MAX_LEN 6
 
 /* CoAP socket fd */
 static int sock;
@@ -40,11 +54,27 @@ static const char * const obs_path[] = { "obs", NULL };
 
 static struct coap_block_context blk_ctx;
 
-static void wait(void)
+static int wait_for_reply(void)
 {
-	if (poll(fds, nfds, K_FOREVER) < 0) {
+	int timeout_ms = -1;
+	int ret;
+
+#if CONFIG_NET_SAMPLE_COAP_CLIENT_REPLY_TIMEOUT_MS > 0
+	timeout_ms = CONFIG_NET_SAMPLE_COAP_CLIENT_REPLY_TIMEOUT_MS;
+#endif
+
+	ret = poll(fds, nfds, timeout_ms);
+	if (ret < 0) {
 		LOG_ERR("Error in poll:%d", errno);
+		return -errno;
 	}
+
+	if (ret == 0) {
+		LOG_WRN("Timed out waiting for CoAP reply");
+		return -ETIMEDOUT;
+	}
+
+	return 0;
 }
 
 static void prepare_fds(void)
@@ -54,25 +84,130 @@ static void prepare_fds(void)
 	nfds++;
 }
 
+static int resolve_peer_addr(struct sockaddr_storage *addr, socklen_t *addrlen)
+{
+	const char *peer = CONFIG_NET_SAMPLE_COAP_CLIENT_PEER;
+	struct sockaddr_storage parsed_addr = { 0 };
+	struct addrinfo hints = {
+		.ai_family = conn_mgr_get_ready_addr_family(),
+		.ai_socktype = SOCK_DGRAM,
+		.ai_protocol = IPPROTO_UDP,
+	};
+	struct addrinfo *res = NULL;
+	struct addrinfo *entry;
+	char host[COAP_PEER_HOST_MAX_LEN];
+	char port[COAP_PEER_PORT_MAX_LEN];
+	const char *host_name = peer;
+	const char *port_ptr;
+	const char *last_colon;
+	int ret;
+	size_t host_len;
+
+	if (net_ipaddr_parse(peer, strlen(peer), net_sad(&parsed_addr))) {
+		switch (net_sad(&parsed_addr)->sa_family) {
+		case AF_INET:
+			if (!IS_ENABLED(CONFIG_NET_IPV4)) {
+				return -EAFNOSUPPORT;
+			}
+
+			if (net_sin(net_sad(&parsed_addr))->sin_port == 0U) {
+				net_sin(net_sad(&parsed_addr))->sin_port =
+					htons(COAP_DEFAULT_PORT);
+			}
+
+			*addrlen = sizeof(struct sockaddr_in);
+			break;
+		case AF_INET6:
+			if (!IS_ENABLED(CONFIG_NET_IPV6)) {
+				return -EAFNOSUPPORT;
+			}
+
+			if (net_sin6(net_sad(&parsed_addr))->sin6_port == 0U) {
+				net_sin6(net_sad(&parsed_addr))->sin6_port =
+					htons(COAP_DEFAULT_PORT);
+			}
+
+			*addrlen = sizeof(struct sockaddr_in6);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		memcpy(addr, &parsed_addr, *addrlen);
+		return 0;
+	}
+
+	memcpy(port, COAP_DEFAULT_PORT_STR, sizeof(COAP_DEFAULT_PORT_STR));
+
+	port_ptr = strstr(peer, ":");
+	last_colon = strrchr(peer, ':');
+	if (port_ptr != NULL) {
+		if (port_ptr != last_colon || port_ptr == peer || port_ptr[1] == '\0') {
+			LOG_ERR("Invalid peer %s", peer);
+			return -EINVAL;
+		}
+
+		host_len = port_ptr - peer;
+		if (host_len >= sizeof(host)) {
+			LOG_ERR("Invalid peer %s", peer);
+			return -EINVAL;
+		}
+
+		memcpy(host, peer, host_len);
+		host[host_len] = '\0';
+		host_name = host;
+
+		if (strlen(port_ptr + 1) >= sizeof(port)) {
+			LOG_ERR("Invalid peer %s", peer);
+			return -EINVAL;
+		}
+
+		memcpy(port, port_ptr + 1, strlen(port_ptr + 1) + 1);
+	}
+
+	ret = getaddrinfo(host_name, port, &hints, &res);
+	if (ret != 0) {
+		LOG_ERR("Cannot resolve %s (%d)", peer, ret);
+		return -ENOENT;
+	}
+
+	ret = -EAFNOSUPPORT;
+
+	for (entry = res; entry != NULL; entry = entry->ai_next) {
+		if (entry->ai_addrlen > sizeof(*addr)) {
+			continue;
+		}
+
+		memcpy(addr, entry->ai_addr, entry->ai_addrlen);
+		*addrlen = entry->ai_addrlen;
+		ret = 0;
+		break;
+	}
+
+	freeaddrinfo(res);
+
+	return ret;
+}
+
 static int start_coap_client(void)
 {
 	int ret = 0;
-	struct sockaddr_in6 addr6;
+	struct sockaddr_storage peer_addr;
+	socklen_t peer_addrlen;
 
-	addr6.sin6_family = AF_INET6;
-	addr6.sin6_port = htons(PEER_PORT);
-	addr6.sin6_scope_id = 0U;
+	ret = resolve_peer_addr(&peer_addr, &peer_addrlen);
+	if (ret < 0) {
+		return ret;
+	}
 
-	inet_pton(AF_INET6, CONFIG_NET_CONFIG_PEER_IPV6_ADDR,
-		  &addr6.sin6_addr);
-
-	sock = socket(addr6.sin6_family, SOCK_DGRAM, IPPROTO_UDP);
+	sock = socket((net_sad(&peer_addr))->sa_family,
+		      SOCK_DGRAM, IPPROTO_UDP);
 	if (sock < 0) {
 		LOG_ERR("Failed to create UDP socket %d", errno);
 		return -errno;
 	}
 
-	ret = connect(sock, (struct sockaddr *)&addr6, sizeof(addr6));
+	ret = connect(sock, net_sad(&peer_addr), peer_addrlen);
 	if (ret < 0) {
 		LOG_ERR("Cannot connect to UDP remote : %d", errno);
 		return -errno;
@@ -86,13 +221,16 @@ static int start_coap_client(void)
 static int process_simple_coap_reply(void)
 {
 	struct coap_packet reply;
-	u8_t *data;
+	uint8_t *data = NULL;
 	int rcvd;
 	int ret;
 
-	wait();
+	ret = wait_for_reply();
+	if (ret < 0) {
+		goto end;
+	}
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
@@ -126,21 +264,22 @@ end:
 	return ret;
 }
 
-static int send_simple_coap_request(u8_t method)
+static int send_simple_coap_request(uint8_t method)
 {
-	u8_t payload[] = "payload";
+	uint8_t payload[] = "payload";
 	struct coap_packet request;
 	const char * const *p;
-	u8_t *data;
+	uint8_t *data;
 	int r;
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
 
 	r = coap_packet_init(&request, data, MAX_COAP_MSG_LEN,
-			     1, COAP_TYPE_CON, 8, coap_next_token(),
+			     COAP_VERSION_1, COAP_TYPE_CON,
+			     COAP_TOKEN_MAX_LEN, coap_next_token(),
 			     method, coap_next_id());
 	if (r < 0) {
 		LOG_ERR("Failed to init CoAP message");
@@ -169,7 +308,7 @@ static int send_simple_coap_request(u8_t method)
 			goto end;
 		}
 
-		r = coap_packet_append_payload(&request, (u8_t *)payload,
+		r = coap_packet_append_payload(&request, (uint8_t *)payload,
 					       sizeof(payload) - 1);
 		if (r < 0) {
 			LOG_ERR("Not able to append payload");
@@ -189,12 +328,12 @@ static int send_simple_coap_request(u8_t method)
 end:
 	k_free(data);
 
-	return 0;
+	return r;
 }
 
 static int send_simple_coap_msgs_and_wait_for_reply(void)
 {
-	u8_t test_type = 0U;
+	uint8_t test_type = 0U;
 	int r;
 
 	while (1) {
@@ -253,14 +392,17 @@ static int send_simple_coap_msgs_and_wait_for_reply(void)
 static int process_large_coap_reply(void)
 {
 	struct coap_packet reply;
-	u8_t *data;
+	uint8_t *data = NULL;
 	bool last_block;
 	int rcvd;
 	int ret;
 
-	wait();
+	ret = wait_for_reply();
+	if (ret < 0) {
+		goto end;
+	}
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
@@ -312,7 +454,7 @@ static int send_large_coap_request(void)
 {
 	struct coap_packet request;
 	const char * const *p;
-	u8_t *data;
+	uint8_t *data;
 	int r;
 
 	if (blk_ctx.total_size == 0) {
@@ -320,13 +462,14 @@ static int send_large_coap_request(void)
 					 BLOCK_WISE_TRANSFER_SIZE_GET);
 	}
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
 
 	r = coap_packet_init(&request, data, MAX_COAP_MSG_LEN,
-			     1, COAP_TYPE_CON, 8, coap_next_token(),
+			     COAP_VERSION_1, COAP_TYPE_CON,
+			     COAP_TOKEN_MAX_LEN, coap_next_token(),
 			     COAP_METHOD_GET, coap_next_id());
 	if (r < 0) {
 		LOG_ERR("Failed to init CoAP message");
@@ -360,6 +503,7 @@ end:
 
 static int get_large_coap_msgs(void)
 {
+	int retries = 0;
 	int r;
 
 	while (1) {
@@ -373,8 +517,19 @@ static int get_large_coap_msgs(void)
 
 		r = process_large_coap_reply();
 		if (r < 0) {
+			if (r == -ETIMEDOUT &&
+			    retries < CONFIG_NET_SAMPLE_COAP_CLIENT_BLOCKWISE_MAX_RETRIES) {
+				retries++;
+				LOG_WRN("Timed out waiting for block %zd, retry %d/%d",
+					blk_ctx.current / 64 /* COAP_BLOCK_64 */,
+					retries,
+					CONFIG_NET_SAMPLE_COAP_CLIENT_BLOCKWISE_MAX_RETRIES);
+				continue;
+			}
 			return r;
 		}
+
+		retries = 0;
 
 		/* Received last block */
 		if (r == 1) {
@@ -386,47 +541,68 @@ static int get_large_coap_msgs(void)
 	return 0;
 }
 
-static int send_obs_reply_ack(u16_t id, u8_t *token, u8_t tkl)
+static void send_obs_reply_ack(uint16_t id)
 {
 	struct coap_packet request;
-	u8_t *data;
+	uint8_t *data;
 	int r;
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
-		return -ENOMEM;
+		return;
 	}
 
 	r = coap_packet_init(&request, data, MAX_COAP_MSG_LEN,
-			     1, COAP_TYPE_ACK, tkl, token, 0, id);
+			     COAP_VERSION_1, COAP_TYPE_ACK, 0, NULL, 0, id);
 	if (r < 0) {
 		LOG_ERR("Failed to init CoAP message");
 		goto end;
 	}
 
-	net_hexdump("Request", request.data, request.offset);
+	net_hexdump("ACK", request.data, request.offset);
 
 	r = send(sock, request.data, request.offset, 0);
+	if (r < 0) {
+		LOG_ERR("Failed to send CoAP ACK");
+	}
 end:
 	k_free(data);
-
-	return r;
 }
 
-static int process_obs_coap_reply(void)
+static int obs_notification_cb(const struct coap_packet *response,
+			       struct coap_reply *reply,
+			       const struct sockaddr *from)
 {
-	struct coap_packet reply;
-	u16_t id;
-	u8_t token[8];
-	u8_t *data;
-	u8_t type;
-	u8_t tkl;
+	uint16_t id = coap_header_get_id(response);
+	uint8_t type = coap_header_get_type(response);
+	uint8_t *counter = (uint8_t *)reply->user_data;
+
+	ARG_UNUSED(from);
+
+	printk("\nCoAP OBS Notification\n");
+
+	(*counter)++;
+
+	if (type == COAP_TYPE_CON) {
+		send_obs_reply_ack(id);
+	}
+
+	return 0;
+}
+
+static int process_obs_coap_reply(struct coap_reply *reply)
+{
+	struct coap_packet reply_msg;
+	uint8_t *data = NULL;
 	int rcvd;
 	int ret;
 
-	wait();
+	ret = wait_for_reply();
+	if (ret < 0) {
+		goto end;
+	}
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
@@ -449,41 +625,37 @@ static int process_obs_coap_reply(void)
 
 	net_hexdump("Response", data, rcvd);
 
-	ret = coap_packet_parse(&reply, data, rcvd, NULL, 0);
+	ret = coap_packet_parse(&reply_msg, data, rcvd, NULL, 0);
 	if (ret < 0) {
 		LOG_ERR("Invalid data received");
 		goto end;
 	}
 
-	tkl = coap_header_get_token(&reply, (u8_t *)token);
-	id = coap_header_get_id(&reply);
-
-	type = coap_header_get_type(&reply);
-	if (type == COAP_TYPE_ACK) {
-		ret = 0;
-	} else if (type == COAP_TYPE_CON) {
-		ret = send_obs_reply_ack(id, token, tkl);
+	if (coap_response_received(&reply_msg, NULL, reply, 1) == NULL) {
+		LOG_DBG("Ignoring unrelated CoAP response");
 	}
+
 end:
 	k_free(data);
 
 	return ret;
 }
 
-static int send_obs_coap_request(void)
+static int send_obs_coap_request(struct coap_reply *reply, void *user_data)
 {
 	struct coap_packet request;
 	const char * const *p;
-	u8_t *data;
+	uint8_t *data;
 	int r;
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
 
 	r = coap_packet_init(&request, data, MAX_COAP_MSG_LEN,
-			     1, COAP_TYPE_CON, 8, coap_next_token(),
+			     COAP_VERSION_1, COAP_TYPE_CON,
+			     COAP_TOKEN_MAX_LEN, coap_next_token(),
 			     COAP_METHOD_GET, coap_next_id());
 	if (r < 0) {
 		LOG_ERR("Failed to init CoAP message");
@@ -507,6 +679,10 @@ static int send_obs_coap_request(void)
 
 	net_hexdump("Request", request.data, request.offset);
 
+	coap_reply_init(reply, &request);
+	reply->reply = obs_notification_cb;
+	reply->user_data = user_data;
+
 	r = send(sock, request.data, request.offset, 0);
 
 end:
@@ -515,27 +691,28 @@ end:
 	return r;
 }
 
-static int send_obs_reset_coap_request(void)
+static int send_obs_reset_coap_request(struct coap_reply *reply)
 {
 	struct coap_packet request;
 	const char * const *p;
-	u8_t *data;
+	uint8_t *data;
 	int r;
 
-	data = (u8_t *)k_malloc(MAX_COAP_MSG_LEN);
+	data = (uint8_t *)k_malloc(MAX_COAP_MSG_LEN);
 	if (!data) {
 		return -ENOMEM;
 	}
 
 	r = coap_packet_init(&request, data, MAX_COAP_MSG_LEN,
-			     1, COAP_TYPE_RESET, 8, coap_next_token(),
-			     0, coap_next_id());
+			     COAP_VERSION_1, COAP_TYPE_CON,
+			     reply->tkl, reply->token,
+			     COAP_METHOD_GET, coap_next_id());
 	if (r < 0) {
 		LOG_ERR("Failed to init CoAP message");
 		goto end;
 	}
 
-	r = coap_append_option_int(&request, COAP_OPTION_OBSERVE, 0);
+	r = coap_append_option_int(&request, COAP_OPTION_OBSERVE, 1);
 	if (r < 0) {
 		LOG_ERR("Failed to append Observe option");
 		goto end;
@@ -562,47 +739,63 @@ end:
 
 static int register_observer(void)
 {
-	u8_t counter = 0U;
+	struct coap_reply reply;
+	uint8_t counter = 0;
 	int r;
 
-	while (1) {
-		/* Test CoAP OBS GET method */
-		if (!counter) {
-			printk("\nCoAP client OBS GET\n");
-			r = send_obs_coap_request();
-			if (r < 0) {
-				return r;
-			}
-		} else {
-			printk("\nCoAP OBS Notification\n");
-		}
+	printk("\nCoAP client OBS GET\n");
+	r = send_obs_coap_request(&reply, &counter);
+	if (r < 0) {
+		return r;
+	}
 
-		r = process_obs_coap_reply();
+	while (1) {
+		r = process_obs_coap_reply(&reply);
 		if (r < 0) {
 			return r;
 		}
 
-		counter++;
-
-		/* Unregister */
-		if (counter == 5U) {
+		if (counter >= 5) {
 			/* TODO: Functionality can be verified byt waiting for
 			 * some time and make sure client shouldn't receive
 			 * any notifications. If client still receives
 			 * notifications means, Observer is not removed.
 			 */
-			return send_obs_reset_coap_request();
+			r = send_obs_reset_coap_request(&reply);
+			if (r < 0) {
+				return r;
+			}
+
+			/* Wait for the final ACK */
+			r = process_obs_coap_reply(&reply);
+			if (r < 0) {
+				return r;
+			}
+
+			break;
 		}
 	}
 
 	return 0;
 }
 
-void main(void)
+int main(void)
 {
 	int r;
 
 	LOG_DBG("Start CoAP-client sample");
+	uint32_t ready_mask = CONN_MGR_READY_IP_ANY;
+
+	/* A hostname peer also needs a DNS server */
+	if (IS_ENABLED(CONFIG_NET_SAMPLE_COMMON_WAIT_DNS) &&
+	    is_hostname(CONFIG_NET_SAMPLE_COAP_CLIENT_PEER)) {
+		ready_mask |= CONN_MGR_READY_DNS;
+	}
+
+	LOG_INF("Waiting for network...");
+	(void)conn_mgr_wait_ready(ready_mask, NULL, K_FOREVER);
+	LOG_INF("Network ready");
+
 	r = start_coap_client();
 	if (r < 0) {
 		goto quit;
@@ -627,14 +820,15 @@ void main(void)
 	}
 
 	/* Close the socket */
-	close(sock);
+	(void)close(sock);
 
 	LOG_DBG("Done");
 
-	return;
+	return 0;
 
 quit:
-	close(sock);
+	(void)close(sock);
 
 	LOG_ERR("quit");
+	return 0;
 }
